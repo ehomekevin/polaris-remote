@@ -14,6 +14,9 @@ npm install
 # macOS 环境如需原生采集/键鼠注入请编译 native 组件
 npm run build:native
 
+# 编译 Rust PTY 终端守护进程（需安装 Rust 工具链，契约测试依赖此二进制）
+npm run build:terminal-host
+
 # 启动开发服务端与前端
 npm run dev
 ```
@@ -24,7 +27,7 @@ npm run dev
    ```bash
    npm run build
    ```
-2. **契约与回归测试**：
+2. **契约与回归测试**（需先执行 `npm run build:terminal-host`）：
    ```bash
    npm run test:contracts
    ```
