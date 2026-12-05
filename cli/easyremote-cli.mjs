@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { readFileSync } from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
@@ -815,12 +816,15 @@ SUBCOMMANDS:
   }
 
   if (cmd === 'version' || cmd === '--version') {
+    const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+    const [major, minor, patch] = version.split('.').map(Number)
+    const build = major * 10000 + minor * 100 + patch
     const policy = evaluateStreamerPolicy()
     return printOut({
       ok: true,
       name: 'EasyRemote',
-      version: '4.46.0',
-      build: 630,
+      version,
+      build,
       policyVersion: policy.configVersion,
       platform: process.platform,
       arch: process.arch,
