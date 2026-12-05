@@ -1396,7 +1396,7 @@ class HostAgent {
     return path.join(this.appRoot, 'native', 'bin', 'easyremote-media-engine')
   }
 
-  captureScreenshotNative({ displayId = 0, maxEdge = 720, quality = 68 } = {}) {
+  captureScreenshotNative({ displayId = 0, maxEdge = 720, quality = 68, requireExactDisplay = false } = {}) {
     if (process.platform !== 'darwin' && process.platform !== 'win32') {
       return Promise.resolve({ ok: false, error: 'unsupported_platform' })
     }
@@ -1411,6 +1411,7 @@ class HostAgent {
         '--width', String(Math.max(240, Math.min(1920, Number(maxEdge) || 720))),
         '--quality', String(Math.max(0.35, Math.min(0.92, (Number(quality) || 68) / 100))),
       ]
+      if (requireExactDisplay) args.push('--require-exact-display')
       const proc = spawn(bin, args, { stdio: ['ignore', 'pipe', 'ignore'] })
       const chunks = []
       let settled = false
@@ -1448,6 +1449,7 @@ class HostAgent {
   async startNativeMediaStream({
     streamId = `media_${Date.now()}`,
     displayId = 0,
+    requireExactDisplay = false,
     width = 1920,
     height = 1080,
     fps = 60,
@@ -1500,11 +1502,13 @@ class HostAgent {
       '--shows-cursor', showsCursor ? '1' : '0',
       '--quality', String(quality),
     ]
+    if (requireExactDisplay) args.push('--require-exact-display')
 
     const proc = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] })
     const magic = Buffer.from([0x45, 0x52])
     let pending = Buffer.alloc(0)
     let scratch = Buffer.alloc(0)
+    let displayConfirmed = !requireExactDisplay
     const entry = {
       proc,
       streamId,
@@ -1661,8 +1665,13 @@ class HostAgent {
 
         if (packetType === 5) {
           try {
-            const status = JSON.parse(payload.toString('utf8'))
+            let status = JSON.parse(payload.toString('utf8'))
+            if (requireExactDisplay && status?.event === 'started') {
+              displayConfirmed = status.ok === true && Number(displayId) > 0 && Number(status.displayId) === Number(displayId)
+              if (!displayConfirmed) status = { ok: false, error: 'requested_display_unavailable' }
+            }
             if (status && status.ok === false) {
+              if (requireExactDisplay) displayConfirmed = false
               entry.emittedError = true
               console.warn(`[MediaEngine ${streamId} status error]`, status.error || status)
             }
@@ -1670,6 +1679,9 @@ class HostAgent {
           } catch {
             // ignore malformed status json
           }
+        } else if (!displayConfirmed) {
+          // Older media helpers can ignore the strict flag, so require confirmation before forwarding media.
+          continue
         } else if (entry.directMediaWs && entry.directMediaWs.readyState === WebSocket.OPEN) {
           // Direct /api/v1/tunnel-ws binary media tunnel: zero Base64, keyframe-preserving backpressure
           const bufAmt = entry.directMediaWs.bufferedAmount

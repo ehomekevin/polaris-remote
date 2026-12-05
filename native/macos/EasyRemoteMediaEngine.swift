@@ -10,6 +10,7 @@ import VideoToolbox
 
 struct EngineOptions {
   var displayId: CGDirectDisplayID = 0
+  var requireExactDisplay: Bool = false
   var width: Int = 1920
   var height: Int = 1080
   var fps: Int = 60
@@ -55,6 +56,8 @@ func parseOptions() -> EngineOptions {
       if let v = nextVal(), let n = UInt32(v) { opts.windowId = n }
     case "--display-id":
       if let v = nextVal(), let n = UInt32(v) { opts.displayId = n }
+    case "--require-exact-display":
+      opts.requireExactDisplay = true
     case "--width":
       if let v = nextVal(), let n = Int(v) { opts.width = min(5120, max(320, n)) }
     case "--height":
@@ -819,8 +822,12 @@ struct EasyRemoteMediaEngineMain {
     }
     do {
       let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-      let matchedDisplay =
-        (opts.displayId != 0 ? content.displays.first(where: { $0.displayID == opts.displayId }) : nil) ??
+      let requestedDisplay = content.displays.first(where: { opts.displayId != 0 && $0.displayID == opts.displayId })
+      if opts.requireExactDisplay && requestedDisplay == nil {
+        printJson(["ok": false, "error": "requested_display_unavailable"])
+        return
+      }
+      let matchedDisplay = requestedDisplay ??
         content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ??
         content.displays.first
       guard let display = matchedDisplay else {
@@ -1048,8 +1055,12 @@ struct EasyRemoteMediaEngineMain {
             }
           }
         }
-        scDisplay =
-          content.displays.first(where: { $0.displayID == opts.displayId }) ??
+        let requestedDisplay = content.displays.first(where: { opts.displayId != 0 && $0.displayID == opts.displayId })
+        if opts.requireExactDisplay && requestedDisplay == nil {
+          emitter.emitStatus(["ok": false, "error": "requested_display_unavailable"])
+          exit(1)
+        }
+        scDisplay = requestedDisplay ??
           content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ??
           content.displays.first
         if scDisplay == nil {

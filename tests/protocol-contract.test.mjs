@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import './second-screen-capture.test.mjs'
 import crypto from 'node:crypto'
 import dgram from 'node:dgram'
 import fs from 'node:fs'

@@ -10,6 +10,8 @@ import { createSecondScreenSession, deleteSecondScreenSession } from '../service
 import { SignalingClient } from '../services/signalingClient'
 import { AppSettings, SecondScreenScaleMode, SecondScreenState, ToastItem } from '../types/remote'
 
+const SECOND_SCREEN_DISPLAY_UNAVAILABLE = '无法采集副屏，请重新开启无线副屏'
+
 export function computeVirtualDisplaySpec(
   screen: {
     cssWidth?: number
@@ -283,6 +285,11 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
 
   const startSecondScreenElectronFallback = useCallback(
     async (token: string, virtualDisplayId: number, width: number, height: number, fps: number) => {
+      const isCurrentDisplay = () => {
+        const current = secondScreenRef.current
+        return current.active && current.token === token && current.virtualDisplayId === virtualDisplayId
+      }
+      if (!isCurrentDisplay()) return
       stopSecondScreenFallback()
       const bridge = window.easyRemoteNative
       if (!bridge?.getCaptureSourceId && !bridge?.captureDisplayFrame) {
@@ -299,7 +306,13 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
         pushToast('error', msg)
       }
 
+      if (virtualDisplayId <= 0) {
+        emitError(SECOND_SCREEN_DISPLAY_UNAVAILABLE)
+        return
+      }
+
       const startThumbnailLoop = async (reason?: string) => {
+        if (!isCurrentDisplay()) return
         if (!bridge?.captureDisplayFrame) {
           emitError(`屏幕采集失败（请在系统设置-隐私与安全性-屏幕录制中授权 Electron）：${reason || '无可用截帧接口'}`)
           return
@@ -308,15 +321,17 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
         let firstBusy = false
         let consecutiveFail = 0
         const pumpThumb = async () => {
-          if (firstBusy || !secondScreenRef.current.active || secondScreenRef.current.token !== token) return
+          if (firstBusy || !isCurrentDisplay()) return
           firstBusy = true
           try {
             const snap = await bridge.captureDisplayFrame?.({
               targetDisplayId: virtualDisplayId,
+              requireExactDisplay: true,
               maxEdge: 2200,
               quality: 80,
             })
-            if (snap?.ok && snap.dataUrl) {
+            if (!isCurrentDisplay()) return
+            if (snap?.ok && snap.matchedTarget === true && snap.dataUrl) {
               consecutiveFail = 0
               secondScreenFramesRef.current += 1
               const cnt = secondScreenFramesRef.current
@@ -339,9 +354,9 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
               consecutiveFail += 1
               if (consecutiveFail === 2 || consecutiveFail === 8) {
                 emitError(
-                  snap?.error ||
-                    reason ||
-                    'macOS 未授予 Electron 屏幕录制权限，请在系统设置 -> 隐私与安全性 -> 屏幕录制中开启并重启应用'
+                  snap?.error === 'requested_display_unavailable' || (snap?.ok && !snap.matchedTarget)
+                    ? SECOND_SCREEN_DISPLAY_UNAVAILABLE
+                    : snap?.error || reason || '无法采集无线副屏画面'
                 )
               }
             }
@@ -374,7 +389,8 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
           return
         }
         const src = await bridge.getCaptureSourceId(virtualDisplayId)
-        if (!src?.ok || !src.sourceId) {
+        if (!isCurrentDisplay()) return
+        if (!src?.ok || !src.sourceId || src.matchedTarget !== true) {
           await startThumbnailLoop(src?.error)
           return
         }
@@ -398,6 +414,10 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
             },
           } as any,
         })
+        if (!isCurrentDisplay()) {
+          stream.getTracks().forEach((track) => track.stop())
+          return
+        }
 
         const video = document.createElement('video')
         video.muted = true
@@ -414,7 +434,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
         const ctx = canvas.getContext('2d')
 
         const pumpFrame = () => {
-          if (!ctx || !secondScreenRef.current.active || secondScreenRef.current.token !== token) return
+          if (!ctx || !isCurrentDisplay()) return
           const vw = video.videoWidth || capW
           const vh = video.videoHeight || capH
           if (vw <= 0 || vh <= 0 || video.readyState < 2) return
@@ -462,6 +482,11 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
           video,
           pumpNow: pumpFrame,
         }
+        stream.getVideoTracks()[0]?.addEventListener('ended', () => {
+          if (secondScreenFallbackRef.current?.stream === stream && isCurrentDisplay()) {
+            void startThumbnailLoop()
+          }
+        })
         setTimeout(pumpFrame, 120)
         setSecondScreen((p) => ({
           ...p,
@@ -524,6 +549,8 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
 
   const acquireSecondScreenRtcStream = useCallback(
     async (displayId: number, pixW: number, pixH: number, fps: number): Promise<MediaStream | null> => {
+      if (displayId <= 0) return null
+      const token = secondScreenRef.current.token
       const existing = secondScreenRtcStreamRef.current
       if (
         existing &&
@@ -542,7 +569,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
       }
       if (!window.easyRemoteNative?.getCaptureSourceId) return null
       const src = await window.easyRemoteNative.getCaptureSourceId(displayId).catch(() => null)
-      if (!src?.ok || !src.sourceId) return null
+      if (!src?.ok || !src.sourceId || src.matchedTarget !== true) return null
       void pixW
       void pixH
       try {
@@ -558,6 +585,11 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
             },
           } as any,
         })
+        const current = secondScreenRef.current
+        if (!current.active || current.token !== token || current.virtualDisplayId !== displayId) {
+          stream.getTracks().forEach((track) => track.stop())
+          return null
+        }
         const vTrack = stream.getVideoTracks()[0]
         if (vTrack && 'contentHint' in vTrack) {
           vTrack.contentHint = 'motion'
@@ -568,7 +600,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
         return null
       }
     },
-    [secondScreenRtcStreamRef]
+    [secondScreenRef, secondScreenRtcStreamRef]
   )
 
   const handleSecondScreenRtcSignal = useCallback(
@@ -714,6 +746,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
       pixelW?: number,
       pixelH?: number
     ) => {
+      if (virtualDisplayId <= 0) throw new Error(SECOND_SCREEN_DISPLAY_UNAVAILABLE)
       stopSecondScreenFallback()
       secondScreenFramesRef.current = 0
       setSecondScreen((p) => (p.token === token ? { ...p, framesSent: 0 } : p))
@@ -732,6 +765,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
         const startRes = await window.easyRemoteNative.startNativeMediaStream({
           streamId: `ss_${token}`,
           displayId: virtualDisplayId,
+          requireExactDisplay: true,
           width: capW,
           height: capH,
           fps: codec === 'jpeg' ? Math.min(60, fps) : fps,
@@ -776,6 +810,56 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
       stopSecondScreenFallback,
     ]
   )
+
+  const stopWirelessSecondScreen = useCallback(async (lastError?: string) => {
+    if (secondScreenFsmRef.current.getState() !== SECOND_SCREEN_STATES.IDLE) {
+      transitionSecondScreen(SECOND_SCREEN_STATES.STOPPING, { reason: 'stop' })
+    }
+    stopSecondScreenRtcPeers()
+    stopSecondScreenFallback()
+    secondScreenPendingScreenRef.current = null
+    secondScreenFramesRef.current = 0
+    const ss = secondScreenRef.current
+    const stoppedState: SecondScreenState = {
+      ...ss,
+      active: false,
+      connecting: false,
+      connectedTargetId: null,
+      clientConnected: false,
+      receiverDevice: undefined,
+      framesSent: 0,
+      token: undefined,
+      lanUrl: undefined,
+      virtualDisplayId: undefined,
+      captureEngine: undefined,
+      lastError,
+    }
+    secondScreenRef.current = stoppedState
+    setSecondScreen(stoppedState)
+    if (ss.token) {
+      await window.easyRemoteNative?.stopNativeMediaStream?.(`ss_${ss.token}`).catch(() => {})
+      const httpBase = signalingRef.current?.getHttpBaseUrl() || DEFAULT_LOCAL_HTTP_URL
+      await deleteSecondScreenSession({ baseUrl: httpBase, signalingToken, accountToken }, ss.token).catch(() => {})
+    }
+    if (ss.virtualDisplayId && window.easyRemoteNative?.removeVirtualDisplay) {
+      await window.easyRemoteNative.removeVirtualDisplay(ss.virtualDisplayId).catch(() => {})
+    }
+    if (!transitionSecondScreen(SECOND_SCREEN_STATES.IDLE, { reason: 'stopped' })) {
+      secondScreenFsmRef.current.reset(SECOND_SCREEN_STATES.IDLE)
+    }
+    pushToast('info', '已关闭无线副屏并释放 macOS 虚拟显示器')
+  }, [
+    pushToast,
+    secondScreenFramesRef,
+    secondScreenPendingScreenRef,
+    secondScreenRef,
+    setSecondScreen,
+    signalingRef,
+    signalingToken,
+    accountToken,
+    stopSecondScreenFallback,
+    stopSecondScreenRtcPeers,
+  ])
 
   const reconfigureWirelessSecondScreenDisplay = useCallback(
     async (
@@ -905,6 +989,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
             actualPixH = Number(vres.pixelHeight || (hiDPI ? actualLogH * 2 : actualLogH))
           }
         }
+        if (newDisplayId <= 0) throw new Error(SECOND_SCREEN_DISPLAY_UNAVAILABLE)
 
         const updated: SecondScreenState = {
           ...secondScreenRef.current,
@@ -943,6 +1028,9 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
           }
         }
         pushToast('success', `已自适应副屏：逻辑 ${actualLogW}×${actualLogH}（高清输出 ${actualPixW}×${actualPixH}）`)
+      } catch {
+        await stopWirelessSecondScreen(SECOND_SCREEN_DISPLAY_UNAVAILABLE)
+        pushToast('error', SECOND_SCREEN_DISPLAY_UNAVAILABLE)
       } finally {
         secondScreenReconfigBusyRef.current = false
         if (secondScreenFsmRef.current.getState() === SECOND_SCREEN_STATES.RECONFIGURING && secondScreenRef.current.active) {
@@ -993,6 +1081,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
       signalingRef,
       startSecondScreenCapturePipeline,
       stopSecondScreenFallback,
+      stopWirelessSecondScreen,
     ]
   )
 
@@ -1045,8 +1134,8 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
         frameRate: fps,
         lastError: undefined,
       }))
+      let virtualDisplayId = 0
       try {
-        let virtualDisplayId = 0
         let actualLogW = w
         let actualLogH = h
         let actualPixW = hiDPI ? w * 2 : w
@@ -1067,6 +1156,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
             actualPixH = Number(vres.pixelHeight || (hiDPI ? actualLogH * 2 : actualLogH))
           }
         }
+        if (virtualDisplayId <= 0) throw new Error(SECOND_SCREEN_DISPLAY_UNAVAILABLE)
 
         const httpBase = signalingRef.current?.getHttpBaseUrl() || DEFAULT_LOCAL_HTTP_URL
         const resp = await createSecondScreenSession(
@@ -1110,8 +1200,16 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
         setSecondScreen(nextState)
 
         await startSecondScreenCapturePipeline(token, virtualDisplayId, actualLogW, actualLogH, fps, codec, actualPixW, actualPixH)
-        pushToast('success', `无线副屏已启动 (Display ID: ${virtualDisplayId || '主屏'})，扫码即可扩展`)
+        pushToast('success', '无线副屏已启动，扫码即可扩展')
       } catch (err: any) {
+        if (virtualDisplayId > 0 && secondScreenRef.current.virtualDisplayId === virtualDisplayId) {
+          await stopWirelessSecondScreen(err?.message || '启动无线副屏失败')
+          pushToast('error', err?.message || '启动无线副屏失败')
+          return
+        }
+        if (virtualDisplayId > 0) {
+          await window.easyRemoteNative?.removeVirtualDisplay?.(virtualDisplayId).catch(() => {})
+        }
         if (!transitionSecondScreen(SECOND_SCREEN_STATES.IDLE, { reason: 'start_failed' })) {
           secondScreenFsmRef.current.reset(SECOND_SCREEN_STATES.IDLE)
         }
@@ -1134,6 +1232,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
       accountToken,
       startSecondScreenCapturePipeline,
       stopSecondScreenFallback,
+      stopWirelessSecondScreen,
     ]
   )
 
@@ -1148,54 +1247,6 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
     },
     [reconfigureWirelessSecondScreenDisplay, secondScreenRef, setSecondScreen]
   )
-
-  const stopWirelessSecondScreen = useCallback(async () => {
-    if (secondScreenFsmRef.current.getState() !== SECOND_SCREEN_STATES.IDLE) {
-      transitionSecondScreen(SECOND_SCREEN_STATES.STOPPING, { reason: 'stop' })
-    }
-    stopSecondScreenRtcPeers()
-    stopSecondScreenFallback()
-    secondScreenPendingScreenRef.current = null
-    secondScreenFramesRef.current = 0
-    const ss = secondScreenRef.current
-    if (ss.token) {
-      await window.easyRemoteNative?.stopNativeMediaStream?.(`ss_${ss.token}`).catch(() => {})
-      const httpBase = signalingRef.current?.getHttpBaseUrl() || DEFAULT_LOCAL_HTTP_URL
-      await deleteSecondScreenSession({ baseUrl: httpBase, signalingToken, accountToken }, ss.token)
-    }
-    if (ss.virtualDisplayId && window.easyRemoteNative?.removeVirtualDisplay) {
-      await window.easyRemoteNative.removeVirtualDisplay(ss.virtualDisplayId).catch(() => {})
-    }
-    setSecondScreen((p) => ({
-      ...p,
-      active: false,
-      connecting: false,
-      connectedTargetId: null,
-      clientConnected: false,
-      receiverDevice: undefined,
-      framesSent: 0,
-      token: undefined,
-      lanUrl: undefined,
-      virtualDisplayId: undefined,
-      captureEngine: undefined,
-      lastError: undefined,
-    }))
-    if (!transitionSecondScreen(SECOND_SCREEN_STATES.IDLE, { reason: 'stopped' })) {
-      secondScreenFsmRef.current.reset(SECOND_SCREEN_STATES.IDLE)
-    }
-    pushToast('info', '已关闭无线副屏并释放 macOS 虚拟显示器')
-  }, [
-    pushToast,
-    secondScreenFramesRef,
-    secondScreenPendingScreenRef,
-    secondScreenRef,
-    setSecondScreen,
-    signalingRef,
-    signalingToken,
-    accountToken,
-    stopSecondScreenFallback,
-    stopSecondScreenRtcPeers,
-  ])
 
   const flipSecondScreenOrientation = useCallback(async () => {
     const nextDir = secondScreenRef.current.direction === 'landscape' ? 'portrait' : 'landscape'

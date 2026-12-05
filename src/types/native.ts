@@ -310,7 +310,7 @@ export interface EasyRemoteNativeBridge {
   promptTouchIdUnlock?: (deviceKey: string, reason?: string) => Promise<{ ok: boolean; password?: string; cancelled?: boolean; error?: string }>
   onFullscreenChanged?: (cb: (payload: { fullscreen: boolean }) => void) => () => void
   getCaptureSourceId: (targetDisplayId?: number) => Promise<{ ok: boolean; sourceId?: string; name?: string; displayId?: number; width?: number; height?: number; scaleFactor?: number; pixelWidth?: number; pixelHeight?: number; matchedTarget?: boolean; screenRecordingStatus?: string; error?: string }>
-  captureDisplayFrame?: (opts?: { targetDisplayId?: number; maxEdge?: number; quality?: number }) => Promise<{ ok: boolean; dataUrl?: string; width?: number; height?: number; matchedTarget?: boolean; screenRecordingStatus?: string; error?: string }>
+  captureDisplayFrame?: (opts?: { targetDisplayId?: number; maxEdge?: number; quality?: number; requireExactDisplay?: boolean }) => Promise<{ ok: boolean; dataUrl?: string; width?: number; height?: number; matchedTarget?: boolean; screenRecordingStatus?: string; error?: string }>
   selectCaptureDisplay: (index: number) => Promise<{ ok: boolean; selectedMonitorIndex: number }>
   injectInput: (cmd: Record<string, unknown>) => Promise<{ ok: boolean; trusted?: boolean; [k: string]: any }>
   setPrivacyScreen: (opts: { mode: string; screensaverPreset?: string; customWallpaper?: string }) => Promise<{ ok: boolean; active: boolean }>

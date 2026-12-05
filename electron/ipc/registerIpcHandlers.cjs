@@ -401,13 +401,15 @@ function registerIpcHandlers(deps) {
       process.platform === 'darwin' ? systemPreferences.getMediaAccessStatus('screen') : 'granted'
     try {
       const wanted = Number(opts?.targetDisplayId || 0)
+      const requireExactDisplay = opts?.requireExactDisplay === true
       const maxEdge = Math.min(1920, Math.max(480, Number(opts?.maxEdge || 1600)))
       const quality = Math.min(92, Math.max(35, Number(opts?.quality || 72)))
       const displays = screen.getAllDisplays()
-      const matchedDisplay =
-        (wanted > 0 && displays.find((d) => String(d.id) === String(wanted))) ||
-        displays[state.selectedMonitorIndex] ||
-        screen.getPrimaryDisplay()
+      const requestedDisplay = wanted > 0 && displays.find((d) => Number(d.id) === wanted)
+      if (requireExactDisplay && !requestedDisplay) {
+        return { ok: false, error: 'requested_display_unavailable', screenRecordingStatus: screenStatus }
+      }
+      const matchedDisplay = requestedDisplay || displays[state.selectedMonitorIndex] || screen.getPrimaryDisplay()
       const dw = Math.max(1, matchedDisplay?.size?.width || 1920)
       const dh = Math.max(1, matchedDisplay?.size?.height || 1080)
       const scale = maxEdge / Math.max(dw, dh)
@@ -419,8 +421,9 @@ function registerIpcHandlers(deps) {
           displayId: matchedDisplay?.id || wanted || 0,
           maxEdge,
           quality,
+          requireExactDisplay,
         })
-        if (nativeShot?.ok && nativeShot.dataUrl) {
+        if (nativeShot?.ok && nativeShot.dataUrl && (!requireExactDisplay || nativeShot.matchedTarget === true)) {
           return {
             ok: true,
             dataUrl: nativeShot.dataUrl,
@@ -436,10 +439,11 @@ function registerIpcHandlers(deps) {
         types: ['screen'],
         thumbnailSize: { width: thumbW, height: thumbH },
       })
-      const target =
-        (wanted > 0 && sources.find((s) => s.display_id && String(s.display_id) === String(wanted))) ||
-        sources[state.selectedMonitorIndex] ||
-        sources[0]
+      const requestedSource = wanted > 0 && sources.find((s) => Number(s.display_id) === wanted)
+      if (requireExactDisplay && !requestedSource) {
+        return { ok: false, error: 'requested_display_unavailable', screenRecordingStatus: screenStatus }
+      }
+      const target = requestedSource || sources[state.selectedMonitorIndex] || sources[0]
       if (!target) {
         return {
           ok: false,
