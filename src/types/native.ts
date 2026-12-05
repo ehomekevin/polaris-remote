@@ -320,6 +320,16 @@ export interface EasyRemoteNativeBridge {
   createVirtualDisplay: (opts: { width: number; height: number; refreshRate?: number; hiDPI?: boolean; name?: string; extraModes?: Array<{ width: number; height: number }> }) => Promise<{ ok: boolean; displayId?: number; logicalWidth?: number; logicalHeight?: number; pixelWidth?: number; pixelHeight?: number; actualHiDPI?: boolean; error?: string }>
   switchVirtualDisplayMode?: (opts: { displayId: number; width: number; height: number; hiDPI?: boolean; refreshRate?: number; extraModes?: Array<{ width: number; height: number }> }) => Promise<{ ok: boolean; ready?: boolean; displayId?: number; logicalWidth?: number; logicalHeight?: number; pixelWidth?: number; pixelHeight?: number; actualHiDPI?: boolean; error?: string }>
   removeVirtualDisplay: (displayId?: number) => Promise<{ ok: boolean; virtualCount?: number }>
+  onVirtualDisplayMetricsChanged?: (
+    cb: (payload: {
+      displayId: number
+      logicalWidth: number
+      logicalHeight: number
+      pixelWidth: number
+      pixelHeight: number
+      scaleFactor: number
+    }) => void
+  ) => () => void
   clipboardRead: () => Promise<{ ok: boolean; text: string }>
   clipboardWrite: (text: string) => Promise<{ ok: boolean }>
   clipboardWriteImage?: (base64: string) => Promise<{ ok: boolean }>
@@ -726,6 +736,7 @@ export interface EasyRemoteNativeBridge {
   lanHostStatus?: () => Promise<{
     ok: boolean
     running: boolean
+    secondScreenHub?: boolean
     externalServerDetected?: boolean
     port: number
     discoveryPort: number
@@ -734,6 +745,31 @@ export interface EasyRemoteNativeBridge {
     deviceName: string
     fingerprint: string
     clients: number
+    error?: string
+  }>
+  lanSecondScreenSession?: (opts: {
+    action: 'create' | 'delete'
+    token?: string
+    hostClientId?: string
+    virtualDisplayId?: number
+    width?: number
+    height?: number
+    fps?: number
+    orientation?: 'landscape' | 'portrait'
+  }) => Promise<{
+    ok: boolean
+    port?: number
+    deleted?: boolean
+    session?: {
+      token: string
+      hostKey: string
+      hostClientId: string
+      virtualDisplayId: number
+      width: number
+      height: number
+      fps: number
+      lanUrl: string
+    }
     error?: string
   }>
   lanSetDiscoverable?: (enabled: boolean) => Promise<{ ok: boolean; allowLanDiscovery: boolean }>

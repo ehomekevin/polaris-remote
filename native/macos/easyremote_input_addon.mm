@@ -234,23 +234,46 @@ static id buildVirtualDisplaySettings(int w, int h, double rr, BOOL hiDPI, NSArr
   Class modeCls = NSClassFromString(@"CGVirtualDisplayMode");
   Class settingsCls = NSClassFromString(@"CGVirtualDisplaySettings");
   if (!modeCls || !settingsCls) return nil;
-  int scaleMul = hiDPI ? 2 : 1;
+  // Keep hiDPI enabled on standard desktop displays so macOS System Settings -> Displays exposes
+  // real Retina scaling options (Larger Text / Default / 2K HiDPI / More Space / Native 4K) just like a physical monitor.
+  BOOL enableHiDPI = hiDPI || (std::max(w, h) >= 1920);
   NSMutableArray* modeSpecs = [NSMutableArray array];
   NSMutableSet* seenKeys = [NSMutableSet set];
-  [seenKeys addObject:[NSString stringWithFormat:@"%dx%d", w, h]];
-  [modeSpecs addObject:@[@(w), @(h)]];
+  auto addMode = [&](int mw, int mh) {
+    mw = std::min(3840, std::max(480, mw)) & ~1;
+    mh = std::min(3840, std::max(480, mh)) & ~1;
+    if (mw <= 0 || mh <= 0) return;
+    NSString* k = [NSString stringWithFormat:@"%dx%d", mw, mh];
+    if ([seenKeys containsObject:k]) return;
+    [seenKeys addObject:k];
+    [modeSpecs addObject:@[@(mw), @(mh)]];
+  };
+
+  addMode(w, h);
+  double aspect = (h > 0) ? ((double)w / (double)h) : (16.0 / 9.0);
+  BOOL isLandscape16x9 = (w >= h && std::fabs(aspect - (16.0 / 9.0)) < 0.09);
+  if (isLandscape16x9) {
+    // Full macOS 4K external monitor scaling ladder:
+    // 3840x2160 (1x native 4K), 3008x1692 (2x HiDPI), 2560x1440 (2x HiDPI), 1920x1080 (2x HiDPI = 4K),
+    // 1600x900 (2x HiDPI), 1280x720 (2x HiDPI = 2560x1440)
+    const int std16x9[][2] = {
+      {3840, 2160},
+      {3008, 1692},
+      {2560, 1440},
+      {1920, 1080},
+      {1600, 900},
+      {1280, 720}
+    };
+    for (size_t i = 0; i < sizeof(std16x9) / sizeof(std16x9[0]); i++) {
+      addMode(std16x9[i][0], std16x9[i][1]);
+    }
+  }
   if (extraModes) {
     for (id item in extraModes) {
       if (![item isKindOfClass:[NSDictionary class]]) continue;
       int ew = [item[@"width"] respondsToSelector:@selector(intValue)] ? [item[@"width"] intValue] : 0;
       int eh = [item[@"height"] respondsToSelector:@selector(intValue)] ? [item[@"height"] intValue] : 0;
-      ew = std::min(3840, std::max(480, ew)) & ~1;
-      eh = std::min(3840, std::max(480, eh)) & ~1;
-      if (ew * scaleMul > 4096 || eh * scaleMul > 4096) continue;
-      NSString* k = [NSString stringWithFormat:@"%dx%d", ew, eh];
-      if ([seenKeys containsObject:k]) continue;
-      [seenKeys addObject:k];
-      [modeSpecs addObject:@[@(ew), @(eh)]];
+      addMode(ew, eh);
     }
   }
   NSMutableArray* modeObjs = [NSMutableArray array];
@@ -263,7 +286,7 @@ static id buildVirtualDisplaySettings(int w, int h, double rr, BOOL hiDPI, NSArr
     if (mObj) [modeObjs addObject:mObj];
   }
   id settings = [[settingsCls alloc] init];
-  [settings setValue:@(hiDPI ? 1 : 0) forKey:@"hiDPI"];
+  [settings setValue:@(enableHiDPI ? 1 : 0) forKey:@"hiDPI"];
   if (modeObjs.count > 0) {
     [settings setValue:modeObjs forKey:@"modes"];
   }
@@ -897,12 +920,11 @@ static std::string runCommandJson(const std::string& inputStr) {
       double rawRr = [cmd[@"refreshRate"] respondsToSelector:@selector(doubleValue)] ? [cmd[@"refreshRate"] doubleValue] : 60.0;
       double rr = (rawRr >= 90.0) ? 120.0 : 60.0;
       BOOL hiDPI = [cmd[@"hiDPI"] boolValue];
+      if (w * 2 > 6016 || h * 2 > 6016) {
+        hiDPI = NO;
+      }
       int scaleMul = hiDPI ? 2 : 1;
       int maxLogSide = std::max(w, h);
-      if (w * scaleMul > 4096 || h * scaleMul > 4096) {
-        hiDPI = NO;
-        scaleMul = 1;
-      }
 
       NSArray* extraModes = [cmd[@"extraModes"] isKindOfClass:[NSArray class]] ? cmd[@"extraModes"] : nil;
       if (extraModes) {
@@ -912,14 +934,17 @@ static std::string runCommandJson(const std::string& inputStr) {
           int eh = [item[@"height"] respondsToSelector:@selector(intValue)] ? [item[@"height"] intValue] : 0;
           ew = std::min(3840, std::max(480, ew)) & ~1;
           eh = std::min(3840, std::max(480, eh)) & ~1;
-          if (ew * scaleMul <= 4096 && eh * scaleMul <= 4096) {
+          if (ew * scaleMul <= 6016 && eh * scaleMul <= 6016) {
             maxLogSide = std::max(maxLogSide, std::max(ew, eh));
           }
         }
       }
-      // Symmetric max capacity accommodates both portrait & landscape on the same virtual display
-      int maxBound = std::min(4096, std::max(2560, maxLogSide * scaleMul));
-      NSString* vName = [cmd[@"name"] isKindOfClass:[NSString class]] ? cmd[@"name"] : @"EasyRemote Virtual Display";
+      // 6016px backing allows real macOS 4K Retina scaled modes (2560x1440@2x = 5120x2880, 3008x1692@2x = 6016x3384)
+      // while keeping 3840x2160 as 1x native 4K without allocating an 8K framebuffer.
+      double aspect = (h > 0) ? ((double)w / (double)h) : (16.0 / 9.0);
+      BOOL isLandscape16x9 = (w >= h && std::fabs(aspect - (16.0 / 9.0)) < 0.09);
+      int maxBound = isLandscape16x9 ? 6016 : std::min(6016, std::max(3840, maxLogSide * scaleMul));
+      NSString* vName = [cmd[@"name"] isKindOfClass:[NSString class]] ? cmd[@"name"] : @"Polaris 4K 虚拟扩展屏";
 
       Class descCls = NSClassFromString(@"CGVirtualDisplayDescriptor");
       Class dispCls = NSClassFromString(@"CGVirtualDisplay");
@@ -931,8 +956,17 @@ static std::string runCommandJson(const std::string& inputStr) {
       [desc setValue:vName forKey:@"name"];
       [desc setValue:@(maxBound) forKey:@"maxPixelsWide"];
       [desc setValue:@(maxBound) forKey:@"maxPixelsHigh"];
-      double sideMm = ((double)std::max(w, h) <= 1500.0) ? 280.0 : 480.0;
-      CGSize physSize = CGSizeMake(sideMm, sideMm);
+      // Match real display physical aspect ratio (e.g. 27" 16:9 4K monitor = 597x336mm) so macOS scales icons & fonts accurately.
+      double physWmm = 597.0;
+      double physHmm = 336.0;
+      if (w >= h) {
+        physWmm = (maxLogSide <= 1500 && !isLandscape16x9) ? 310.0 : 597.0;
+        physHmm = std::max(120.0, physWmm * ((double)h / (double)std::max(1, w)));
+      } else {
+        physHmm = 336.0;
+        physWmm = std::max(120.0, physHmm * ((double)w / (double)std::max(1, h)));
+      }
+      CGSize physSize = CGSizeMake(physWmm, physHmm);
       [desc setValue:[NSValue valueWithSize:NSSizeFromCGSize(physSize)] forKey:@"sizeInMillimeters"];
       static uint32_t sVirtualSerial = 1;
       uint32_t nextSerial = sVirtualSerial++;
@@ -988,7 +1022,7 @@ static std::string runCommandJson(const std::string& inputStr) {
       double rawRr = [cmd[@"refreshRate"] respondsToSelector:@selector(doubleValue)] ? [cmd[@"refreshRate"] doubleValue] : 60.0;
       double rr = (rawRr >= 90.0) ? 120.0 : 60.0;
       BOOL hiDPI = [cmd[@"hiDPI"] respondsToSelector:@selector(boolValue)] ? [cmd[@"hiDPI"] boolValue] : YES;
-      if (w * (hiDPI ? 2 : 1) > 4096 || h * (hiDPI ? 2 : 1) > 4096) {
+      if (w * 2 > 6016 || h * 2 > 6016) {
         hiDPI = NO;
       }
       NSArray* extraModes = [cmd[@"extraModes"] isKindOfClass:[NSArray class]] ? cmd[@"extraModes"] : nil;
@@ -1025,11 +1059,11 @@ static std::string runCommandJson(const std::string& inputStr) {
       }
 
       CFIndex count = CFArrayGetCount(modes);
-      if (hiDPI && w > 0 && h > 0) {
+      if (w > 0 && h > 0) {
         CGDisplayModeRef targetMode = nullptr;
-        CGDisplayModeRef fallbackGuiHi = nullptr;
-        CGDisplayModeRef fallbackAnyHi = nullptr;
-        CGDisplayModeRef closestSameOrientHi = nullptr;
+        CGDisplayModeRef fallbackGuiMatch = nullptr;
+        CGDisplayModeRef fallbackAnyMatch = nullptr;
+        CGDisplayModeRef closestSameOrient = nullptr;
         int bestDiff = INT_MAX;
         BOOL bestUsable = NO;
         BOOL wantLandscape = (w >= h);
@@ -1041,16 +1075,28 @@ static std::string runCommandJson(const std::string& inputStr) {
           size_t mh = CGDisplayModeGetHeight(m);
           size_t pw = CGDisplayModeGetPixelWidth(m);
           size_t ph = CGDisplayModeGetPixelHeight(m);
-          if (mw == (size_t)w && mh == (size_t)h && pw == (size_t)(w * 2) && ph == (size_t)(h * 2)) {
-            if (isUsable || !targetMode) targetMode = m;
-            if (isUsable) break;
-          }
-          if (mw == (size_t)w && mh == (size_t)h && pw > mw) {
-            if (isUsable && !fallbackGuiHi) fallbackGuiHi = m;
-            if (!fallbackAnyHi) fallbackAnyHi = m;
+          BOOL modeIsHiDPI = (pw > mw);
+          if (hiDPI) {
+            if (mw == (size_t)w && mh == (size_t)h && pw == (size_t)(w * 2) && ph == (size_t)(h * 2)) {
+              if (isUsable || !targetMode) targetMode = m;
+              if (isUsable) break;
+            }
+            if (mw == (size_t)w && mh == (size_t)h && modeIsHiDPI) {
+              if (isUsable && !fallbackGuiMatch) fallbackGuiMatch = m;
+              if (!fallbackAnyMatch) fallbackAnyMatch = m;
+            }
+          } else {
+            if (mw == (size_t)w && mh == (size_t)h && pw == (size_t)w && ph == (size_t)h) {
+              if (isUsable || !targetMode) targetMode = m;
+              if (isUsable) break;
+            }
+            if (mw == (size_t)w && mh == (size_t)h && !modeIsHiDPI) {
+              if (isUsable && !fallbackGuiMatch) fallbackGuiMatch = m;
+              if (!fallbackAnyMatch) fallbackAnyMatch = m;
+            }
           }
           BOOL modeLandscape = (mw >= mh);
-          if (pw > mw && modeLandscape == wantLandscape) {
+          if (modeIsHiDPI == hiDPI && modeLandscape == wantLandscape) {
             int dw = std::abs((int)mw - w);
             int dh = std::abs((int)mh - h);
             if (dw <= 140 && dh <= 140) {
@@ -1058,12 +1104,12 @@ static std::string runCommandJson(const std::string& inputStr) {
               if ((isUsable && !bestUsable) || (isUsable == bestUsable && diff < bestDiff)) {
                 bestDiff = diff;
                 bestUsable = isUsable;
-                closestSameOrientHi = m;
+                closestSameOrient = m;
               }
             }
           }
         }
-        if (!targetMode) targetMode = fallbackGuiHi ? fallbackGuiHi : (fallbackAnyHi ? fallbackAnyHi : closestSameOrientHi);
+        if (!targetMode) targetMode = fallbackGuiMatch ? fallbackGuiMatch : (fallbackAnyMatch ? fallbackAnyMatch : closestSameOrient);
         if (targetMode) {
           CGDisplayConfigRef cfg = nullptr;
           BOOL committed = NO;

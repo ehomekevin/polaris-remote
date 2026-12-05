@@ -18,6 +18,8 @@ export interface RemotePeerSummary {
   allowAssist: boolean
   capabilities: Partial<PeerCapabilities>
   publicKeyHex?: string
+  /** Device key the hub verified via register:auth (empty when the peer did not prove key possession). */
+  verifiedPublicKeyHex?: string
   fingerprint?: string
   workspaceId?: string
   directEndpoints?: Array<{
@@ -68,10 +70,19 @@ export interface RegisterPayload {
 type SignalMessage = Record<string, any>
 type Listener = (msg: SignalMessage) => void
 
+/** Must match shared/hubAuth.mjs REGISTER_AUTH_AUDIENCE (kept literal to avoid bundling node:crypto). */
+const REGISTER_AUTH_AUDIENCE = 'polaris-hub-register-v1'
+
 export class SignalingClient {
   private ws: WebSocket | null = null
   private url: string
   private registerPayload: RegisterPayload | null = null
+  /**
+   * Which local secrets this hub may receive. Only the user's authority hub (cloud / self-hosted) gets the account
+   * token; only authority hubs and this device's own LAN hub get the assist code. Peer hubs (another device's
+   * LocalLanHost, direct-connect targets) get neither. Default: send nothing secret.
+   */
+  private credentialPolicy: { accountToken: boolean; assistCode: boolean } = { accountToken: false, assistCode: false }
   private listeners = new Set<Listener>()
   private statusListeners = new Set<(connected: boolean, rttMs: number, lanIps: string[]) => void>()
   private pendingRpc = new Map<
@@ -82,12 +93,18 @@ export class SignalingClient {
   private pingTimer: number | null = null
   private pongTimeoutTimer: number | null = null
   private lastPongAt = 0
+  private lastPingSentAt = 0
+  private probeGraceUntil = 0
   private reconnectAttempts = 0
   private onlineHandler: (() => void) | null = null
   private disposed = false
   private authToken = ''
   private accountToken = ''
   private lowPowerMode = false
+  private hubNonce = ''
+  private registerAuthSentFor = ''
+  /** Device key this hub connection has verified for our clientId (set after register:auth_result ok). */
+  public verifiedPublicKeyHex = ''
   public connected = false
   public rttMs = 0
   public lanIps: string[] = []
@@ -114,6 +131,10 @@ export class SignalingClient {
 
   getAccountToken(): string {
     return this.accountToken
+  }
+
+  getBufferedAmount(): number {
+    return this.ws && this.ws.readyState === WebSocket.OPEN ? this.ws.bufferedAmount : Number.MAX_SAFE_INTEGER
   }
 
   getHttpBaseUrl(): string {
@@ -145,10 +166,65 @@ export class SignalingClient {
     }
   }
 
+  setCredentialPolicy(policy: { accountToken: boolean; assistCode: boolean }) {
+    const next = { accountToken: Boolean(policy.accountToken), assistCode: Boolean(policy.assistCode) }
+    const changed =
+      next.accountToken !== this.credentialPolicy.accountToken || next.assistCode !== this.credentialPolicy.assistCode
+    this.credentialPolicy = next
+    if (changed && this.connected && this.registerPayload) {
+      this.send({ type: 'register', ...this.buildRegisterMessagePayload() })
+    }
+  }
+
+  /** Register payload with secrets the current hub is not allowed to see removed. */
+  private buildRegisterMessagePayload(): RegisterPayload {
+    const payload = { ...(this.registerPayload as RegisterPayload) }
+    if (!this.credentialPolicy.accountToken) delete (payload as any).accountToken
+    if (!this.credentialPolicy.assistCode) delete (payload as any).assistCode
+    return payload
+  }
+
   setRegisterPayload(payload: RegisterPayload) {
     this.registerPayload = payload
     if (this.connected) {
-      this.send({ type: 'register', ...payload })
+      this.send({ type: 'register', ...this.buildRegisterMessagePayload() })
+      void this.maybeSendRegisterAuth()
+    }
+  }
+
+  /**
+   * Proves possession of the local Ed25519 device key to the hub (nonce-bound), so the hub can protect our
+   * clientId from takeover and stamp our verified key on relayed messages. No-op without a device key (web).
+   */
+  private async maybeSendRegisterAuth() {
+    const ws = this.ws
+    const nonce = this.hubNonce
+    const clientId = this.registerPayload?.clientId || ''
+    if (!ws || !nonce || !clientId || this.registerAuthSentFor === clientId) return
+    const bridge = typeof window !== 'undefined' ? window.easyRemoteNative : undefined
+    if (!bridge?.peerSignChallenge) return
+    this.registerAuthSentFor = clientId
+    try {
+      const signed = await bridge.peerSignChallenge({
+        sessionId: `register:${nonce}`,
+        fromClientId: clientId,
+        targetClientId: REGISTER_AUTH_AUDIENCE,
+      })
+      if (this.ws !== ws || this.hubNonce !== nonce || ws.readyState !== WebSocket.OPEN) return
+      if (!signed?.ok || !signed.signatureHex || !signed.publicKeyHex) return
+      ws.send(
+        JSON.stringify({
+          type: 'register:auth',
+          clientId,
+          registerAuth: {
+            publicKeyHex: signed.publicKeyHex,
+            signatureHex: signed.signatureHex,
+            timestampMs: signed.timestampMs,
+          },
+        })
+      )
+    } catch {
+      if (this.registerAuthSentFor === clientId) this.registerAuthSentFor = ''
     }
   }
 
@@ -231,9 +307,12 @@ export class SignalingClient {
         if (this.ws !== ws) return
         this.connected = true
         this.reconnectAttempts = 0
-        this.lastPongAt = Date.now()
+        const now = Date.now()
+        this.lastPongAt = now
+        this.lastPingSentAt = now
+        this.probeGraceUntil = 0
         if (this.registerPayload) {
-          this.send({ type: 'register', ...this.registerPayload })
+          this.send({ type: 'register', ...this.buildRegisterMessagePayload() })
         }
         this.emitStatus()
         this.startPing()
@@ -247,10 +326,25 @@ export class SignalingClient {
           return
         }
 
+        // Refresh liveness on every valid incoming packet so App Nap / busy loops don't false-timeout
+        this.lastPongAt = Date.now()
+        this.probeGraceUntil = 0
+        this.resetPongWatchdog()
+
         if (msg.type === 'welcome') {
           this.lanIps = Array.isArray(msg.lanIps) ? msg.lanIps : []
+          this.hubNonce = typeof msg.registerNonce === 'string' ? msg.registerNonce : ''
+          this.registerAuthSentFor = ''
+          this.verifiedPublicKeyHex = ''
           this.emitStatus()
+          void this.maybeSendRegisterAuth()
           return
+        }
+
+        if (msg.type === 'register:pending') {
+          void this.maybeSendRegisterAuth()
+        } else if (msg.type === 'register:auth_result') {
+          this.verifiedPublicKeyHex = msg.ok && typeof msg.verifiedPublicKeyHex === 'string' ? msg.verifiedPublicKeyHex : ''
         }
 
         if (msg.type === 'pong' && typeof msg.ts === 'number') {
@@ -281,6 +375,9 @@ export class SignalingClient {
         if (this.ws && this.ws !== ws) return
         this.ws = null
         this.connected = false
+        this.hubNonce = ''
+        this.registerAuthSentFor = ''
+        this.verifiedPublicKeyHex = ''
         this.stopPing()
         this.emitStatus()
         this.scheduleReconnect()
@@ -317,53 +414,72 @@ export class SignalingClient {
     }
   }
 
-  private resetPongWatchdog() {
+  private closeOnPongTimeout() {
+    const staleWs = this.ws
+    this.ws = null
+    this.connected = false
+    this.probeGraceUntil = 0
+    this.stopPing()
+    this.emitStatus()
+    try {
+      staleWs?.close(4000, 'pong_timeout')
+    } catch {
+      // ignore close error on zombie socket
+    }
+    this.scheduleReconnect()
+  }
+
+  private evaluateWatchdogOrProbe(delayTriggerMs = 0) {
+    if (this.disposed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return
+    const now = Date.now()
+    const staleMs = now - this.lastPongAt
+    if (staleMs < this.getPongTimeoutMs()) return
+    const timerSlept = delayTriggerMs > 0 && this.lastPingSentAt > 0 && now - this.lastPingSentAt > this.getPingIntervalMs() * 1.8
+    if (this.probeGraceUntil === 0 || timerSlept) {
+      this.probeGraceUntil = now + 6000
+      this.lastPingSentAt = now
+      this.send({ type: 'ping', ts: now })
+      this.scheduleWatchdogCheck(6000)
+      return
+    }
+    if (now < this.probeGraceUntil) {
+      this.scheduleWatchdogCheck(Math.max(200, this.probeGraceUntil - now))
+      return
+    }
+    this.closeOnPongTimeout()
+  }
+
+  private scheduleWatchdogCheck(delayMs: number) {
     if (this.pongTimeoutTimer !== null) {
       window.clearTimeout(this.pongTimeoutTimer)
       this.pongTimeoutTimer = null
     }
-    const timeoutMs = this.getPongTimeoutMs()
     this.pongTimeoutTimer = window.setTimeout(() => {
       this.pongTimeoutTimer = null
-      if (this.disposed) return
-      const staleMs = Date.now() - this.lastPongAt
-      if (staleMs >= this.getPongTimeoutMs()) {
-        const staleWs = this.ws
-        this.ws = null
-        this.connected = false
-        this.stopPing()
-        this.emitStatus()
-        try {
-          staleWs?.close(4000, 'pong_timeout')
-        } catch {
-          // ignore close error on zombie socket
-        }
-        this.scheduleReconnect()
-      }
-    }, timeoutMs)
+      this.evaluateWatchdogOrProbe(delayMs)
+    }, delayMs)
+  }
+
+  private resetPongWatchdog() {
+    this.scheduleWatchdogCheck(this.getPongTimeoutMs())
   }
 
   private startPing() {
     this.stopPing()
-    this.lastPongAt = Date.now()
+    const now = Date.now()
+    this.lastPongAt = now
+    this.lastPingSentAt = now
+    this.probeGraceUntil = 0
     this.resetPongWatchdog()
-    this.send({ type: 'ping', ts: Date.now() })
+    this.send({ type: 'ping', ts: now })
     this.pingTimer = window.setInterval(() => {
-      if (Date.now() - this.lastPongAt > this.getPongTimeoutMs()) {
-        const staleWs = this.ws
-        this.ws = null
-        this.connected = false
-        this.stopPing()
-        this.emitStatus()
-        try {
-          staleWs?.close(4000, 'pong_timeout')
-        } catch {
-          // ignore close error
-        }
-        this.scheduleReconnect()
+      const tickNow = Date.now()
+      if (tickNow - this.lastPongAt > this.getPongTimeoutMs()) {
+        this.evaluateWatchdogOrProbe(this.getPingIntervalMs())
         return
       }
-      this.send({ type: 'ping', ts: Date.now() })
+      this.lastPingSentAt = tickNow
+      this.send({ type: 'ping', ts: tickNow })
     }, this.getPingIntervalMs())
   }
 

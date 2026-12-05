@@ -9,6 +9,57 @@ export class RoomManager {
     this.roomsById = new Map()
     this.fsmById = new Map()
     this.activeRoomByControlled = new Map()
+    this.openRoomIdsByPair = new Map()
+  }
+
+  pairKey(a, b) {
+    const x = String(a || '')
+    const y = String(b || '')
+    return x < y ? `${x}|${y}` : `${y}|${x}`
+  }
+
+  indexOpenRoom(room) {
+    const key = this.pairKey(room.controllerClientId, room.controlledClientId)
+    let set = this.openRoomIdsByPair.get(key)
+    if (!set) {
+      set = new Set()
+      this.openRoomIdsByPair.set(key, set)
+    }
+    set.add(room.sessionId)
+  }
+
+  unindexOpenRoom(room) {
+    const key = this.pairKey(room.controllerClientId, room.controlledClientId)
+    const set = this.openRoomIdsByPair.get(key)
+    if (!set) return
+    set.delete(room.sessionId)
+    if (set.size === 0) this.openRoomIdsByPair.delete(key)
+  }
+
+  /**
+   * True when a non-closed room links the two peers (optionally the specific sessionId).
+   * Used by the hub to refuse relaying session-bound traffic between unrelated peers.
+   */
+  hasOpenRoomBetween(clientA, clientB, sessionId = '') {
+    if (!clientA || !clientB) return false
+    if (sessionId) {
+      const room = this.roomsById.get(sessionId)
+      if (!room || room.state === ROOM_STATES.CLOSED) return false
+      return (
+        (room.controllerClientId === clientA && room.controlledClientId === clientB) ||
+        (room.controllerClientId === clientB && room.controlledClientId === clientA)
+      )
+    }
+    const set = this.openRoomIdsByPair.get(this.pairKey(clientA, clientB))
+    return Boolean(set && set.size > 0)
+  }
+
+  /** Returns the room when `clientId` is one of its members, else null. */
+  getRoomForMember(sessionId, clientId) {
+    const room = sessionId ? this.roomsById.get(sessionId) : null
+    if (!room || !clientId) return null
+    if (room.controllerClientId !== clientId && room.controlledClientId !== clientId) return null
+    return room
   }
 
   createRoom({
@@ -45,7 +96,10 @@ export class RoomManager {
       transportMode: 'auto',
     }
     this.fsmById.set(sessionId, fsm)
+    const replaced = this.roomsById.get(sessionId)
+    if (replaced) this.unindexOpenRoom(replaced)
     this.roomsById.set(sessionId, room)
+    this.indexOpenRoom(room)
     if (!deferTakeover) {
       this.activeRoomByControlled.set(controlledClientId, sessionId)
     }
@@ -103,6 +157,7 @@ export class RoomManager {
     }
     const res = fsm.transition(ROOM_STATES.CLOSED, { reason })
     if (!res.ok) return null
+    this.unindexOpenRoom(room)
     room.state = fsm.getState()
     room.closedAt = res.at
     room.closeReason = reason

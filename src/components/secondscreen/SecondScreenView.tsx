@@ -4,13 +4,62 @@ import { useApp } from '../../context/AppContext'
 import { SlidingSegmented } from '../common/SlidingControls'
 import { generateQrMatrix } from '../../utils/qrCode'
 
-const PRESET_PROFILES = [
-  { id: 'auto', label: '跟随设备 (自动)', width: 1280, height: 720, desc: '按扫码设备适配' },
-  { id: 'ipad-11', label: 'iPad Pro 11"', width: 1194, height: 834, desc: '1194×834' },
-  { id: 'ipad-13', label: 'iPad Pro 13"', width: 1376, height: 1032, desc: '1376×1032' },
-  { id: 'iphone-15-pm', label: 'iPhone 15 Pro Max', width: 1290, height: 2796, desc: '1290×2796' },
-  { id: 'fhd', label: '通用平板 1080P', width: 1920, height: 1080, desc: '1920×1080' },
-  { id: '2k', label: '超清副屏 2K', width: 2560, height: 1440, desc: '2560×1440' },
+interface ResolutionPreset {
+  id: string
+  label: string
+  width: number
+  height: number
+  desc: string
+  hiDPI?: boolean
+  preferCodec?: 'h264' | 'jpeg'
+}
+
+const PRESET_PROFILES: ResolutionPreset[] = [
+  { id: 'auto', label: '自适应分辨率', width: 1920, height: 1080, hiDPI: true, desc: '同系统外接屏 · 自动 HiDPI 适配' },
+  {
+    id: '4k-hidpi',
+    label: '4K 默认 (HiDPI)',
+    width: 1920,
+    height: 1080,
+    hiDPI: true,
+    preferCodec: 'h264',
+    desc: '逻辑 1080P · 物理 3840×2160',
+  },
+  {
+    id: '4k-2k-hidpi',
+    label: '4K 更多空间 (2K HiDPI)',
+    width: 2560,
+    height: 1440,
+    hiDPI: true,
+    preferCodec: 'h264',
+    desc: '逻辑 1440P · 4K 超采样锐利字体',
+  },
+  {
+    id: '4k-large-hidpi',
+    label: '4K 较大文字 (720P HiDPI)',
+    width: 1280,
+    height: 720,
+    hiDPI: true,
+    preferCodec: 'h264',
+    desc: '逻辑 720P · 客厅大图标大字号',
+  },
+  {
+    id: '4k-native',
+    label: '4K 原生 2160P',
+    width: 3840,
+    height: 2160,
+    hiDPI: false,
+    preferCodec: 'h264',
+    desc: '3840×2160 · 1:1 无缩放',
+  },
+  {
+    id: 'fhd',
+    label: '1080P FHD',
+    width: 1920,
+    height: 1080,
+    hiDPI: false,
+    desc: '1920×1080 · 通用低负载',
+  },
 ]
 
 export const SecondScreenView: React.FC = () => {
@@ -21,12 +70,13 @@ export const SecondScreenView: React.FC = () => {
     startWirelessSecondScreen,
     stopWirelessSecondScreen,
     setSecondScreenScaleMode,
+    decideSecondScreenPair,
     pushToast,
   } = useApp()
 
   const [presetId, setPresetId] = useState('auto')
   const [hiDPI, setHiDPI] = useState(true)
-  const [codec, setCodec] = useState<'jpeg' | 'h264'>('jpeg')
+  const [codec, setCodec] = useState<'jpeg' | 'h264'>('h264')
   const [coveLight, setCoveLight] = useState<'warm' | 'cool'>('warm')
   const [copied, setCopied] = useState(false)
 
@@ -37,18 +87,41 @@ export const SecondScreenView: React.FC = () => {
   )
 
   const isAutoMode = presetId === 'auto'
-  const activeW =
-    secondScreen.active && secondScreen.width
-      ? secondScreen.width
-      : secondScreen.direction === 'landscape'
-        ? Math.max(selectedPreset.width, selectedPreset.height)
-        : Math.min(selectedPreset.width, selectedPreset.height)
-  const activeH =
-    secondScreen.active && secondScreen.height
-      ? secondScreen.height
-      : secondScreen.direction === 'landscape'
-        ? Math.min(selectedPreset.width, selectedPreset.height)
-        : Math.max(selectedPreset.width, selectedPreset.height)
+  const presetW =
+    secondScreen.direction === 'landscape'
+      ? Math.max(selectedPreset.width, selectedPreset.height)
+      : Math.min(selectedPreset.width, selectedPreset.height)
+  const presetH =
+    secondScreen.direction === 'landscape'
+      ? Math.min(selectedPreset.width, selectedPreset.height)
+      : Math.max(selectedPreset.width, selectedPreset.height)
+  const activeW = secondScreen.active && secondScreen.width ? secondScreen.width : presetW
+  const activeH = secondScreen.active && secondScreen.height ? secondScreen.height : presetH
+  const rawPixW =
+    secondScreen.active && secondScreen.pixelWidth
+      ? secondScreen.pixelWidth
+      : hiDPI
+        ? activeW * 2
+        : activeW
+  const rawPixH =
+    secondScreen.active && secondScreen.pixelHeight
+      ? secondScreen.pixelHeight
+      : hiDPI
+        ? activeH * 2
+        : activeH
+  const streamScale = Math.max(rawPixW, rawPixH) > 3840 ? 3840 / Math.max(rawPixW, rawPixH) : 1
+  const outputPixW = Math.max(2, Math.round(rawPixW * streamScale) & ~1)
+  const outputPixH = Math.max(2, Math.round(rawPixH * streamScale) & ~1)
+
+  const handleSelectPreset = (p: ResolutionPreset) => {
+    setPresetId(p.id)
+    if (typeof p.hiDPI === 'boolean') {
+      setHiDPI(p.hiDPI)
+    }
+    if (p.preferCodec) {
+      setCodec(p.preferCodec)
+    }
+  }
 
   const handleToggleScreen = () => {
     if (secondScreen.connecting) return
@@ -56,8 +129,8 @@ export const SecondScreenView: React.FC = () => {
       void stopWirelessSecondScreen()
     } else {
       void startWirelessSecondScreen({
-        width: activeW,
-        height: activeH,
+        width: presetW,
+        height: presetH,
         fps: secondScreen.frameRate,
         hiDPI,
         codec,
@@ -102,17 +175,17 @@ export const SecondScreenView: React.FC = () => {
         <div>
           <h1 className="er-t-page text-[var(--er-text)]">无线副屏</h1>
           <p className="mt-1 text-[13px] xl:text-[14px] text-[var(--er-text-2)]">
-            CGVirtualDisplay 硬件加速虚拟扩展屏 · 手机/平板浏览器扫码免装 App 直连
+            CGVirtualDisplay 原生虚拟显示器 · 支持在 macOS「系统设置 → 显示器」中直接调缩放并实时同步
           </p>
         </div>
 
         <div className="flex items-center gap-3">
           <div className="mr-1 text-right">
             <div className="er-t-kpi-md text-[var(--er-text)]">
-              {activeW}×{activeH}
+              {outputPixW}×{outputPixH}
             </div>
             <div className="mt-0.5 text-[11px] font-medium text-[var(--er-text-3)]">
-              {hiDPI ? '2x HiDPI' : '1x 标准'} · {secondScreen.frameRate}Hz
+              {outputPixW !== activeW ? `逻辑 ${activeW}×${activeH} · 2x HiDPI` : '1:1 原生'} · {secondScreen.frameRate}Hz · {codec === 'h264' ? 'H.264' : 'JPEG'}
             </div>
           </div>
 
@@ -214,6 +287,47 @@ export const SecondScreenView: React.FC = () => {
       <div className="grid grid-cols-1 gap-4 xl:gap-6 lg:grid-cols-12">
         {/* Left: Porcelain QR Card */}
         <div className="er-card flex flex-col justify-center p-5 lg:col-span-5">
+          {(secondScreen.pairRequests || []).length > 0 && (
+            <div className="mb-4 space-y-2" aria-label="副屏接入请求">
+              {(secondScreen.pairRequests || []).map((req) => (
+                <div
+                  key={req.pairId}
+                  className="flex items-center gap-3 rounded-xl border border-[var(--er-border)] bg-[var(--er-subtle)] px-3 py-2.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[12px] font-semibold text-[var(--er-text)]">
+                      {req.deviceLabel || '未知设备'} 请求接入无线副屏
+                    </div>
+                    <div className="text-[11px] text-[var(--er-text-2)]">
+                      {req.pairCode ? (
+                        <>
+                          请核对设备上显示的配对码{' '}
+                          <code className="font-metric text-[12px] font-semibold text-[var(--er-text)]">{req.pairCode}</code>
+                        </>
+                      ) : (
+                        '该设备未显示配对码（旧版接收端），请核对 IP'
+                      )}
+                      {req.receiverIp ? ` · ${req.receiverIp}` : ''}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="shrink-0 rounded-full border border-[var(--er-border)] px-3 py-1 text-[11px] font-semibold text-[var(--er-text-2)] hover:bg-[var(--er-subtle)]"
+                    onClick={() => decideSecondScreenPair(req.pairId, false)}
+                  >
+                    拒绝
+                  </button>
+                  <button
+                    type="button"
+                    className="shrink-0 rounded-full bg-[var(--er-accent)] px-3 py-1 text-[11px] font-semibold text-white hover:opacity-90"
+                    onClick={() => decideSecondScreenPair(req.pairId, true)}
+                  >
+                    允许
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
           {secondScreen.active && secondScreen.lanUrl && qrMatrix ? (
             <div className="flex items-center gap-4">
               {/* Strictly pure #FFFFFF quiet zone around QR matrix */}
@@ -302,8 +416,8 @@ export const SecondScreenView: React.FC = () => {
                   onClick={async () => {
                     await stopWirelessSecondScreen()
                     await startWirelessSecondScreen({
-                      width: activeW,
-                      height: activeH,
+                      width: presetW,
+                      height: presetH,
                       fps: secondScreen.frameRate,
                       hiDPI,
                       codec,
@@ -350,7 +464,7 @@ export const SecondScreenView: React.FC = () => {
                 <button
                   key={p.id}
                   type="button"
-                  onClick={() => setPresetId(p.id)}
+                  onClick={() => handleSelectPreset(p)}
                   className="rounded-xl px-2.5 py-2 text-left transition"
                   style={{
                     background: active ? 'var(--er-sky-pill)' : 'rgba(255,255,255,0.28)',
@@ -369,11 +483,11 @@ export const SecondScreenView: React.FC = () => {
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-dashed border-[var(--er-sky-divider)] pt-2.5 text-[11px]">
             <div className="flex items-center gap-1">
               {([
-                { id: 'large', label: '大字触控' },
-                { id: 'balanced', label: '标准' },
-                { id: 'compact', label: '超广' },
+                { id: 'large', label: '较大文字' },
+                { id: 'balanced', label: '默认' },
+                { id: 'compact', label: '更多空间' },
               ] as const).map((m) => {
-                const active = (secondScreen.scaleMode || 'large') === m.id
+                const active = (secondScreen.scaleMode || 'balanced') === m.id
                 return (
                   <button
                     key={m.id}

@@ -7,7 +7,6 @@ import {
   Copy,
   Globe,
   KeyRound,
-  Laptop,
   Network,
   Plus,
   QrCode,
@@ -127,7 +126,10 @@ export const NetworkMeshSettings: React.FC<{ onRequestDisableProxy: () => void }
     createLanPairCode,
     claimLanPairCode,
     runFullNetworkDiagnostics,
+    peerPoolEntries,
   } = useApp()
+
+  const [trustCenterTab, setTrustCenterTab] = useState<'pair' | 'trusted' | 'ca'>('pair')
 
   const activeMode: NetworkMode = settings.networkMode || 'cloud'
 
@@ -446,6 +448,9 @@ export const NetworkMeshSettings: React.FC<{ onRequestDisableProxy: () => void }
               <span className="rounded-full border border-[var(--er-accent)]/35 bg-[var(--er-accent-tint)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--er-accent)]">
                 主模式：{activeModeLabel}
               </span>
+              <span className="rounded-full border border-[var(--er-border-strong)] bg-[var(--er-bg)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--er-text-2)]">
+                控制面锁定 · 直连池 {peerPoolEntries.length} 条
+              </span>
               <span
                 className={`rounded-full px-2 py-0.5 text-[10.5px] font-semibold ${
                   signalingConnected
@@ -505,38 +510,194 @@ export const NetworkMeshSettings: React.FC<{ onRequestDisableProxy: () => void }
         )}
       </div>
 
-      {/* Card 2: 4-in-1 Mutually Exclusive Primary Networking Modes */}
-      <div className="space-y-3.5 rounded-2xl border border-[var(--er-border)] bg-[var(--er-surface)] p-4">
+      {/* Card 2: Composable 3-Layer Networking (Parallel Discovery + Locked Primary WAN Signaling + Always-Available Trust) */}
+      <div className="space-y-4 rounded-2xl border border-[var(--er-border)] bg-[var(--er-surface)] p-4">
         <div>
-          <div className="font-semibold text-[var(--er-text)]">主组网模式（4 选 1 互斥 · 各自独立存储配置）</div>
+          <div className="font-semibold text-[var(--er-text)]">多源并行发现与组网配置</div>
           <div className="text-[11.5px] text-[var(--er-text-3)]">
-            选择最契合当前场景的拓扑架构；无论处于哪种模式，同局域网均可通过顶部「隔空发现雷达」开箱即连。
+            近场发现（局域网 / Tailscale）、广域网主信令（控制面目录）与 Ed25519 双向信任互不抢占；点击任意直连设备只开启独立 PeerChannel，绝不改写全局主信令。
           </div>
         </div>
 
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-          {MODE_OPTIONS.map((m) => {
-            const selected = activeMode === m.id
-            return (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => switchNetworkMode(m.id)}
-                className={`flex flex-col items-start rounded-xl border px-3 py-2.5 text-left transition ${
-                  selected
-                    ? 'border-[var(--er-accent)] bg-[var(--er-accent-tint)] shadow-sm'
-                    : 'border-[var(--er-border)] bg-[var(--er-bg)] hover:border-[var(--er-border-strong)] hover:bg-[var(--er-hover)]'
-                }`}
-              >
-                <div className={`flex items-center gap-1.5 text-[12px] font-semibold ${selected ? 'text-[var(--er-accent)]' : 'text-[var(--er-text)]'}`}>
-                  {m.icon}
-                  <span>{m.title}</span>
+        {/* Layer A: Local LAN + Tailscale (Parallel, non-exclusive) */}
+        <div className="space-y-2">
+          <div className="text-[11px] font-semibold tracking-wide text-[var(--er-text-3)]">
+            A · 近场与专线发现（可并行同时开启，全部实时汇入「全部设备」与「插件中心」）
+          </div>
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            {/* LAN Card */}
+            <div className="space-y-2.5 rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] p-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--er-text)]">
+                    <Radar className="h-3.5 w-3.5 text-[var(--er-accent)]" />
+                    <span>局域网隔空直连 (UDP 9447 + :9446)</span>
+                  </div>
+                  <div className="mt-0.5 text-[10.5px] text-[var(--er-text-3)]">
+                    本机监听 {lanIps[0] || '127.0.0.1'}:{lanHostStatus?.port || 9446} · 发现 {lanPeers.length} 台
+                  </div>
                 </div>
-                <div className="mt-0.5 text-[10.5px] text-[var(--er-text-3)]">{m.subtitle}</div>
-              </button>
-            )
-          })}
+                <Toggle
+                  checked={settings.lanDiscoveryEnabled !== false}
+                  onChange={(val) => {
+                    updateSettings({ lanDiscoveryEnabled: val })
+                    pushToast('info', val ? '已开启局域网隔空设备汇入' : '已暂停将局域网发现设备汇入主列表')
+                  }}
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--er-border)] pt-2">
+                <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--er-text-2)]">
+                  <input
+                    type="checkbox"
+                    checked={settings.allowLanDiscovery !== false}
+                    onChange={(e) => void setLanDiscoverable(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-[var(--er-accent)]"
+                  />
+                  <span>允许被同网段发现</span>
+                </label>
+                <button
+                  type="button"
+                  disabled={lanScanning || !isElectronRuntime}
+                  onClick={() => void scanLanPeers({ silent: false })}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--er-border-strong)] bg-[var(--er-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--er-text)] hover:border-[var(--er-accent)] disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${lanScanning ? 'animate-spin' : ''}`} />
+                  <span>{lanScanning ? '扫描中...' : '重新扫描'}</span>
+                </button>
+              </div>
+              {lanPeers.length > 0 && (
+                <div className="space-y-1 border-t border-[var(--er-border)] pt-2">
+                  {lanPeers.slice(0, 3).map((peer) => (
+                    <div
+                      key={peer.id}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-[var(--er-border)] bg-[var(--er-surface)] px-2.5 py-1.5 text-[11px]"
+                    >
+                      <div className="min-w-0 truncate">
+                        <span className="font-medium text-[var(--er-text)]">{peer.deviceName}</span>
+                        <span className="font-metric ml-1.5 text-[10px] text-[var(--er-text-3)]">
+                          {peer.host}:{peer.port} · {peer.rttMs}ms
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void connectLanPeer(peer)}
+                        className="shrink-0 rounded-md bg-[var(--er-accent-tint)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--er-accent)]"
+                      >
+                        直连
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Tailscale Card */}
+            <div className="space-y-2.5 rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] p-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--er-text)]">
+                    <Network className="h-3.5 w-3.5 text-[var(--er-online)]" />
+                    <span>Tailscale WireGuard 专线 (100.x)</span>
+                  </div>
+                  <div className="mt-0.5 text-[10.5px] text-[var(--er-text-3)]">
+                    {tailscaleStatus?.running
+                      ? `本机 ${tailscaleStatus.self?.ipv4 || '已连'} · ${tailscaleStatus.peers.filter((p) => p.online).length} 台在线`
+                      : tailscaleStatus?.installed === false
+                        ? '未检测到本机 Tailscale 客户端'
+                        : 'Tailnet 未运行'}
+                  </div>
+                </div>
+                <Toggle
+                  checked={settings.tailscaleSyncToList !== false}
+                  onChange={(val) => updateSettings({ tailscaleSyncToList: val })}
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--er-border)] pt-2">
+                <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--er-text-2)]">
+                  <input
+                    type="checkbox"
+                    checked={settings.tailscalePriorityMedia !== false}
+                    onChange={(e) => updateSettings({ tailscalePriorityMedia: e.target.checked })}
+                    className="h-3.5 w-3.5 accent-[var(--er-accent)]"
+                  />
+                  <span>优先 WireGuard 直连</span>
+                </label>
+                <button
+                  type="button"
+                  disabled={tailscaleLoading || !isElectronRuntime}
+                  onClick={() => void refreshTailscaleStatus({ probePolaris: true })}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--er-border-strong)] bg-[var(--er-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--er-text)] hover:border-[var(--er-accent)] disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${tailscaleLoading ? 'animate-spin' : ''}`} />
+                  <span>{tailscaleLoading ? '探测中...' : '重新探测'}</span>
+                </button>
+              </div>
+              {tailscaleStatus?.running && tailscaleStatus.peers.filter((p) => p.online && p.wsUrl).length > 0 && (
+                <div className="space-y-1 border-t border-[var(--er-border)] pt-2">
+                  {tailscaleStatus.peers
+                    .filter((p) => p.online && p.wsUrl)
+                    .slice(0, 3)
+                    .map((peer) => (
+                      <div
+                        key={peer.id}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-[var(--er-border)] bg-[var(--er-surface)] px-2.5 py-1.5 text-[11px]"
+                      >
+                        <div className="min-w-0 truncate">
+                          <span className="font-medium text-[var(--er-text)]">{peer.polarisName || peer.hostName}</span>
+                          <span className="font-metric ml-1.5 text-[10px] text-[var(--er-text-3)]">
+                            {peer.ipv4 || peer.dnsName}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void connectSmartPeer({
+                              wsUrl: peer.wsUrl,
+                              name: peer.polarisName || peer.hostName,
+                            })
+                          }
+                          className="shrink-0 rounded-md bg-[var(--er-accent-tint)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--er-accent)]"
+                        >
+                          直连
+                        </button>
+                      </div>
+                    ))}
+                </div>
+              )}
+            </div>
+          </div>
         </div>
+
+        {/* Layer B: Primary WAN Control-Plane Mode */}
+        <div className="space-y-2.5 border-t border-[var(--er-border)] pt-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-[11px] font-semibold tracking-wide text-[var(--er-text-3)]">
+              B · 广域网主信令（控制面目录 · 直连局域网/Tailscale 不会覆盖此处）
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            {MODE_OPTIONS.map((m) => {
+              const selected = activeMode === m.id
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => switchNetworkMode(m.id)}
+                  className={`flex flex-col items-start rounded-xl border px-3 py-2 text-left transition ${
+                    selected
+                      ? 'border-[var(--er-accent)] bg-[var(--er-accent-tint)] shadow-sm'
+                      : 'border-[var(--er-border)] bg-[var(--er-bg)] hover:border-[var(--er-border-strong)] hover:bg-[var(--er-hover)]'
+                  }`}
+                >
+                  <div className={`flex items-center gap-1.5 text-[12px] font-semibold ${selected ? 'text-[var(--er-accent)]' : 'text-[var(--er-text)]'}`}>
+                    {m.icon}
+                    <span>{m.title}</span>
+                  </div>
+                  <div className="mt-0.5 text-[10.5px] text-[var(--er-text-3)]">{m.subtitle}</div>
+                </button>
+              )
+            })}
+          </div>
 
         {/* Mode 1: Cloud Hosted */}
         {activeMode === 'cloud' && (
@@ -692,587 +853,72 @@ export const NetworkMeshSettings: React.FC<{ onRequestDisableProxy: () => void }
           </div>
         )}
 
-        {/* Mode 2: Tailscale Mesh */}
+        {/* Mode 2: Tailscale Mesh (Primary WAN Notice) */}
         {activeMode === 'tailscale' && (
-          <div className="space-y-3 rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] p-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <span className="text-[12.5px] font-semibold text-[var(--er-text)]">原生 Tailscale 异地专线</span>
-                <span
-                  className={`rounded-full px-2 py-0.5 text-[10.5px] font-semibold ${
-                    tailscaleStatus?.running
-                      ? 'bg-[var(--er-online-tint)] text-[var(--er-online)]'
-                      : 'bg-[var(--er-subtle)] text-[var(--er-text-3)]'
-                  }`}
-                >
-                  {tailscaleStatus?.running
-                    ? `已运行 · ${tailscaleStatus.tailnetName || 'Tailnet'}`
-                    : tailscaleStatus?.installed === false
-                      ? '未检测到 Tailscale'
-                      : '未连接'}
-                </span>
-              </div>
-              <button
-                type="button"
-                disabled={tailscaleLoading || !isElectronRuntime}
-                onClick={() => void refreshTailscaleStatus({ probePolaris: true })}
-                className="inline-flex items-center gap-1 rounded-lg border border-[var(--er-border)] bg-[var(--er-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--er-text)] hover:bg-[var(--er-hover)] disabled:opacity-50"
-              >
-                <RefreshCw className={`h-3 w-3 ${tailscaleLoading ? 'animate-spin' : ''}`} />
-                <span>{tailscaleLoading ? '扫描中...' : '重新扫描节点'}</span>
-              </button>
-            </div>
-
-            {tailscaleStatus?.running && tailscaleStatus.self && (
-              <div className="font-metric rounded-lg border border-[var(--er-border)] bg-[var(--er-surface)] px-3 py-2 text-[11px] text-[var(--er-text-2)]">
-                本机 Tailscale IP：<strong className="text-[var(--er-text)]">{tailscaleStatus.self.ipv4 || '—'}</strong>
-                {tailscaleStatus.self.dnsName ? ` · MagicDNS: ${tailscaleStatus.self.dnsName}` : ''}
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <div className="flex items-center justify-between rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] px-3 py-2">
-                <div>
-                  <div className="text-[12px] font-medium text-[var(--er-text)]">同步在线节点到主设备列表</div>
-                  <div className="text-[10.5px] text-[var(--er-text-3)]">自动显示 Tailnet 在线设备并一键连接</div>
-                </div>
-                <Toggle
-                  checked={settings.tailscaleSyncToList !== false}
-                  onChange={(val) => updateSettings({ tailscaleSyncToList: val })}
-                />
-              </div>
-
-              <div className="flex items-center justify-between rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] px-3 py-2">
-                <div>
-                  <div className="text-[12px] font-medium text-[var(--er-text)]">媒体流优先 WireGuard 直连</div>
-                  <div className="text-[10.5px] text-[var(--er-text-3)]">不走公网 TURN，减少卡顿与流量成本</div>
-                </div>
-                <Toggle
-                  checked={settings.tailscalePriorityMedia !== false}
-                  onChange={(val) => updateSettings({ tailscalePriorityMedia: val })}
-                />
-              </div>
-            </div>
-
-            {tailscaleStatus?.running && tailscaleStatus.peers.filter((p) => p.online).length > 0 ? (
-              <div className="space-y-1.5">
-                {tailscaleStatus.peers
-                  .filter((p) => p.online)
-                  .slice(0, 10)
-                  .map((peer) => (
-                    <div
-                      key={peer.id}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] px-3 py-2"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="truncate text-[12px] font-semibold text-[var(--er-text)]">
-                            {peer.polarisName || peer.hostName}
-                          </span>
-                          {peer.polarisReachable && (
-                            <span className="rounded-full bg-[var(--er-online-tint)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--er-online)]">
-                              Polaris 在线 · {peer.polarisRttMs}ms
-                            </span>
-                          )}
-                        </div>
-                        <div className="font-metric truncate text-[10.5px] text-[var(--er-text-3)]">
-                          {peer.ipv4 || peer.dnsName} {peer.curAddr ? `· ${peer.curAddr}` : peer.relay ? `· DERP(${peer.relay})` : ''}
-                        </div>
-                      </div>
-                      {peer.wsUrl && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void connectSmartPeer({
-                              wsUrl: peer.wsUrl,
-                              name: peer.polarisName || peer.hostName,
-                            })
-                          }
-                          className="shrink-0 rounded-lg bg-[var(--er-accent-tint)] px-2.5 py-1 text-[11px] font-semibold text-[var(--er-accent)] hover:opacity-90"
-                        >
-                          立即直连
-                        </button>
-                      )}
-                    </div>
-                  ))}
-              </div>
-            ) : (
-              <div className="rounded-xl border border-dashed border-[var(--er-border)] px-3 py-3 text-center text-[11.5px] text-[var(--er-text-3)]">
-                {tailscaleStatus?.running
-                  ? 'Tailnet 当前没有其它在线设备，请点击右上角「重新扫描节点」。'
-                  : '请先在本机启动并登录 Tailscale，Polaris 会自动读取本机 100.x 组网拓扑。'}
-              </div>
-            )}
+          <div className="rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] p-3.5 text-[11.5px] text-[var(--er-text-2)]">
+            当前已选「Tailscale 专线优先」作为主拓扑：上方 Layer A 会持续扫描 Tailnet 节点并汇入「全部设备」和「插件中心」，点击任意设备只建立独立 PeerChannel，不会覆盖全局地址。
           </div>
         )}
 
-        {/* Mode 3: Zero-Server Root CA + 6-Digit Pairing Code + QR Wizard */}
+        {/* Mode 3: Zero-Server WAN Bridge Notice & Blind-WS */}
         {activeMode === 'zero-ca' && (
-          <div className="space-y-3 rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] p-3.5">
-            {deviceIdentity && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] px-3 py-2 text-[11px]">
-                <span className="text-[var(--er-text-2)]">
-                  本机 Ed25519 指纹：<strong className="font-metric text-[var(--er-accent)]">{deviceIdentity.fingerprint}</strong>
-                </span>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(deviceIdentity.publicKeyHex)
-                      pushToast('success', '已复制本机 Ed25519 公钥')
-                    }}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--er-border)] bg-[var(--er-bg)] px-2 py-1 text-[11px] font-medium text-[var(--er-text)] hover:bg-[var(--er-hover)]"
-                  >
-                    <Copy className="h-3 w-3" />
-                    复制公钥
-                  </button>
-                  {directEndpoints[0] && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const ep = directEndpoints[0]
-                        const uri = buildDirectConnectUri({
-                          wsUrl: ep.wsUrl,
-                          host: ep.host,
-                          port: ep.port,
-                          publicKeyHex: deviceIdentity.publicKeyHex,
-                          fingerprint: deviceIdentity.fingerprint,
-                        })
-                        navigator.clipboard?.writeText(uri)
-                        pushToast('success', `已复制直连地址（${ep.label}）`)
-                      }}
-                      className="rounded-lg border border-[var(--er-accent)]/35 bg-[var(--er-accent-tint)] px-2 py-1 text-[11px] font-medium text-[var(--er-accent)]"
-                    >
-                      复制直连 URI
-                    </button>
-                  )}
+          <div className="space-y-2.5 rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-[12px] font-semibold text-[var(--er-text)]">无中心账号 · 跨公网发现桥接</div>
+                <div className="text-[10.5px] text-[var(--er-text-3)]">
+                  选择离开同一局域网后，设备通过 Tailscale、Workers 盲盒信令还是仅限纯局域网互通。
                 </div>
               </div>
-            )}
-
-            {!workspaceCa?.configured ? (
-              <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] p-3">
+              <div className="flex gap-1.5">
+                {(
+                  [
+                    ['tailscale', 'Tailscale 异地直连'],
+                    ['blind-ws', 'Workers 盲盒信令'],
+                    ['none', '仅限纯局域网'],
+                  ] as const
+                ).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => updateSettings({ zeroServerWanBridge: val })}
+                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                      (settings.zeroServerWanBridge || 'tailscale') === val
+                        ? 'border-[var(--er-accent)] bg-[var(--er-accent-tint)] text-[var(--er-accent)]'
+                        : 'border-[var(--er-border)] bg-[var(--er-surface)] text-[var(--er-text-2)]'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            {(settings.zeroServerWanBridge || 'tailscale') === 'blind-ws' && (
+              <div className="flex flex-wrap items-center gap-2 pt-1">
                 <input
-                  value={wsNameInput}
-                  onChange={(e) => setWsNameInput(e.target.value)}
-                  placeholder="设备组名称（例如：我的 Studio 私有网）"
-                  className="min-w-0 flex-1 rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] px-3 py-1.5 text-[12px] text-[var(--er-text)] outline-none focus:border-[var(--er-accent)]"
+                  value={blindUrlInput}
+                  onChange={(e) => setBlindUrlInput(e.target.value)}
+                  placeholder="wss://signal.example.com/ws"
+                  className="font-metric min-w-0 flex-1 rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] px-2.5 py-1.5 text-[11px] text-[var(--er-text)]"
                 />
                 <button
                   type="button"
-                  disabled={creatingWs || !isElectronRuntime}
+                  disabled={!blindUrlInput.trim()}
                   onClick={async () => {
-                    setCreatingWs(true)
-                    try {
-                      const res = await createWorkspaceCa(wsNameInput)
-                      if (!res.ok) pushToast('error', res.error || '创建设备组失败')
-                    } finally {
-                      setCreatingWs(false)
+                    const clean = blindUrlInput.trim()
+                    updateSettings({ zeroServerWanBridge: 'blind-ws', zeroServerBlindUrl: clean })
+                    if (workspaceCa?.configured) {
+                      await connectWorkspaceBlindSignaling(clean)
+                    } else {
+                      pushToast('success', '已保存盲盒信令地址（创建设备组后将自动隔离接入）')
                     }
                   }}
-                  className="rounded-xl bg-[var(--er-cta-bg)] px-3 py-1.5 text-[12px] font-semibold text-[var(--er-cta-text)] disabled:opacity-55"
+                  className="rounded-xl bg-[var(--er-cta-bg)] px-3 py-1.5 text-[11px] font-semibold text-[var(--er-cta-text)] disabled:opacity-50"
                 >
-                  {creatingWs ? '生成中...' : '创建我的设备组 (根 CA)'}
+                  保存并接入盲盒信令
                 </button>
               </div>
-            ) : (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--er-online)]/30 bg-[var(--er-online-tint)] px-3 py-2 text-[11.5px]">
-                <span className="font-semibold text-[var(--er-text)]">
-                  {workspaceCa.workspaceName} ({workspaceCa.workspaceId})
-                </span>
-                <span className="font-metric text-[10.5px] font-semibold text-[var(--er-online)]">
-                  {workspaceCa.isAdmin ? '根 CA 主设备' : '已入网成员'} · CRL v{workspaceCa.crl?.payload?.rev ?? 0} · {workspaceCa.rootFingerprint}
-                </span>
-              </div>
             )}
-
-            {/* Zero-Copy 6-Digit Pairing Code + QR Wizard */}
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="space-y-2.5 rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] p-3">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--er-text)]">
-                    <QrCode className="h-3.5 w-3.5 text-[var(--er-accent)]" />
-                    <span>+ 添加新设备（6 位配对码 / 二维码）</span>
-                  </div>
-                </div>
-                <div className="text-[11px] text-[var(--er-text-3)]">
-                  无需手动复制 64 位公钥！生成 5 分钟一次性配对码，对端输入即可自动完成公钥互信与设备证书签发。
-                </div>
-                <button
-                  type="button"
-                  disabled={creatingPair || !isElectronRuntime}
-                  onClick={async () => {
-                    setCreatingPair(true)
-                    try {
-                      const res = await createLanPairCode()
-                      if (res.ok && res.code) {
-                        setPairInfo(res)
-                        pushToast('success', `配对码已就绪：${res.code}`)
-                      } else {
-                        pushToast('error', res.error || '生成配对码失败')
-                      }
-                    } finally {
-                      setCreatingPair(false)
-                    }
-                  }}
-                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--er-cta-bg)] px-3 py-2 text-[12px] font-semibold text-[var(--er-cta-text)] transition hover:opacity-90 disabled:opacity-55"
-                >
-                  <KeyRound className="h-3.5 w-3.5" />
-                  <span>{creatingPair ? '生成中...' : pairInfo?.code ? '刷新 6 位一次性配对码' : '生成 6 位配对码 & 二维码'}</span>
-                </button>
-
-                {pairInfo?.code && (
-                  <div className="flex flex-col items-center gap-2 rounded-xl border border-[var(--er-accent)]/35 bg-[var(--er-accent-tint)] p-3 text-center">
-                    <div className="font-metric text-[18px] font-bold tracking-wider text-[var(--er-accent)]">
-                      {pairInfo.code}
-                    </div>
-                    {pairInfo.pairUri && <PairQrSvg value={pairInfo.pairUri} size={124} />}
-                    {pairInfo.pairUri && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          navigator.clipboard?.writeText(pairInfo.pairUri!)
-                          pushToast('success', '已复制一键配对链接 polaris-pair://')
-                        }}
-                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--er-border)] bg-[var(--er-surface)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--er-text)] hover:bg-[var(--er-hover)]"
-                      >
-                        <Copy className="h-3 w-3" />
-                        复制配对链接（局域网地址 {pairInfo.hostIp}:{pairInfo.port}）
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              <div className="space-y-2.5 rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] p-3">
-                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--er-text)]">
-                  <Wifi className="h-3.5 w-3.5 text-[var(--er-online)]" />
-                  <span>我有配对码，一键加入设备组</span>
-                </div>
-                <div className="text-[11px] text-[var(--er-text-3)]">
-                  粘贴对方展示的 <span className="font-metric">PLRS-XXXX-XXXX</span> 或 <span className="font-metric">polaris-pair://</span> 链接，自动匹配局域网主机并完成证书领用。
-                </div>
-                <input
-                  value={pairClaimInput}
-                  onChange={(e) => setPairClaimInput(e.target.value)}
-                  placeholder="PLRS-XXXX-XXXX 或 polaris-pair://192.168.1.x:9446/..."
-                  className="font-metric w-full rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] px-3 py-2 text-[11.5px] text-[var(--er-text)] placeholder:text-[var(--er-text-3)] outline-none focus:border-[var(--er-accent)]"
-                />
-                <button
-                  type="button"
-                  disabled={claimingPair || !pairClaimInput.trim()}
-                  onClick={async () => {
-                    setClaimingPair(true)
-                    try {
-                      const res = await claimLanPairCode({ input: pairClaimInput.trim() })
-                      if (res.ok) {
-                        setPairClaimInput('')
-                      } else {
-                        pushToast('error', res.error || '配对失败，请确认设备处于同一局域网且配对码未过期')
-                      }
-                    } finally {
-                      setClaimingPair(false)
-                    }
-                  }}
-                  className="w-full rounded-xl border border-[var(--er-accent)]/40 bg-[var(--er-accent-tint)] px-3 py-2 text-[12px] font-semibold text-[var(--er-accent)] hover:opacity-90 disabled:opacity-50"
-                >
-                  {claimingPair ? '正在握手并领用证书...' : '一键配对加入'}
-                </button>
-
-                <div className="border-t border-[var(--er-border)] pt-2">
-                  <div className="mb-1.5 flex items-center justify-between text-[11px]">
-                    <span className="font-medium text-[var(--er-text-2)]">同局域网隔空发现（{lanPeers.length} 台）</span>
-                    <button
-                      type="button"
-                      disabled={lanScanning}
-                      onClick={() => void scanLanPeers({ silent: false })}
-                      className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-[var(--er-accent)] hover:underline disabled:opacity-50"
-                    >
-                      <Radar className="h-3 w-3" />
-                      {lanScanning ? '扫描中...' : '立即扫频'}
-                    </button>
-                  </div>
-                  {lanPeers.length > 0 ? (
-                    <div className="space-y-1">
-                      {lanPeers.slice(0, 4).map((peer) => (
-                        <div
-                          key={peer.id}
-                          className="flex items-center justify-between gap-2 rounded-lg border border-[var(--er-border)] bg-[var(--er-bg)] px-2.5 py-1.5 text-[11px]"
-                        >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1 truncate font-medium text-[var(--er-text)]">
-                              <Laptop className="h-3 w-3 shrink-0 text-[var(--er-text-3)]" />
-                              <span className="truncate">{peer.deviceName}</span>
-                            </div>
-                            <div className="font-metric truncate text-[10px] text-[var(--er-text-3)]">
-                              {peer.host}:{peer.port} · {peer.rttMs}ms
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => void connectLanPeer(peer)}
-                            className="shrink-0 rounded-lg bg-[var(--er-accent-tint)] px-2 py-1 text-[10.5px] font-semibold text-[var(--er-accent)]"
-                          >
-                            直连
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="text-[10.5px] text-[var(--er-text-3)]">同一 Wi-Fi / 网段开启 Polaris 即可自动发现</div>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* Cross-WAN Discovery Bridge */}
-            <div className="space-y-2 rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] p-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div className="text-[12px] font-semibold text-[var(--er-text)]">跨公网发现桥接（纯局域网外可选）</div>
-                  <div className="text-[10.5px] text-[var(--er-text-3)]">
-                    零中心账号模式下，设备离开同一 Wi-Fi 后通过何种方式互报最新地址
-                  </div>
-                </div>
-                <div className="flex gap-1.5">
-                  {(
-                    [
-                      ['tailscale', 'Tailscale 异地直连'],
-                      ['blind-ws', 'Workers 盲盒信令'],
-                      ['none', '仅限纯局域网'],
-                    ] as const
-                  ).map(([val, label]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      onClick={() => updateSettings({ zeroServerWanBridge: val })}
-                      className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
-                        (settings.zeroServerWanBridge || 'tailscale') === val
-                          ? 'border-[var(--er-accent)] bg-[var(--er-accent-tint)] text-[var(--er-accent)]'
-                          : 'border-[var(--er-border)] bg-[var(--er-bg)] text-[var(--er-text-2)]'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {(settings.zeroServerWanBridge || 'tailscale') === 'blind-ws' && (
-                <div className="flex flex-wrap items-center gap-2 pt-1">
-                  <input
-                    value={blindUrlInput}
-                    onChange={(e) => setBlindUrlInput(e.target.value)}
-                    placeholder="wss://signal.example.com/ws"
-                    className="font-metric min-w-0 flex-1 rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] px-2.5 py-1.5 text-[11px] text-[var(--er-text)]"
-                  />
-                  <button
-                    type="button"
-                    disabled={!blindUrlInput.trim()}
-                    onClick={async () => {
-                      const clean = blindUrlInput.trim()
-                      updateSettings({ zeroServerWanBridge: 'blind-ws', zeroServerBlindUrl: clean })
-                      if (workspaceCa?.configured) {
-                        await connectWorkspaceBlindSignaling(clean)
-                      } else {
-                        pushToast('success', '已保存盲盒信令地址（创建设备组后将自动隔离接入）')
-                      }
-                    }}
-                    className="rounded-xl bg-[var(--er-cta-bg)] px-3 py-1.5 text-[11px] font-semibold text-[var(--er-cta-text)] disabled:opacity-50"
-                  >
-                    保存并接入盲盒信令
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {/* Known Cross-Network Address Book & Pairwise Trusted Peers */}
-            {knownPeerEndpoints.length > 0 && (
-              <div className="space-y-1.5 rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] p-3">
-                <div className="text-[11.5px] font-semibold text-[var(--er-text)]">
-                  已同步跨网地址簿（{knownPeerEndpoints.length}）
-                </div>
-                {knownPeerEndpoints.slice(0, 6).map((rec) => (
-                  <div
-                    key={rec.publicKeyHex}
-                    className="flex items-center justify-between gap-2 rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] px-3 py-2 text-[11.5px]"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="truncate font-medium text-[var(--er-text)]">{rec.name}</span>
-                        {rec.endpoints.slice(0, 3).map((ep) => (
-                          <span
-                            key={ep.wsUrl}
-                            className="rounded-md bg-[var(--er-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--er-text-2)]"
-                          >
-                            {ep.meshProvider === 'tailscale' ? 'Tailscale' : ep.kind.toUpperCase()}
-                          </span>
-                        ))}
-                      </div>
-                      <div className="font-metric truncate text-[10px] text-[var(--er-text-3)]">
-                        {rec.endpoints[0]?.host}:{rec.endpoints[0]?.port} · {rec.fingerprint}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void connectSmartPeer({
-                          publicKeyHex: rec.publicKeyHex,
-                          directEndpoints: rec.endpoints,
-                          name: rec.name,
-                        })
-                      }
-                      className="shrink-0 rounded-lg bg-[var(--er-accent-tint)] px-2.5 py-1 text-[11px] font-semibold text-[var(--er-accent)] hover:opacity-90"
-                    >
-                      智能直连
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {trustedPeers.length > 0 && (
-              <div className="space-y-1.5 rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] p-3">
-                <div className="text-[11.5px] font-semibold text-[var(--er-text)]">
-                  点对点永久信任设备（{trustedPeers.length}）
-                </div>
-                {trustedPeers.map((peer) => (
-                  <div
-                    key={peer.publicKeyHex}
-                    className="flex items-center justify-between gap-2 rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] px-3 py-2 text-[11.5px]"
-                  >
-                    <div className="min-w-0">
-                      <div className="truncate font-medium text-[var(--er-text)]">{peer.name}</div>
-                      <div className="font-metric truncate text-[10.5px] text-[var(--er-text-3)]">
-                        {peer.fingerprint}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void revokeTrustedPeer(peer.publicKeyHex)}
-                      className="shrink-0 rounded-lg border border-[var(--er-danger)]/35 px-2.5 py-1 text-[11px] font-medium text-[var(--er-danger)] hover:bg-[var(--er-danger-tint)]"
-                    >
-                      撤销信任
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {/* Collapsed Legacy Manual CA Certificate Issue / Import */}
-            <div className="rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] px-3 py-2">
-              <button
-                type="button"
-                onClick={() => setShowLegacyCertFlow((v) => !v)}
-                className="flex w-full items-center justify-between text-[11.5px] font-medium text-[var(--er-text-2)] hover:text-[var(--er-text)]"
-              >
-                <span>高级：离线手动签发 / 导入 polaris-cert:// 证书与吊销</span>
-                {showLegacyCertFlow ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-              </button>
-
-              {showLegacyCertFlow && (
-                <div className="mt-2.5 space-y-2.5 border-t border-[var(--er-border)] pt-2.5 text-[11.5px]">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <input
-                      value={importBundleInput}
-                      onChange={(e) => setImportBundleInput(e.target.value)}
-                      placeholder="粘贴主设备签发的 polaris-cert://... 离线证书以加入已有设备组"
-                      className="font-metric min-w-0 flex-1 rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] px-3 py-1.5 text-[11px] text-[var(--er-text)]"
-                    />
-                    <button
-                      type="button"
-                      disabled={importingCert || !importBundleInput.trim()}
-                      onClick={async () => {
-                        setImportingCert(true)
-                        try {
-                          const res = await importWorkspaceCert(importBundleInput.trim())
-                          if (res.ok) setImportBundleInput('')
-                          else pushToast('error', res.error || '导入证书失败')
-                        } finally {
-                          setImportingCert(false)
-                        }
-                      }}
-                      className="rounded-xl border border-[var(--er-border-strong)] bg-[var(--er-subtle)] px-3 py-1.5 text-[11px] font-medium text-[var(--er-text)] disabled:opacity-50"
-                    >
-                      {importingCert ? '导入中...' : '导入设备证书'}
-                    </button>
-                  </div>
-
-                  {workspaceCa?.configured && workspaceCa.isAdmin && (
-                    <div className="space-y-2 border-t border-[var(--er-border)] pt-2">
-                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                        <input
-                          value={issuePubInput}
-                          onChange={(e) => setIssuePubInput(e.target.value)}
-                          placeholder="新设备 64 位 Ed25519 公钥"
-                          className="font-metric sm:col-span-2 rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] px-2.5 py-1.5 text-[11px] text-[var(--er-text)]"
-                        />
-                        <input
-                          value={issueNameInput}
-                          onChange={(e) => setIssueNameInput(e.target.value)}
-                          placeholder="设备备注名（可选）"
-                          className="rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] px-2.5 py-1.5 text-[11px] text-[var(--er-text)]"
-                        />
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={issuingCert || !issuePubInput.trim()}
-                          onClick={async () => {
-                            setIssuingCert(true)
-                            try {
-                              const res = await issueWorkspaceCert({
-                                devicePublicKeyHex: issuePubInput.trim(),
-                                deviceName: issueNameInput.trim() || 'Polaris Member',
-                              })
-                              if (res.ok && res.inviteBundle) {
-                                setIssuedBundle(res.inviteBundle)
-                                navigator.clipboard?.writeText(res.inviteBundle)
-                                setIssuePubInput('')
-                                setIssueNameInput('')
-                                pushToast('success', '已签发离线设备证书并复制到剪贴板')
-                              } else {
-                                pushToast('error', res.error || '签发失败')
-                              }
-                            } finally {
-                              setIssuingCert(false)
-                            }
-                          }}
-                          className="rounded-lg bg-[var(--er-cta-bg)] px-3 py-1 text-[11px] font-semibold text-[var(--er-cta-text)] disabled:opacity-50"
-                        >
-                          {issuingCert ? '签发中...' : '签发离线设备证书'}
-                        </button>
-                        <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                          <input
-                            value={revokePubInput}
-                            onChange={(e) => setRevokePubInput(e.target.value)}
-                            placeholder="吊销设备公钥（可选）"
-                            className="font-metric min-w-0 flex-1 rounded-lg border border-[var(--er-border)] bg-[var(--er-bg)] px-2 py-1 text-[11px] text-[var(--er-text)]"
-                          />
-                          <button
-                            type="button"
-                            disabled={!revokePubInput.trim()}
-                            onClick={async () => {
-                              const res = await revokeWorkspaceDevice(revokePubInput.trim())
-                              if (res.ok) setRevokePubInput('')
-                              else pushToast('error', res.error || '吊销失败')
-                            }}
-                            className="rounded-lg border border-[var(--er-danger)]/40 px-2.5 py-1 text-[11px] font-medium text-[var(--er-danger)] disabled:opacity-45"
-                          >
-                            吊销
-                          </button>
-                        </div>
-                      </div>
-                      {issuedBundle && (
-                        <div className="font-metric truncate rounded-lg border border-[var(--er-accent)]/30 bg-[var(--er-accent-tint)] px-2.5 py-1.5 text-[10.5px] text-[var(--er-accent)]">
-                          {issuedBundle}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
           </div>
         )}
 
@@ -1410,6 +1056,391 @@ export const NetworkMeshSettings: React.FC<{ onRequestDisableProxy: () => void }
             </div>
           </div>
         )}
+        </div>
+
+        {/* Always-available Layer C: Zero-Server Ed25519 Identity, 6-Digit Pairing & Bidirectional Trust */}
+        <div className="space-y-3 border-t border-[var(--er-border)] pt-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-[11px] font-semibold tracking-wide text-[var(--er-text-3)]">
+              C · 零服务器身份与双向永久信任（跨网络通用 · 任何主模式下随时配对管理）
+            </div>
+            <div className="flex flex-wrap items-center gap-1">
+              {(
+                [
+                  ['pair', '6 位码配对'],
+                  ['trusted', `已双向信任 (${trustedPeers.length})`],
+                  ['ca', '个人根 CA 设备组'],
+                ] as const
+              ).map(([tid, label]) => (
+                <button
+                  key={tid}
+                  type="button"
+                  onClick={() => setTrustCenterTab(tid)}
+                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                    trustCenterTab === tid
+                      ? 'border-[var(--er-accent)] bg-[var(--er-accent-tint)] text-[var(--er-accent)]'
+                      : 'border-[var(--er-border)] bg-[var(--er-bg)] text-[var(--er-text-2)] hover:text-[var(--er-text)]'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {deviceIdentity && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] px-3 py-2 text-[11px]">
+              <span className="text-[var(--er-text-2)]">
+                本机 Ed25519 指纹：<strong className="font-metric text-[var(--er-accent)]">{deviceIdentity.fingerprint}</strong>
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(deviceIdentity.publicKeyHex)
+                    pushToast('success', '已复制本机 Ed25519 公钥')
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--er-border)] bg-[var(--er-surface)] px-2 py-1 text-[11px] font-medium text-[var(--er-text)] hover:bg-[var(--er-hover)]"
+                >
+                  <Copy className="h-3 w-3" />
+                  复制公钥
+                </button>
+                {directEndpoints[0] && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const ep = directEndpoints[0]
+                      const uri = buildDirectConnectUri({
+                        wsUrl: ep.wsUrl,
+                        host: ep.host,
+                        port: ep.port,
+                        publicKeyHex: deviceIdentity.publicKeyHex,
+                        fingerprint: deviceIdentity.fingerprint,
+                      })
+                      navigator.clipboard?.writeText(uri)
+                      pushToast('success', `已复制直连地址（${ep.label}）`)
+                    }}
+                    className="rounded-lg border border-[var(--er-accent)]/35 bg-[var(--er-accent-tint)] px-2 py-1 text-[11px] font-medium text-[var(--er-accent)]"
+                  >
+                    复制直连 URI
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {trustCenterTab === 'pair' && (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="space-y-2.5 rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] p-3">
+                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--er-text)]">
+                  <QrCode className="h-3.5 w-3.5 text-[var(--er-accent)]" />
+                  <span>生成 6 位配对码 / 二维码</span>
+                </div>
+                <div className="text-[11px] text-[var(--er-text-3)]">
+                  生成 5 分钟一次性配对码，对端认领后双方自动完成 Ed25519 互信入库。
+                </div>
+                <button
+                  type="button"
+                  disabled={creatingPair || !isElectronRuntime}
+                  onClick={async () => {
+                    setCreatingPair(true)
+                    try {
+                      const res = await createLanPairCode()
+                      if (res.ok && res.code) {
+                        setPairInfo(res)
+                        pushToast('success', `配对码已就绪：${res.code}`)
+                      } else {
+                        pushToast('error', res.error || '生成配对码失败')
+                      }
+                    } finally {
+                      setCreatingPair(false)
+                    }
+                  }}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--er-cta-bg)] px-3 py-2 text-[12px] font-semibold text-[var(--er-cta-text)] transition hover:opacity-90 disabled:opacity-55"
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  <span>{creatingPair ? '生成中...' : pairInfo?.code ? '刷新 6 位一次性配对码' : '生成 6 位配对码 & 二维码'}</span>
+                </button>
+                {pairInfo?.code && (
+                  <div className="flex flex-col items-center gap-2 rounded-xl border border-[var(--er-accent)]/35 bg-[var(--er-accent-tint)] p-3 text-center">
+                    <div className="font-metric text-[18px] font-bold tracking-wider text-[var(--er-accent)]">
+                      {pairInfo.code}
+                    </div>
+                    {pairInfo.pairUri && <PairQrSvg value={pairInfo.pairUri} size={118} />}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-2.5 rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] p-3">
+                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--er-text)]">
+                  <Wifi className="h-3.5 w-3.5 text-[var(--er-online)]" />
+                  <span>输入对端配对码加入</span>
+                </div>
+                <div className="text-[11px] text-[var(--er-text-3)]">
+                  粘贴对方 <span className="font-metric">PLRS-XXXX-XXXX</span> 或 <span className="font-metric">polaris-pair://</span> 链接，认领后自动出现在「全部设备」和「插件中心」。
+                </div>
+                <input
+                  value={pairClaimInput}
+                  onChange={(e) => setPairClaimInput(e.target.value)}
+                  placeholder="PLRS-XXXX-XXXX 或 polaris-pair://..."
+                  className="font-metric w-full rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] px-3 py-2 text-[11.5px] text-[var(--er-text)] placeholder:text-[var(--er-text-3)] outline-none focus:border-[var(--er-accent)]"
+                />
+                <button
+                  type="button"
+                  disabled={claimingPair || !pairClaimInput.trim()}
+                  onClick={async () => {
+                    setClaimingPair(true)
+                    try {
+                      const res = await claimLanPairCode({ input: pairClaimInput.trim() })
+                      if (res.ok) setPairClaimInput('')
+                      else pushToast('error', res.error || '配对失败，请确认设备处于同一局域网且配对码未过期')
+                    } finally {
+                      setClaimingPair(false)
+                    }
+                  }}
+                  className="w-full rounded-xl border border-[var(--er-accent)]/40 bg-[var(--er-accent-tint)] px-3 py-2 text-[12px] font-semibold text-[var(--er-accent)] hover:opacity-90 disabled:opacity-50"
+                >
+                  {claimingPair ? '正在握手并入库...' : '一键配对加入'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {trustCenterTab === 'trusted' && (
+            <div className="space-y-2 rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] p-3">
+              {trustedPeers.length === 0 ? (
+                <div className="py-3 text-center text-[11.5px] text-[var(--er-text-3)]">
+                  暂无永久信任设备。在隔空确认弹窗点击「接受并永久信任」，或用 6 位配对码即可双向入库。
+                </div>
+              ) : (
+                trustedPeers.map((peer) => (
+                  <div
+                    key={peer.publicKeyHex}
+                    className="flex items-center justify-between gap-2 rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] px-3 py-2 text-[11.5px]"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate font-medium text-[var(--er-text)]">{peer.name}</div>
+                      <div className="font-metric truncate text-[10.5px] text-[var(--er-text-3)]">
+                        {peer.fingerprint}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void revokeTrustedPeer(peer.publicKeyHex)}
+                      className="shrink-0 rounded-lg border border-[var(--er-danger)]/35 px-2.5 py-1 text-[11px] font-medium text-[var(--er-danger)] hover:bg-[var(--er-danger-tint)]"
+                    >
+                      撤销信任
+                    </button>
+                  </div>
+                ))
+              )}
+              {knownPeerEndpoints.length > 0 && (
+                <div className="space-y-1.5 border-t border-[var(--er-border)] pt-2">
+                  <div className="text-[11px] font-semibold text-[var(--er-text-2)]">
+                    已记忆直连端点（{knownPeerEndpoints.length}）
+                  </div>
+                  {knownPeerEndpoints.slice(0, 6).map((rec) => (
+                    <div
+                      key={rec.publicKeyHex}
+                      className="flex items-center justify-between gap-2 rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] px-3 py-2 text-[11.5px]"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate font-medium text-[var(--er-text)]">{rec.name}</div>
+                        <div className="font-metric truncate text-[10px] text-[var(--er-text-3)]">
+                          {rec.endpoints[0]?.wsUrl} · {rec.fingerprint}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void connectSmartPeer({
+                            publicKeyHex: rec.publicKeyHex,
+                            directEndpoints: rec.endpoints,
+                            name: rec.name,
+                          })
+                        }
+                        className="shrink-0 rounded-lg bg-[var(--er-accent-tint)] px-2.5 py-1 text-[11px] font-semibold text-[var(--er-accent)]"
+                      >
+                        智能直连
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {trustCenterTab === 'ca' && (
+            <div className="space-y-2.5 rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] p-3">
+              {!workspaceCa?.configured ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    value={wsNameInput}
+                    onChange={(e) => setWsNameInput(e.target.value)}
+                    placeholder="设备组名称（例如：我的 Studio 私有网）"
+                    className="min-w-0 flex-1 rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] px-3 py-1.5 text-[12px] text-[var(--er-text)] outline-none focus:border-[var(--er-accent)]"
+                  />
+                  <button
+                    type="button"
+                    disabled={creatingWs || !isElectronRuntime}
+                    onClick={async () => {
+                      setCreatingWs(true)
+                      try {
+                        const res = await createWorkspaceCa(wsNameInput)
+                        if (!res.ok) pushToast('error', res.error || '创建设备组失败')
+                      } finally {
+                        setCreatingWs(false)
+                      }
+                    }}
+                    className="rounded-xl bg-[var(--er-cta-bg)] px-3 py-1.5 text-[12px] font-semibold text-[var(--er-cta-text)] disabled:opacity-55"
+                  >
+                    {creatingWs ? '生成中...' : '创建我的设备组 (根 CA)'}
+                  </button>
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--er-online)]/30 bg-[var(--er-online-tint)] px-3 py-2 text-[11.5px]">
+                  <span className="font-semibold text-[var(--er-text)]">
+                    {workspaceCa.workspaceName} ({workspaceCa.workspaceId})
+                  </span>
+                  <span className="font-metric text-[10.5px] font-semibold text-[var(--er-online)]">
+                    {workspaceCa.isAdmin ? '根 CA 主设备' : '已入网成员'} · CRL v{workspaceCa.crl?.payload?.rev ?? 0} · {workspaceCa.rootFingerprint}
+                  </span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
+                <input
+                  value={importBundleInput}
+                  onChange={(e) => setImportBundleInput(e.target.value)}
+                  placeholder="粘贴 polaris-cert://... 离线证书加入已有设备组"
+                  className="font-metric min-w-0 flex-1 rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] px-3 py-1.5 text-[11px] text-[var(--er-text)]"
+                />
+                <button
+                  type="button"
+                  disabled={importingCert || !importBundleInput.trim()}
+                  onClick={async () => {
+                    setImportingCert(true)
+                    try {
+                      const res = await importWorkspaceCert(importBundleInput.trim())
+                      if (res.ok) setImportBundleInput('')
+                      else pushToast('error', res.error || '导入证书失败')
+                    } finally {
+                      setImportingCert(false)
+                    }
+                  }}
+                  className="rounded-xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] px-3 py-1.5 text-[11px] font-medium text-[var(--er-text)] disabled:opacity-50"
+                >
+                  {importingCert ? '导入中...' : '导入设备证书'}
+                </button>
+              </div>
+
+              {workspaceCa?.configured && workspaceCa?.isAdmin && (
+                <div className="space-y-2 border-t border-[var(--er-border)] pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowLegacyCertFlow((v) => !v)}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--er-text-2)] hover:text-[var(--er-text)]"
+                  >
+                    {showLegacyCertFlow ? (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    )}
+                    <span>高级：离线签发 / 吊销设备证书</span>
+                  </button>
+
+                  {showLegacyCertFlow && (
+                    <div className="space-y-2.5 rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] p-3 text-[11px]">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          value={issuePubInput}
+                          onChange={(e) => setIssuePubInput(e.target.value)}
+                          placeholder="目标设备 Ed25519 公钥（hex）"
+                          className="font-metric min-w-0 flex-[2] rounded-lg border border-[var(--er-border)] bg-[var(--er-bg)] px-2.5 py-1.5 text-[11px] text-[var(--er-text)] outline-none focus:border-[var(--er-accent)]"
+                        />
+                        <input
+                          value={issueNameInput}
+                          onChange={(e) => setIssueNameInput(e.target.value)}
+                          placeholder="设备备注名（可选）"
+                          className="min-w-0 flex-1 rounded-lg border border-[var(--er-border)] bg-[var(--er-bg)] px-2.5 py-1.5 text-[11px] text-[var(--er-text)] outline-none focus:border-[var(--er-accent)]"
+                        />
+                        <button
+                          type="button"
+                          disabled={issuingCert || !issuePubInput.trim()}
+                          onClick={async () => {
+                            setIssuingCert(true)
+                            try {
+                              const res = await issueWorkspaceCert({
+                                devicePublicKeyHex: issuePubInput.trim(),
+                                deviceName: issueNameInput.trim() || undefined,
+                              })
+                              if (res.ok && res.inviteBundle) {
+                                setIssuedBundle(res.inviteBundle)
+                                pushToast('success', '已签发离线设备证书')
+                              } else {
+                                pushToast('error', res.error || '签发设备证书失败')
+                              }
+                            } finally {
+                              setIssuingCert(false)
+                            }
+                          }}
+                          className="rounded-lg bg-[var(--er-cta-bg)] px-3 py-1.5 text-[11px] font-semibold text-[var(--er-cta-text)] disabled:opacity-50"
+                        >
+                          {issuingCert ? '签发中...' : '签发证书'}
+                        </button>
+                      </div>
+
+                      {issuedBundle && (
+                        <div className="flex items-center gap-2 rounded-lg border border-[var(--er-accent)]/35 bg-[var(--er-accent-tint)] px-2.5 py-2">
+                          <input
+                            readOnly
+                            value={issuedBundle}
+                            className="font-metric min-w-0 flex-1 bg-transparent text-[10.5px] text-[var(--er-text)] outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(issuedBundle)
+                              pushToast('success', '已复制设备证书')
+                            }}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--er-border)] bg-[var(--er-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--er-text)] hover:bg-[var(--er-hover)]"
+                          >
+                            <Copy className="h-3 w-3" />
+                            <span>复制</span>
+                          </button>
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-2 border-t border-[var(--er-border)] pt-2">
+                        <input
+                          value={revokePubInput}
+                          onChange={(e) => setRevokePubInput(e.target.value)}
+                          placeholder="待吊销设备的 Ed25519 公钥（hex）"
+                          className="font-metric min-w-0 flex-1 rounded-lg border border-[var(--er-border)] bg-[var(--er-bg)] px-2.5 py-1.5 text-[11px] text-[var(--er-text)] outline-none focus:border-[var(--er-danger)]"
+                        />
+                        <button
+                          type="button"
+                          disabled={!revokePubInput.trim()}
+                          onClick={async () => {
+                            const res = await revokeWorkspaceDevice(revokePubInput.trim())
+                            if (res.ok) {
+                              setRevokePubInput('')
+                            } else {
+                              pushToast('error', res.error || '吊销设备失败')
+                            }
+                          }}
+                          className="rounded-lg border border-[var(--er-danger)]/35 px-3 py-1.5 text-[11px] font-medium text-[var(--er-danger)] hover:bg-[var(--er-danger-tint)] disabled:opacity-50"
+                        >
+                          吊销设备证书
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Card 3: Collapsible Transport Policy & Advanced Tuning Drawer (Collapsed by default) */}

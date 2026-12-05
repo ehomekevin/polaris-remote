@@ -12,7 +12,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import WebSocket from '../node_modules/ws/index.js'
 import { createPlatformProvider } from '../runtime/native/platformProvider.mjs'
 import { FrameWindow } from '../runtime/subsystems/chromeController.mjs'
-import { getLocalIpv4Info } from '../runtime/subsystems/lanDiscovery.mjs'
+import { getLocalIpv4Info, hashAccountForDiscovery } from '../runtime/subsystems/lanDiscovery.mjs'
+import { REGISTER_AUTH_AUDIENCE, buildRegisterChallengeSessionId } from '../shared/hubAuth.mjs'
+import { computeClaimMac } from '../shared/pairingProof.mjs'
 import { LocalLanHost } from '../runtime/subsystems/localLanHost.mjs'
 import { scanListeningPorts } from '../runtime/subsystems/portScanner.mjs'
 import { RustPtyClient } from '../runtime/subsystems/rustPtyClient.mjs'
@@ -2757,6 +2759,14 @@ async function testAirDropLanHostAndUnifiedMesh(tempHome) {
       assert.equal(healthAfterReg.hostPeer?.clientId, 'er_lan_host_1')
       assert.ok(Array.isArray(healthAfterReg.directEndpoints))
 
+      const iceCredRes = await fetch(`http://127.0.0.1:${lanHost.port}/api/v1/ice/credentials`)
+      assert.equal(iceCredRes.status, 200)
+      const iceCredJson = await iceCredRes.json()
+      assert.equal(iceCredJson.ok, true)
+      assert.equal(iceCredJson.turnEnabled, false)
+      const iceSrvRes = await fetch(`http://127.0.0.1:${lanHost.port}/api/v1/ice-servers`)
+      assert.equal(iceSrvRes.status, 200)
+
       ctrlClient.ws.send(
         JSON.stringify({
           type: WS_TYPES.SESSION_REQUEST,
@@ -2777,12 +2787,19 @@ async function testAirDropLanHostAndUnifiedMesh(tempHome) {
           type: WS_TYPES.SESSION_ACCEPT,
           toClientId: 'er_lan_ctrl_2',
           sessionId: 'lan_sess_1',
+          hostIdentity: {
+            publicKeyHex: hostId.publicKeyHex,
+            fingerprint: hostId.fingerprint,
+            trustedByHost: true,
+          },
         })
       )
       await sleep(80)
       const accepted = ctrlClient.messages.find((m) => m.type === WS_TYPES.SESSION_ACCEPT && m.sessionId === 'lan_sess_1')
       assert.ok(accepted, 'Expected ctrlClient to receive session:accept')
       assert.equal(accepted.fromClientId, 'er_lan_host_1')
+      assert.equal(accepted.hostIdentity?.publicKeyHex, hostId.publicKeyHex)
+      assert.equal(accepted.hostIdentity?.trustedByHost, true)
 
       ctrlClient.ws.send(
         JSON.stringify({
@@ -2810,6 +2827,14 @@ async function testAirDropLanHostAndUnifiedMesh(tempHome) {
       )
       ctrlClient.ws.send(
         JSON.stringify({
+          type: 'relay:channel',
+          toClientId: 'er_lan_host_1',
+          channel: 'STREAMER_CHANNEL',
+          payload: { type: 'transport:switch_relay', sessionId: 'lan_sess_1' },
+        })
+      )
+      ctrlClient.ws.send(
+        JSON.stringify({
           type: WS_TYPES.SESSION_REQUEST,
           sessionId: 'lan_sess_missing',
           targetClientId: 'er_missing',
@@ -2821,6 +2846,10 @@ async function testAirDropLanHostAndUnifiedMesh(tempHome) {
       assert.ok(hostClient.messages.some((m) => m.type === 'webrtc:offer' && m.fromClientId === 'er_lan_ctrl_2'))
       assert.ok(hostClient.messages.some((m) => m.type === 'channel:event' && m.fromClientId === 'er_lan_ctrl_2'))
       assert.ok(hostClient.messages.some((m) => m.type === 'channel:rpc' && m.requestId === 'rpc_lan_1' && m.fromClientId === 'er_lan_ctrl_2'))
+      assert.ok(
+        hostClient.messages.some((m) => m.type === 'relay:channel' && m.payload?.type === 'transport:switch_relay' && m.fromClientId === 'er_lan_ctrl_2'),
+        'Expected hostClient to receive forwarded relay:channel transport:switch_relay'
+      )
       assert.ok(
         ctrlClient.messages.some((m) => m.type === WS_TYPES.SESSION_ERROR && m.sessionId === 'lan_sess_missing' && m.code === ERROR_CODES.TARGET_OFFLINE),
         'Expected session:error TARGET_OFFLINE for missing peer'
@@ -2864,7 +2893,570 @@ async function testAirDropLanHostAndUnifiedMesh(tempHome) {
     stdio: 'inherit',
   })
 
+  // 5. Decoupled Control-Plane / Data-Plane & Stability Hardening Static Contracts
+  const sigSrc = fs.readFileSync(path.join(ROOT, 'src', 'services', 'signalingClient.ts'), 'utf8')
+  assert.match(sigSrc, /getBufferedAmount\s*\(/)
+  assert.match(sigSrc, /probeGraceUntil/)
+  const rtcSrc = fs.readFileSync(path.join(ROOT, 'src', 'services', 'webrtcSession.ts'), 'utf8')
+  assert.match(rtcSrc, /track\.onended\s*=\s*null/)
+  assert.match(rtcSrc, /scheduleHostDisconnectCheck\('host_ice_failed',\s*18000\)/)
+  assert.match(rtcSrc, /config\.iceTransportPolicy\s*=\s*'all'/)
+  const appCtxSrc = fs.readFileSync(path.join(ROOT, 'src', 'context', 'AppContext.tsx'), 'utf8')
+  assert.match(appCtxSrc, /PeerTransportPool/)
+  assert.match(appCtxSrc, /lanClient\.onMessage[\s\S]*?msg\.type\s*===\s*'relay:channel'/)
+  assert.match(appCtxSrc, /requestDeviceRpc/)
+  assert.doesNotMatch(
+    appCtxSrc.slice(appCtxSrc.indexOf('const connectDirectUri'), appCtxSrc.indexOf('const connectSmartPeer')),
+    /updateSettings\(\{\s*signalingUrl:/
+  )
+  const pluginViewSrc = fs.readFileSync(path.join(ROOT, 'src', 'components', 'plugins', 'PluginCenterView.tsx'), 'utf8')
+  assert.match(pluginViewSrc, /requestDeviceRpc/)
+  assert.match(pluginViewSrc, /d\.status === 'controlled'/)
+  assert.match(pluginViewSrc, /d\.directWsUrl/)
+
   console.log('[PASS] 16. AirDrop LAN host (ephemeral HTTP/WS + UDP stealth), 6-digit pairing CA issuance & mode token isolation')
+}
+
+/**
+ * Hub authorization hardening (P0-3 LocalLanHost / P0-4 signaling server):
+ * register proof-of-possession, clientId takeover protection, forwarding whitelist, no hub-granted autoAccept,
+ * account-free discovery, room-bound relaying and second-screen-only sockets.
+ */
+async function testHubAuthorizationHardening(tempHome) {
+  const plainEncrypt = (s) => `plain:${Buffer.from(String(s), 'utf8').toString('base64')}`
+  const plainDecrypt = (s) =>
+    String(s || '').startsWith('plain:') ? Buffer.from(s.slice(6), 'base64').toString('utf8') : String(s || '')
+  const mkId = (name) => {
+    const dir = path.join(tempHome, `hub-auth-${name}`)
+    fs.mkdirSync(dir, { recursive: true })
+    return loadOrCreateDeviceIdentity({ baseDir: dir, encryptSecret: plainEncrypt, decryptSecret: plainDecrypt })
+  }
+  const victimId = mkId('victim')
+  const attackerId = mkId('attacker')
+
+  const signRegister = (identity, nonce, clientId, overrides = {}) => {
+    const sig = signPeerChallenge({
+      privateKeyPem: identity.privateKeyPem,
+      sessionId: buildRegisterChallengeSessionId(nonce),
+      fromClientId: clientId,
+      targetClientId: REGISTER_AUTH_AUDIENCE,
+    })
+    return {
+      type: 'register:auth',
+      clientId,
+      registerAuth: { publicKeyHex: identity.publicKeyHex, signatureHex: sig.signatureHex, timestampMs: sig.timestampMs },
+      ...overrides,
+    }
+  }
+  const nonceOf = (client) => client.messages.find((m) => m.type === WS_TYPES.WELCOME)?.registerNonce || ''
+  const send = (client, payload) => client.ws.send(JSON.stringify(payload))
+  const reg = (clientId, extra = {}) => ({
+    type: WS_TYPES.REGISTER,
+    clientId,
+    codeId: String(Math.floor(100000000 + Math.random() * 899999999)),
+    name: clientId,
+    os: 'macos',
+    runtime: 'electron',
+    ...extra,
+  })
+  const closeAll = (...clients) => {
+    for (const c of clients) {
+      try {
+        c?.ws.close()
+      } catch {}
+    }
+  }
+
+  // ---------- LocalLanHost ----------
+  const lanHost = new LocalLanHost({
+    deviceName: 'HubAuth-Host',
+    osName: 'macos',
+    publicKeyHex: victimId.publicKeyHex,
+    fingerprint: victimId.fingerprint,
+    accountId: 'acct-victim-001',
+    allowLanDiscovery: true,
+  })
+  await lanHost.start({ preferredPort: 0, discoveryPort: 0 })
+  const lanWs = `ws://127.0.0.1:${lanHost.port}`
+  let host, attacker, imposter, reclaim
+  try {
+    // /health and UDP beacon never disclose the account; same-account is answered only for a salted hash.
+    const health = await (await fetch(`http://127.0.0.1:${lanHost.port}/health`)).json()
+    assert.equal('accountId' in health, false, '/health must not expose accountId')
+
+    const probe = (payload) =>
+      new Promise((resolve) => {
+        const sock = dgram.createSocket('udp4')
+        const timer = setTimeout(() => {
+          try {
+            sock.close()
+          } catch {}
+          resolve(null)
+        }, 600)
+        sock.on('message', (buf) => {
+          clearTimeout(timer)
+          try {
+            sock.close()
+          } catch {}
+          resolve(JSON.parse(buf.toString('utf8')))
+        })
+        sock.bind(0, '127.0.0.1', () => {
+          sock.send(Buffer.from(JSON.stringify({ type: 'easyremote:discover', ts: Date.now(), ...payload })), lanHost.discoveryPort, '127.0.0.1')
+        })
+      })
+    const salt = 'a1b2c3d4'
+    const beaconMatch = await probe({ accountSalt: salt, accountHash: hashAccountForDiscovery(salt, 'acct-victim-001') })
+    assert.ok(beaconMatch)
+    assert.equal(beaconMatch.sameAccountMatch, true)
+    assert.equal('accountId' in beaconMatch, false, 'beacon must not expose accountId')
+    assert.deepEqual(beaconMatch.onlineAccounts, [])
+    const beaconMiss = await probe({ accountSalt: salt, accountHash: hashAccountForDiscovery(salt, 'someone-else') })
+    assert.equal(beaconMiss.sameAccountMatch, false)
+
+    // Pair-claim endpoint refuses CORS "simple requests" (non-JSON content type).
+    const simple = await fetch(`http://127.0.0.1:${lanHost.port}/api/v1/lan/pair/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ code: 'PLRS-AAAA-BBBB' }),
+    })
+    assert.equal(simple.status, 415)
+
+    host = await openWs(lanWs)
+    attacker = await openWs(lanWs)
+    await sleep(60)
+    assert.match(nonceOf(host), /^[a-f0-9]{32}$/, 'welcome must carry a per-connection registerNonce')
+    assert.notEqual(nonceOf(host), nonceOf(attacker))
+
+    send(host, reg('hub_host_1', { accountId: 'acct-victim-001', allowSameAccountControl: true }))
+    send(host, signRegister(victimId, nonceOf(host), 'hub_host_1'))
+    // Attacker self-claims the victim's account.
+    send(attacker, reg('hub_attacker_1', { accountId: 'acct-victim-001' }))
+    await sleep(120)
+    const authOk = host.messages.find((m) => m.type === 'register:auth_result')
+    assert.equal(authOk?.ok, true)
+    assert.equal(authOk.verifiedPublicKeyHex, victimId.publicKeyHex)
+    const peersSeen = [...attacker.messages].reverse().find((m) => m.type === WS_TYPES.PEERS_LIST)
+    assert.equal(peersSeen.peers.find((p) => p.clientId === 'hub_host_1')?.verifiedPublicKeyHex, victimId.publicKeyHex)
+    assert.equal(peersSeen.peers.find((p) => p.clientId === 'hub_attacker_1')?.verifiedPublicKeyHex, '')
+
+    // A signature bound to another connection's nonce is rejected.
+    send(attacker, signRegister(victimId, nonceOf(host), 'hub_attacker_1'))
+    await sleep(60)
+    assert.equal(attacker.messages.find((m) => m.type === 'register:auth_result')?.ok, false)
+
+    // Same self-claimed account never yields sameAccount / autoAccept from a LAN hub.
+    send(attacker, { type: WS_TYPES.SESSION_REQUEST, sessionId: 'hub_sess_1', targetClientId: 'hub_host_1', mode: 'control' })
+    await sleep(80)
+    const incoming = host.messages.find((m) => m.type === WS_TYPES.SESSION_INCOMING && m.sessionId === 'hub_sess_1')
+    assert.ok(incoming)
+    assert.equal(incoming.sameAccount, false)
+    assert.equal(incoming.autoAccept, false)
+    assert.equal(incoming.fromAccountId, '')
+    assert.equal(incoming.fromVerifiedPublicKeyHex, '')
+
+    // Hub-originated types cannot be forged through toClientId relaying.
+    send(attacker, { type: WS_TYPES.SESSION_INCOMING, toClientId: 'hub_host_1', sessionId: 'forged', autoAccept: true, sameAccount: true })
+    send(attacker, { type: WS_TYPES.PEERS_LIST, toClientId: 'hub_host_1', peers: [] })
+    // Client-supplied verified key is overwritten by the hub stamp.
+    send(attacker, { type: 'channel:rpc', toClientId: 'hub_host_1', requestId: 'r1', action: 'fs:list', fromVerifiedPublicKeyHex: victimId.publicKeyHex })
+    await sleep(80)
+    assert.equal(host.messages.some((m) => m.type === WS_TYPES.SESSION_INCOMING && m.sessionId === 'forged'), false)
+    assert.equal(host.messages.filter((m) => m.type === WS_TYPES.PEERS_LIST && m.peers?.length === 0).length, 0)
+    const relayedRpc = host.messages.find((m) => m.type === 'channel:rpc' && m.requestId === 'r1')
+    assert.ok(relayedRpc, 'whitelisted channel:rpc is still relayed (the controlled endpoint authorizes it)')
+    assert.equal(relayedRpc.fromClientId, 'hub_attacker_1')
+    assert.equal(relayedRpc.fromVerifiedPublicKeyHex, '')
+
+    // clientId takeover: an unverified socket cannot steal a verified clientId.
+    imposter = await openWs(lanWs)
+    await sleep(40)
+    send(imposter, reg('hub_host_1'))
+    await sleep(60)
+    assert.ok(imposter.messages.some((m) => m.type === 'register:pending' && m.code === 'CLIENT_ID_IN_USE'))
+    send(imposter, signRegister(attackerId, nonceOf(imposter), 'hub_host_1'))
+    await sleep(60)
+    assert.equal(imposter.messages.find((m) => m.type === 'register:auth_result')?.ok, false)
+    send(attacker, { type: 'channel:event', toClientId: 'hub_host_1', payload: { type: 'noop', n: 1 } })
+    await sleep(60)
+    assert.ok(host.messages.some((m) => m.type === 'channel:event' && m.payload?.n === 1), 'victim keeps receiving its traffic')
+    assert.equal(imposter.messages.some((m) => m.type === 'channel:event'), false)
+
+    // The real device (same key) can reclaim its clientId from a stale socket.
+    reclaim = await openWs(lanWs)
+    await sleep(40)
+    send(reclaim, reg('hub_host_1'))
+    send(reclaim, signRegister(victimId, nonceOf(reclaim), 'hub_host_1'))
+    await sleep(120)
+    assert.equal(reclaim.messages.find((m) => m.type === 'register:auth_result')?.ok, true)
+    assert.ok(reclaim.messages.some((m) => m.type === WS_TYPES.REGISTERED && m.peer?.clientId === 'hub_host_1'))
+    send(attacker, { type: 'channel:event', toClientId: 'hub_host_1', payload: { type: 'noop', n: 2 } })
+    await sleep(60)
+    assert.ok(reclaim.messages.some((m) => m.type === 'channel:event' && m.payload?.n === 2))
+    assert.equal(host.ws.readyState === WebSocket.OPEN, false, 'stale verified socket is closed on reclaim')
+  } finally {
+    closeAll(host, attacker, imposter, reclaim)
+    lanHost.dispose()
+  }
+
+  // ---------- Signaling server (auth token mode) ----------
+  const port = 23446 + Math.floor(Math.random() * 800)
+  fs.mkdirSync(path.join(tempHome, 'hub-auth-server'), { recursive: true })
+  const proc = await startIsolatedServer(path.join(tempHome, 'hub-auth-server'), port, { EASYREMOTE_AUTH_TOKEN: 'hub-secret-token' })
+  const authed = `ws://127.0.0.1:${port}/?token=hub-secret-token`
+  let a, b, ssSock, bTwin
+  try {
+    // /second-screen-ws skips auth, so it must not be able to register or relay.
+    ssSock = await openWs(`ws://127.0.0.1:${port}${API_PATHS.SECOND_SCREEN_WS}`)
+    await sleep(40)
+    send(ssSock, reg('ss_intruder'))
+    send(ssSock, { type: WS_TYPES.SESSION_REQUEST, sessionId: 'ss_x', targetClientId: 'srv_b', mode: 'control' })
+    await sleep(80)
+    assert.equal(ssSock.messages.some((m) => m.type === WS_TYPES.REGISTERED), false)
+
+    a = await openWs(authed)
+    b = await openWs(authed)
+    await sleep(40)
+    send(a, reg('srv_a'))
+    send(b, reg('srv_b'))
+    send(b, signRegister(victimId, nonceOf(b), 'srv_b'))
+    await sleep(120)
+    const peersAtB = [...b.messages].reverse().find((m) => m.type === WS_TYPES.PEERS_LIST)
+    assert.equal(peersAtB.peers.some((p) => p.clientId === 'ss_intruder'), false)
+
+    // No room: WebRTC / forged lifecycle / anonymous tool RPC are not relayed.
+    send(a, { type: 'webrtc:offer', toClientId: 'srv_b', sessionId: 'nope', sdp: { type: 'offer', sdp: 'v=0' } })
+    send(a, { type: WS_TYPES.SESSION_ACCEPT, toClientId: 'srv_b', sessionId: 'nope' })
+    send(a, { type: 'channel:rpc', toClientId: 'srv_b', requestId: 'anon_rpc', action: 'fs:list' })
+    send(a, { type: 'channel:event', toClientId: 'srv_b', payload: { type: 'mouse_move', x: 1, y: 1 } })
+    await sleep(100)
+    assert.equal(b.messages.some((m) => m.type === 'webrtc:offer'), false)
+    assert.equal(b.messages.some((m) => m.type === WS_TYPES.SESSION_ACCEPT), false)
+    assert.equal(b.messages.some((m) => m.type === 'channel:rpc' || m.type === 'channel:event'), false)
+    const denied = a.messages.find((m) => m.type === 'channel:rpc_response' && m.requestId === 'anon_rpc')
+    assert.equal(denied?.ok, false)
+
+    // Verified-key sender may reach out-of-session tools (the endpoint decides); stamp carries its key.
+    send(b, { type: 'channel:rpc', toClientId: 'srv_a', requestId: 'verified_rpc', action: 'system:metrics' })
+    await sleep(80)
+    const vr = a.messages.find((m) => m.type === 'channel:rpc' && m.requestId === 'verified_rpc')
+    assert.ok(vr)
+    assert.equal(vr.fromVerifiedPublicKeyHex, victimId.publicKeyHex)
+
+    // Within an accepted room the session traffic flows; only the controlled peer may accept.
+    send(a, { type: WS_TYPES.SESSION_REQUEST, sessionId: 'room_1', targetClientId: 'srv_b', mode: 'control' })
+    await sleep(80)
+    assert.ok(b.messages.some((m) => m.type === WS_TYPES.SESSION_INCOMING && m.sessionId === 'room_1'))
+    send(a, { type: WS_TYPES.SESSION_ACCEPT, toClientId: 'srv_b', sessionId: 'room_1' })
+    await sleep(60)
+    assert.equal(b.messages.some((m) => m.type === WS_TYPES.SESSION_ACCEPT && m.sessionId === 'room_1'), false)
+    send(b, { type: WS_TYPES.SESSION_ACCEPT, toClientId: 'srv_a', sessionId: 'room_1' })
+    await sleep(60)
+    assert.ok(a.messages.some((m) => m.type === WS_TYPES.SESSION_ACCEPT && m.sessionId === 'room_1'))
+    send(a, { type: 'webrtc:offer', toClientId: 'srv_b', sessionId: 'room_1', sdp: { type: 'offer', sdp: 'v=0' } })
+    send(a, { type: 'channel:rpc', toClientId: 'srv_b', requestId: 'room_rpc', action: 'fs:list' })
+    await sleep(80)
+    assert.ok(b.messages.some((m) => m.type === 'webrtc:offer' && m.sessionId === 'room_1' && m.fromClientId === 'srv_a'))
+    assert.ok(b.messages.some((m) => m.type === 'channel:rpc' && m.requestId === 'room_rpc'))
+
+    // Server-side clientId takeover protection.
+    bTwin = await openWs(authed)
+    await sleep(40)
+    send(bTwin, reg('srv_b'))
+    await sleep(60)
+    assert.ok(bTwin.messages.some((m) => m.type === 'register:pending'))
+    send(a, { type: 'channel:event', toClientId: 'srv_b', payload: { type: 'noop', n: 7 } })
+    await sleep(60)
+    assert.ok(b.messages.some((m) => m.type === 'channel:event' && m.payload?.n === 7))
+    assert.equal(bTwin.messages.some((m) => m.type === 'channel:event'), false)
+  } finally {
+    closeAll(a, b, ssSock, bTwin)
+    proc.kill()
+  }
+
+  console.log('[PASS] 17. Hub authorization hardening (register PoP, clientId takeover, relay whitelist & room binding, account-free discovery, second-screen-only sockets)')
+}
+
+async function testCredentialScopeDiscoveryAndPairingProof() {
+  // P0-6: secrets only reach the authority hub
+  const sigSrc = fs.readFileSync(path.join(ROOT, 'src', 'services', 'signalingClient.ts'), 'utf8')
+  assert.match(sigSrc, /credentialPolicy[^\n]*=\s*\{ accountToken: false, assistCode: false \}/, 'SignalingClient must default to sending no secrets')
+  assert.match(sigSrc, /if \(!this\.credentialPolicy\.accountToken\) delete \(payload as any\)\.accountToken/)
+  assert.match(sigSrc, /if \(!this\.credentialPolicy\.assistCode\) delete \(payload as any\)\.assistCode/)
+  assert.equal(/send\(\{ type: 'register', \.\.\.this\.registerPayload \}\)/.test(sigSrc), false, 'register must go through buildRegisterMessagePayload')
+  const appSrc = fs.readFileSync(path.join(ROOT, 'src', 'context', 'AppContext.tsx'), 'utf8')
+  assert.match(appSrc, /const tokenForUrl = authority \? settings\.signalingToken \|\| '' : ''/)
+  assert.match(appSrc, /lanClient\.setCredentialPolicy\(\{ accountToken: false, assistCode: true \}\)/)
+  assert.match(appSrc, /isAuthoritySignalingUrl\(sigUrl, settingsRef\.current\)/, 'media tunnel must not carry the account token to peer hubs')
+  const poolSrc = fs.readFileSync(path.join(ROOT, 'src', 'services', 'peerTransportPool.ts'), 'utf8')
+  assert.equal(/setCredentialPolicy/.test(poolSrc), false, 'peer hub pool clients keep the no-secrets default')
+
+  // P0-7: discovery never auto-moves the primary signaling to a peer hub
+  assert.equal(/shouldSwitch[\s\S]{0,200}best\.sameAccountMatch/.test(appSrc), false, 'auto-switch must not trust beacon sameAccountMatch')
+  assert.match(appSrc, /isLanOrLocalUrl && Boolean\(best\.isLocalHost\)/)
+  const discSrc = fs.readFileSync(path.join(ROOT, 'runtime', 'subsystems', 'lanDiscovery.mjs'), 'utf8')
+  assert.equal(/lanIps\.some\(\(ip\) => localIps\.has\(ip\)\)/.test(discSrc), false, 'local host detection must not trust beacon lanIps')
+  assert.match(discSrc, /const fromLocal = rinfo\.address === '127\.0\.0\.1' \|\| localIps\.has\(rinfo\.address\)/)
+  assert.equal(/a\.sameAccountMatch \? -1 : 1/.test(discSrc), false, 'sameAccountMatch must not drive ranking')
+
+  // P0-8: pairing proves the code with HMAC, never sends it, and authenticates the host
+  const devPub = crypto.randomBytes(32).toString('hex')
+  const lanHost = new LocalLanHost({
+    deviceName: 'Pair-Host',
+    osName: 'macos',
+    publicKeyHex: crypto.randomBytes(32).toString('hex'),
+    fingerprint: 'fp-pair-host',
+    allowLanDiscovery: false,
+  })
+  await lanHost.start({ preferredPort: 0, discoveryPort: 0 })
+  const realFetch = globalThis.fetch
+  try {
+    const created = lanHost.createPairingCode({ ttlMs: 60_000 })
+    let capturedBody = ''
+    globalThis.fetch = async (url, init) => {
+      capturedBody = String(init?.body || '')
+      return realFetch(url, init)
+    }
+    const claimed = await lanHost.claimRemotePairingCode({
+      host: '127.0.0.1',
+      port: lanHost.port,
+      code: created.code,
+      devicePublicKeyHex: devPub,
+    })
+    globalThis.fetch = realFetch
+    assert.equal(claimed.ok, true, `v2 claim should succeed: ${claimed.error || ''}`)
+    assert.match(String(claimed.mac2 || ''), /^[a-f0-9]{64}$/)
+    const sent = JSON.parse(capturedBody)
+    assert.equal(sent.v, 2)
+    assert.equal('code' in sent, false, 'claim body must not carry the pairing code')
+    assert.equal(capturedBody.includes(created.code), false, 'pairing code must never appear on the wire')
+    assert.match(sent.mac, /^[a-f0-9]{64}$/)
+
+    // Wrong code -> rejected without consuming the real one
+    const created2 = lanHost.createPairingCode({ ttlMs: 60_000 })
+    const wrong = await lanHost.claimRemotePairingCode({ host: '127.0.0.1', port: lanHost.port, code: 'PLRS-AAAA-BBBB', devicePublicKeyHex: devPub })
+    assert.equal(wrong.ok, false)
+    assert.equal(lanHost.activePairCodes.has(created2.code), true)
+
+    // Forged host: accepts anything but cannot produce mac2 -> claimer refuses
+    const fake = http.createServer((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, hostName: 'Evil', hostPublicKeyHex: 'ab'.repeat(32), mac2: 'cd'.repeat(32), inviteBundle: '' }))
+      })
+    })
+    await new Promise((r) => fake.listen(0, '127.0.0.1', r))
+    try {
+      const forged = await lanHost.claimRemotePairingCode({ host: '127.0.0.1', port: fake.address().port, code: created2.code, devicePublicKeyHex: devPub })
+      assert.equal(forged.ok, false, 'host without valid mac2 must not be trusted')
+    } finally {
+      fake.close()
+    }
+
+    // Per-IP rate limit -> 429
+    let limited = false
+    for (let i = 0; i < 10; i++) {
+      const r = await realFetch(`http://127.0.0.1:${lanHost.port}/api/v1/lan/pair/claim`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ v: 2, devicePublicKeyHex: devPub, nonce: crypto.randomBytes(16).toString('hex'), mac: computeClaimMac('PLRS-ZZZZ-ZZZZ', devPub, 'x') }),
+      })
+      if (r.status === 429) {
+        limited = true
+        break
+      }
+    }
+    assert.equal(limited, true, 'pair claim endpoint must rate limit per source IP')
+
+    // Repeated failures burn every active code
+    lanHost.createPairingCode({ ttlMs: 60_000 })
+    for (let i = 0; i < 10; i++) lanHost.recordPairClaimFailure()
+    assert.equal(lanHost.activePairCodes.size, 0, 'too many failed claims must invalidate all active codes')
+  } finally {
+    globalThis.fetch = realFetch
+    lanHost.dispose()
+  }
+  console.log('[PASS] 18. Credential scoping, discovery auto-switch & HMAC pairing proof (no plaintext code, host mac2, rate limit)')
+}
+
+async function testSecondScreenAuthAndTopology(tempHome) {
+  const send = (client, payload) => client.ws.send(JSON.stringify(payload))
+  const closeAll = (...clients) => {
+    for (const c of clients) {
+      try {
+        c?.ws.close()
+      } catch {}
+    }
+  }
+  const last = (client, type) => [...client.messages].reverse().find((m) => m.type === type)
+
+  // ---------- LocalLanHost hosts the second screen ----------
+  const lanHost = new LocalLanHost({ deviceName: 'SS-Host', osName: 'macos', allowLanDiscovery: false })
+  await lanHost.start({ preferredPort: 0, discoveryPort: 0 })
+  const httpBase = `http://127.0.0.1:${lanHost.port}`
+  const lanWs = `ws://127.0.0.1:${lanHost.port}`
+  let host, rA, rB, rC, hostStreamBad, hostStreamGood
+  try {
+    assert.equal(lanHost.getStatus().secondScreenHub, true)
+    assert.equal((await fetch(`${httpBase}${API_PATHS.SECOND_SCREEN_HTML}`)).status, 200)
+
+    // Session creation: loopback JSON only, no browser Origin; server-minted 128-bit token + hostKey; no auth in link.
+    const created = await (
+      await fetch(`${httpBase}${API_PATHS.SECOND_SCREEN_SESSION}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: 'ss_chosen_by_caller', hostClientId: 'ss_host_1', width: 1280, height: 720 }),
+      })
+    ).json()
+    assert.equal(created.ok, true)
+    assert.match(created.session.token, /^ss_[0-9a-f]{32}$/)
+    assert.notEqual(created.session.token, 'ss_chosen_by_caller')
+    assert.match(created.session.hostKey, /^[0-9a-f]{32}$/)
+    assert.equal(created.session.lanUrl.includes('auth='), false)
+    const withOrigin = await fetch(`${httpBase}${API_PATHS.SECOND_SCREEN_SESSION}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'http://evil.example' },
+      body: JSON.stringify({ hostClientId: 'x' }),
+    })
+    assert.equal(withOrigin.status, 403, 'a web page must not be able to create second-screen sessions')
+    const ssToken = created.session.token
+
+    host = await openWs(lanWs)
+    await sleep(40)
+    send(host, { type: WS_TYPES.REGISTER, clientId: 'ss_host_1', codeId: '123456789', name: 'host', os: 'macos', runtime: 'electron' })
+    await sleep(60)
+
+    // Token-less join -> pending pair request shown to the local host, not attached to any session.
+    rA = await openWs(`${lanWs}${API_PATHS.SECOND_SCREEN_WS}`)
+    send(rA, { type: WS_TYPES.SECOND_SCREEN_JOIN, screen: { deviceLabel: 'Living Room TV' } })
+    await sleep(80)
+    const pendingA = last(rA, WS_TYPES.SECOND_SCREEN_JOINED)
+    assert.equal(pendingA.ok, false)
+    assert.equal(pendingA.waiting, true)
+    assert.match(String(pendingA.pairCode), /^\d{6}$/)
+    const pairReq = last(host, WS_TYPES.SECOND_SCREEN_PAIR_REQUEST)
+    assert.ok(pairReq?.pairId, 'host must be asked to approve the receiver')
+    assert.equal(pairReq.pairCode, pendingA.pairCode)
+    assert.equal(pairReq.deviceLabel, 'Living Room TV')
+
+    // A receiver socket cannot approve anyone; the host can.
+    rB = await openWs(`${lanWs}${API_PATHS.SECOND_SCREEN_WS}`)
+    send(rB, { type: WS_TYPES.SECOND_SCREEN_PAIR_DECISION, pairId: pairReq.pairId, approve: true })
+    await sleep(60)
+    assert.equal(rA.messages.some((m) => m.type === WS_TYPES.SECOND_SCREEN_JOINED && m.ok), false)
+    send(host, { type: WS_TYPES.SECOND_SCREEN_PAIR_DECISION, pairId: pairReq.pairId, approve: true, token: ssToken })
+    await sleep(80)
+    const joinedA = last(rA, WS_TYPES.SECOND_SCREEN_JOINED)
+    assert.equal(joinedA.ok, true, 'approved receiver is attached')
+    assert.equal(joinedA.session.token, ssToken)
+    assert.ok(host.messages.some((m) => m.type === WS_TYPES.SECOND_SCREEN_CLIENT_JOINED))
+
+    // Receiver B joins with the token. Receivers cannot impersonate the host.
+    send(rB, { type: WS_TYPES.SECOND_SCREEN_JOIN, token: ssToken })
+    await sleep(60)
+    assert.equal(last(rB, WS_TYPES.SECOND_SCREEN_JOINED)?.ok, true)
+    const bBefore = rB.messages.length
+    send(rA, { type: WS_TYPES.SECOND_SCREEN_FRAME, token: ssToken, packetType: 3, base64: 'AAAA' })
+    send(rA, { type: WS_TYPES.SECOND_SCREEN_TOAST, token: ssToken, message: 'phish' })
+    send(rA, { type: WS_TYPES.SECOND_SCREEN_RECONFIGURED, token: ssToken, width: 10, height: 10 })
+    await sleep(80)
+    assert.equal(
+      rB.messages.slice(bBefore).some((m) => [WS_TYPES.SECOND_SCREEN_FRAME, WS_TYPES.SECOND_SCREEN_TOAST, WS_TYPES.SECOND_SCREEN_RECONFIGURED].includes(m.type)),
+      false,
+      'receiver-sent host messages must be dropped'
+    )
+
+    // Input only from joined receivers.
+    rC = await openWs(`${lanWs}${API_PATHS.SECOND_SCREEN_WS}`)
+    send(rC, { type: WS_TYPES.SECOND_SCREEN_INPUT, token: ssToken, payload: { type: 'mouse_move', x: 1, y: 1 } })
+    await sleep(60)
+    assert.equal(host.messages.some((m) => m.type === WS_TYPES.SECOND_SCREEN_INPUT), false, 'unjoined socket input is dropped')
+    send(rA, { type: WS_TYPES.SECOND_SCREEN_INPUT, token: ssToken, payload: { type: 'mouse_move', x: 2, y: 2 } })
+    await sleep(60)
+    assert.ok(host.messages.some((m) => m.type === WS_TYPES.SECOND_SCREEN_INPUT && m.payload?.x === 2))
+
+    // RTC signaling flows both ways.
+    send(host, { type: WS_TYPES.SECOND_SCREEN_RTC, token: ssToken, receiverId: joinedA.receiverId, signal: { sdp: { type: 'offer' } } })
+    send(rA, { type: WS_TYPES.SECOND_SCREEN_RTC, token: ssToken, signal: { sdp: { type: 'answer' } } })
+    await sleep(80)
+    assert.ok(rA.messages.some((m) => m.type === WS_TYPES.SECOND_SCREEN_RTC && m.signal?.sdp?.type === 'offer'))
+    assert.ok(host.messages.some((m) => m.type === WS_TYPES.SECOND_SCREEN_RTC && m.signal?.sdp?.type === 'answer'))
+
+    // Host frames reach receivers.
+    send(host, { type: WS_TYPES.SECOND_SCREEN_TOAST, token: ssToken, message: 'hello' })
+    await sleep(60)
+    assert.ok(rB.messages.some((m) => m.type === WS_TYPES.SECOND_SCREEN_TOAST && m.message === 'hello'))
+
+    // Native host stream needs the hostKey (receivers know the token, not the key).
+    hostStreamBad = await openWs(`${lanWs}${API_PATHS.SECOND_SCREEN_HOST_WS}?ssToken=${ssToken}`)
+    hostStreamGood = await openWs(`${lanWs}${API_PATHS.SECOND_SCREEN_HOST_WS}?ssToken=${ssToken}&ssKey=${created.session.hostKey}`)
+    await sleep(80)
+    assert.notEqual(hostStreamBad.ws.readyState, WebSocket.OPEN, 'host stream without hostKey is closed')
+    assert.equal(hostStreamGood.ws.readyState, WebSocket.OPEN)
+
+    // Host restarts its session (e.g. resolution change): attached receivers follow to the same host's next session,
+    // but never to a session of another host.
+    lanHost.deleteSecondScreenSession(ssToken)
+    await sleep(40)
+    const other = lanHost.createSecondScreenSession({ hostClientId: 'someone_else' })
+    await sleep(40)
+    assert.equal(rB.messages.some((m) => m.type === WS_TYPES.SECOND_SCREEN_JOINED && m.ok && m.session?.token === other.token), false)
+    const next = lanHost.createSecondScreenSession({ hostClientId: 'ss_host_1' })
+    await sleep(60)
+    assert.ok(rB.messages.some((m) => m.type === WS_TYPES.SECOND_SCREEN_CLOSED), 'receiver is told the old session closed')
+    assert.equal(last(rB, WS_TYPES.SECOND_SCREEN_JOINED)?.session?.token, next.token, 'receiver re-attaches to the same host')
+  } finally {
+    closeAll(host, rA, rB, rC, hostStreamBad, hostStreamGood)
+    lanHost.dispose()
+  }
+
+  // ---------- Public/self-hosted server: always requires the session token ----------
+  const port = 24446 + Math.floor(Math.random() * 800)
+  const srvHome = path.join(tempHome, 'ss-auth-server')
+  fs.mkdirSync(srvHome, { recursive: true })
+  const proc = await startIsolatedServer(srvHome, port, { EASYREMOTE_AUTH_TOKEN: 'ss-secret' })
+  let srvHost, srvForger, srvRecv, srvRecvOk
+  try {
+    const created = await (
+      await fetch(`http://127.0.0.1:${port}${API_PATHS.SECOND_SCREEN_SESSION}?token=ss-secret`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hostClientId: 'srv_ss_host' }),
+      })
+    ).json()
+    assert.equal(created.ok, true)
+    assert.equal(created.session.lanUrl.includes('auth='), false, 'server must not embed its auth token in the receiver link')
+    srvRecv = await openWs(`ws://127.0.0.1:${port}${API_PATHS.SECOND_SCREEN_WS}`)
+    send(srvRecv, { type: WS_TYPES.SECOND_SCREEN_JOIN })
+    await sleep(80)
+    const j = last(srvRecv, WS_TYPES.SECOND_SCREEN_JOINED)
+    assert.equal(j.ok, false)
+    assert.equal(j.error, 'TOKEN_REQUIRED', 'no fallback to the newest session')
+    assert.equal('session' in j, false)
+
+    srvRecvOk = await openWs(`ws://127.0.0.1:${port}${API_PATHS.SECOND_SCREEN_WS}`)
+    send(srvRecvOk, { type: WS_TYPES.SECOND_SCREEN_JOIN, token: created.session.token })
+    srvForger = await openWs(`ws://127.0.0.1:${port}/?token=ss-secret`)
+    srvHost = await openWs(`ws://127.0.0.1:${port}/?token=ss-secret`)
+    await sleep(40)
+    send(srvForger, { type: WS_TYPES.REGISTER, clientId: 'srv_forger', codeId: '111111111', name: 'f', os: 'macos', runtime: 'web' })
+    send(srvHost, { type: WS_TYPES.REGISTER, clientId: 'srv_ss_host', codeId: '222222222', name: 'h', os: 'macos', runtime: 'electron' })
+    await sleep(80)
+    send(srvForger, { type: WS_TYPES.SECOND_SCREEN_TOAST, token: created.session.token, message: 'forged' })
+    send(srvHost, { type: WS_TYPES.SECOND_SCREEN_TOAST, token: created.session.token, message: 'genuine' })
+    await sleep(80)
+    assert.equal(srvRecvOk.messages.some((m) => m.message === 'forged'), false, 'non-host peer cannot push to receivers')
+    assert.ok(srvRecvOk.messages.some((m) => m.message === 'genuine'))
+  } finally {
+    closeAll(srvHost, srvForger, srvRecv, srvRecvOk)
+    proc.kill()
+  }
+
+  // Static: no 32-bit tokens / auth echo left in the hub.
+  const hubSrc = fs.readFileSync(path.join(ROOT, 'server', 'modules', 'secondScreenHub.mjs'), 'utf8')
+  assert.equal(/randomBytes\(4\)/.test(hubSrc), false)
+  assert.equal(/&auth=/.test(hubSrc), false)
+  console.log('[PASS] 19. Second screen auth & topology (LAN-hosted hub, host approval pairing, role gate, hostKey, no token fallback)')
 }
 
 async function main() {
@@ -2886,6 +3478,9 @@ async function main() {
     testUniversalControlCoexistenceAndIdleHygiene()
     await testPluginCenterAndUniversalControl(tempHome)
     await testAirDropLanHostAndUnifiedMesh(tempHome)
+    await testHubAuthorizationHardening(tempHome)
+    await testCredentialScopeDiscoveryAndPairingProof()
+    await testSecondScreenAuthAndTopology(tempHome)
     console.log('ALL CONTRACT & REGRESSION TESTS PASSED!')
   } finally {
     fs.rmSync(tempHome, { recursive: true, force: true })

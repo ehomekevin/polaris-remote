@@ -14,6 +14,7 @@ import {
   signOssRequest,
 } from '../shared/ossClient.mjs'
 import { runSqliteOssBackup } from '../scripts/backup-sqlite-oss.mjs'
+import { BUILTIN_SECRET_REGEXES, runPrivacyGate } from '../scripts/sync-public-repo.mjs'
 
 const ROOT = path.resolve(new URL('..', import.meta.url).pathname)
 
@@ -286,12 +287,64 @@ async function testShipReleaseOssDryRunAndHygiene(tempDir) {
   console.log('[PASS] OSS 3. ship-release.mjs OSS dry-run & repo hygiene check')
 }
 
+async function testPrivacyGateKeystorePasswords(tempDir) {
+  // Literal samples are assembled from pieces so this (public) test file never matches the gate itself.
+  const SP = '-store' + 'pass'
+  const KP = '-key' + 'pass'
+  const KS = '--ks' + '-pass'
+  const KEYP = '--key' + '-pass'
+  const blocked = [
+    `    ${SP} hunter2 \\`,
+    `    ${KP} hunter2 \\`,
+    `keytool -importkeystore -src${SP.slice(1)} hunter2`,
+    `  ${KS} pass:hunter2 \\`,
+    `  ${KEYP} "pass:hunter2"`,
+    `  ${KS}=pass:hunter2`,
+    `    store${'Password'} "hunter2"`,
+    `    key${'Password'} = 'hunter2'`,
+  ]
+  const allowed = [
+    '    -storepass:env POLARIS_TV_KEYSTORE_PASS \\',
+    '    -keypass:file "$HOME/.easyremote/tv.pass" \\',
+    '    -storepass "$POLARIS_TV_KEYSTORE_PASS" \\',
+    '    -keypass $PASS \\',
+    '  --ks-pass env:POLARIS_TV_KEYSTORE_PASS \\',
+    '  --key-pass file:/run/secrets/tv.pass \\',
+    '  --ks-pass pass:$PASS \\',
+    '    storePassword System.getenv("POLARIS_TV_KEYSTORE_PASS")',
+    '    storePassword "$keystorePass"',
+  ]
+  const hits = (line) => BUILTIN_SECRET_REGEXES.some((re) => re.test(line))
+  for (const line of blocked) assert.equal(hits(line), true, `gate must flag hardcoded keystore password: ${line}`)
+  for (const line of allowed) assert.equal(hits(line), false, `gate must allow keystore password from env/file/var: ${line}`)
+
+  const dir = fs.mkdtempSync(path.join(tempDir, 'gate-'))
+  fs.writeFileSync(path.join(dir, 'build.sh'), `#!/bin/sh\napksigner sign \\\n${blocked[3]}\n`)
+  fs.writeFileSync(path.join(dir, 'ok.sh'), `#!/bin/sh\napksigner sign \\\n${allowed[4]}\n`)
+  const prevBlocklist = process.env.POLARIS_PRIVACY_BLOCKLIST
+  process.env.POLARIS_PRIVACY_BLOCKLIST = path.join(dir, 'no-blocklist.txt')
+  try {
+    const gate = runPrivacyGate(dir, ['build.sh', 'ok.sh'])
+    assert.equal(gate.ok, false)
+    assert.deepEqual(gate.violations.map((v) => `${v.file}:${v.line}`), ['build.sh:3'])
+    // The gate and the TV build script that motivated the rule must themselves pass the built-in checks.
+    const self = runPrivacyGate(ROOT, ['scripts/sync-public-repo.mjs', 'tv-android/build-apk.sh', 'tests/oss-backup-release.test.mjs'])
+    assert.deepEqual(self.violations, [])
+  } finally {
+    if (prevBlocklist === undefined) delete process.env.POLARIS_PRIVACY_BLOCKLIST
+    else process.env.POLARIS_PRIVACY_BLOCKLIST = prevBlocklist
+  }
+
+  console.log('[PASS] OSS 4. privacy gate blocks hardcoded keystore passwords')
+}
+
 async function main() {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'polaris-oss-test-'))
   try {
     await testOssSigningAndUrls()
     await testSqliteWalOnlineBackupAndPruning(tempDir)
     await testShipReleaseOssDryRunAndHygiene(tempDir)
+    await testPrivacyGateKeystorePasswords(tempDir)
     console.log('ALL OSS BACKUP & RELEASE TESTS PASSED!')
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true })

@@ -20,3 +20,5 @@ config/release-build.json
 *.dmg
 *.zip
 coverage/
+tv-android/build/
+*.apk

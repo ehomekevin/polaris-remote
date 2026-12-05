@@ -89,7 +89,11 @@ export interface Device {
   fingerprint?: string
   workspaceId?: string
   transportBadge?: 'lan' | 'tailscale' | 'cloud'
+  availableRoutes?: Array<'lan' | 'tailscale' | 'cloud'>
   directWsUrl?: string
+  isTrustedPeer?: boolean
+  trustSource?: string
+  isLanDirect?: boolean
   status: DeviceStatus
   controlledBy?: string
   controlledByClientId?: string
@@ -219,6 +223,8 @@ export interface RemoteCursorShape {
 }
 
 export interface IncomingSessionRequest {
+  /** Sender device key as stamped by a trusted hub (own LAN hub or authority server). */
+  fromVerifiedPublicKeyHex?: string
   sessionId: string
   fromClientId: string
   fromName: string
@@ -324,6 +330,16 @@ export interface SecondScreenState {
   framesSent?: number
   captureEngine?: 'native' | 'electron-fallback'
   lastError?: string
+  /** Token-less receivers (TV / PWA) waiting for this host's approval on the local LAN hub. */
+  pairRequests?: SecondScreenPairRequest[]
+}
+
+export interface SecondScreenPairRequest {
+  pairId: string
+  pairCode: string
+  receiverIp: string
+  deviceLabel: string
+  expiresAt: number
 }
 
 export type SettingCategory = 'general' | 'keyboard' | 'shortcut' | 'security' | 'network' | 'about'
@@ -366,7 +382,9 @@ export interface AppSettings {
   customPrivacyWallpaper?: string
   // 网络
   networkMode?: NetworkMode
+  lanDiscoveryEnabled?: boolean
   allowLanDiscovery?: boolean
+  pluginAuthPolicy?: 'trusted-silent' | 'always-confirm'
   cloudSignalingUrl?: string
   cloudMeshOverlay?: boolean
   tailscaleSyncToList?: boolean
@@ -375,6 +393,8 @@ export interface AppSettings {
   zeroServerBlindUrl?: string
   selfHostedSignalingUrl?: string
   selfHostedSignalingToken?: string
+  /** Hub URL most recently entered via direct connect (another device's LAN hub): never an authority hub. */
+  directConnectSignalingUrl?: string
   signalingUrl: string
   signalingToken?: string
   backboneNodes?: BackboneNode[]
@@ -415,6 +435,15 @@ export interface CustomRelayServer {
   username?: string
   credential?: string
   enabled: boolean
+}
+
+export interface PeerPoolEntrySummary {
+  wsUrl: string
+  connected: boolean
+  rttMs: number
+  hostClientId?: string
+  hostName?: string
+  lastUsedAt: number
 }
 
 export interface ToastItem {

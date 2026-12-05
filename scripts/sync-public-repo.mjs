@@ -31,10 +31,16 @@ const BINARY_EXTENSIONS = new Set([
   '.so',
 ])
 
-const BUILTIN_SECRET_REGEXES = [
+export const BUILTIN_SECRET_REGEXES = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
   /LTAI[A-Za-z0-9]{12,}/,
   /AKIA[0-9A-Z]{16}/,
+  // Hardcoded keystore passwords: a keytool storepass/keypass flag followed by a literal value, an apksigner
+  // ks-pass/key-pass given as pass:<literal>, or a Gradle storePassword/keyPassword string literal. Values taken from
+  // a $VAR, keytool's :env/:file forms or apksigner's env:/file: forms are allowed.
+  /(?:^|\s)-(?:src|dest)?(?:storepass|keypass)\s+(?!["']?\$)[^\s\\]+/i,
+  /--(?:ks|key)-pass[=\s]+["']?pass:(?!\$)[^\s"'\\]+/i,
+  /\b(?:storePassword|keyPassword)\b\s*[=:]?\s*["'][^"'$]+["']/,
 ]
 
 function parseFlags(argv) {
@@ -126,7 +132,7 @@ function loadPrivacyPatterns() {
   return { patterns, blocklistPath, hasBlocklist: fs.existsSync(blocklistPath) }
 }
 
-function runPrivacyGate(targetDir, trackedFiles) {
+export function runPrivacyGate(targetDir, trackedFiles) {
   const { patterns, blocklistPath, hasBlocklist } = loadPrivacyPatterns()
   const violations = []
 
@@ -308,9 +314,20 @@ function main() {
   }
 }
 
-try {
-  main()
-} catch (err) {
-  console.error(`[repo:sync] ${err?.message || err}`)
-  process.exit(1)
+function isDirectRun() {
+  if (!process.argv[1]) return false
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return false
+  }
+}
+
+if (isDirectRun()) {
+  try {
+    main()
+  } catch (err) {
+    console.error(`[repo:sync] ${err?.message || err}`)
+    process.exit(1)
+  }
 }

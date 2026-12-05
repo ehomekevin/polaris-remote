@@ -282,8 +282,12 @@
 
   <script>
     const params = new URLSearchParams(location.search);
-    let token = params.get('token') || '';
-    const authToken = params.get('auth') || '';
+    // Receiver links carry only the second-screen session token (never the hub auth token). A token learned after
+    // host approval is remembered per host so a page reload reconnects without asking again.
+    const TOKEN_STORE_KEY = `er_ss_token:${location.host}`;
+    let token = params.get('token') || (() => { try { return localStorage.getItem(TOKEN_STORE_KEY) || ''; } catch { return ''; } })();
+    let tokenRejected = false;
+    function rememberToken(t) { try { if (t) localStorage.setItem(TOKEN_STORE_KEY, t); else localStorage.removeItem(TOKEN_STORE_KEY); } catch {} }
     const stage = document.getElementById('stage');
     const mediaWrap = document.getElementById('mediaWrap');
     const canvas = document.getElementById('canvas');
@@ -631,7 +635,7 @@
       showToast('已收起控制条并铺满画面，点角落圆球恢复', 'info', 2200);
     };
     document.getElementById('copyUrlBtn').onclick = async () => {
-      const targetUrl = `${location.origin}/second-screen${authToken ? ('?auth=' + encodeURIComponent(authToken)) : ''}`;
+      const targetUrl = `${location.origin}/second-screen${token ? ('?token=' + encodeURIComponent(token)) : ''}`;
       let copied = false;
       try {
         if (navigator.clipboard?.writeText) {
@@ -1820,7 +1824,7 @@
     function scheduleRejoin() {
       clearTimeout(rejoinTimer);
       rejoinTimer = setTimeout(() => {
-        if (ws && ws.readyState === WebSocket.OPEN && !hasReceivedFrame) {
+        if (ws && ws.readyState === WebSocket.OPEN && !hasReceivedFrame && !tokenRejected) {
           const screenInfo = collectScreenInfo();
           lastSentScreen = screenInfo;
           ws.send(JSON.stringify({ type: 'second_screen:join', token, screen: screenInfo }));
@@ -1832,7 +1836,6 @@
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       const q = new URLSearchParams();
       if (token) q.set('ssToken', token);
-      if (authToken) q.set('token', authToken);
       ws = new WebSocket(`${proto}//${location.host}/second-screen-ws?${q.toString()}`);
       ws.binaryType = 'arraybuffer';
 
@@ -1877,9 +1880,26 @@
           waitMsg.classList.remove('error');
           if (msg.ok && msg.session) {
             clearTimeout(rejoinTimer);
+            tokenRejected = false;
             token = msg.session.token;
+            rememberToken(token);
             waitMsg.textContent = `已连接 (${msg.session.width}×${msg.session.height} · ${msg.session.fps}Hz)，正在建立极速直连通道...`;
             startWebRtcUpgrade();
+          } else if (msg.error === 'TOKEN_REQUIRED') {
+            // This hub only admits receivers holding a valid session token: stop retrying and ask for a fresh scan.
+            clearTimeout(rejoinTimer);
+            tokenRejected = true;
+            token = '';
+            rememberToken('');
+            waitMsg.classList.add('error');
+            waitMsg.textContent = '接入凭证缺失或已失效，请在 Mac 上重新扫码连接无线副屏';
+          } else if (msg.pairCode) {
+            token = '';
+            rememberToken('');
+            waitMsg.textContent = msg.approved
+              ? '已获 Mac 批准，等待 Mac 开启无线副屏后自动连接...'
+              : `配对码 ${msg.pairCode}：请在 Mac 的「无线副屏」页面核对并点击「允许」`;
+            scheduleRejoin();
           } else {
             waitMsg.textContent = '等待 Mac 端开启无线副屏，开启后将自动连接...';
             scheduleRejoin();

@@ -42,6 +42,7 @@ import {
 } from '../../../shared/pluginProtocol.mjs'
 import { BUILTIN_PLUGIN_CATALOG } from '../../../shared/pluginCatalog.mjs'
 import { RPC_ACTIONS } from '../../../shared/protocol.mjs'
+import { normalizeDirectWsUrl } from '../../services/peerTransportPool'
 
 type CenterSubTab = 'installed' | 'marketplace' | 'developer'
 
@@ -89,12 +90,20 @@ export const PluginCenterView: React.FC = () => {
     pluginTargetDeviceId,
     preferredPluginId,
     openPluginSession,
-    requestRemoteRpc,
+    requestDeviceRpc,
+    startSession,
+    peerPoolEntries,
     pushToast,
   } = useApp()
 
   const controllableNodes = useMemo(
-    () => devices.filter((d) => d.isLocal || (d.isLivePeer && d.status === 'online')),
+    () =>
+      devices.filter(
+        (d) =>
+          d.isLocal ||
+          (d.isLivePeer && (d.status === 'online' || d.status === 'controlled')) ||
+          Boolean(d.directWsUrl && d.status !== 'offline')
+      ),
     [devices]
   )
 
@@ -130,6 +139,7 @@ export const PluginCenterView: React.FC = () => {
   const [plugins, setPlugins] = useState<PluginViewModel[]>([])
   const [selectedPluginId, setSelectedPluginId] = useState<string>('polaris.app.remote')
   const [loadingPlugins, setLoadingPlugins] = useState(false)
+  const [needsTrustAuth, setNeedsTrustAuth] = useState(false)
 
   const [healthState, setHealthState] = useState<{
     status: string
@@ -192,18 +202,16 @@ export const PluginCenterView: React.FC = () => {
         }
         return localFn()
       }
-      if (!activeNode.clientId) {
-        throw new Error('远程节点尚未建立在线信令通道')
-      }
-      return requestRemoteRpc<T>(activeNode.clientId, remoteAction, payload)
+      return requestDeviceRpc<T>(activeNode, remoteAction, payload)
     },
-    [activeNode, requestRemoteRpc]
+    [activeNode, requestDeviceRpc]
   )
 
   const refreshPlugins = useCallback(
     async (preferId?: string) => {
       if (!activeNode) return
       setLoadingPlugins(true)
+      setNeedsTrustAuth(false)
       try {
         const res: any = await invokeNodePluginRpc(
           window.easyRemoteNative?.pluginList ? () => window.easyRemoteNative!.pluginList!() : undefined,
@@ -220,7 +228,12 @@ export const PluginCenterView: React.FC = () => {
           setSelectedPluginId(targetSelect)
         }
       } catch (err: any) {
-        pushToast('warning', `获取插件列表失败：${err?.message || err}`)
+        const msg = String(err?.message || err)
+        if (msg.includes('NEED_PEER_TRUST') || msg.includes('未授权')) {
+          setNeedsTrustAuth(true)
+        } else {
+          pushToast('warning', `获取插件列表失败：${msg}`)
+        }
         setPlugins([])
       } finally {
         setLoadingPlugins(false)
@@ -431,6 +444,13 @@ export const PluginCenterView: React.FC = () => {
         pushToast('error', res?.error || '启动插件远控会话失败')
         return
       }
+      const resolvedClientId =
+        activeNode.clientId ||
+        (activeNode.directWsUrl
+          ? peerPoolEntries.find(
+              (e) => normalizeDirectWsUrl(e.wsUrl) === normalizeDirectWsUrl(activeNode.directWsUrl!)
+            )?.hostClientId
+          : undefined)
       const view: PluginSessionView = {
         sessionId: String(res.sessionId),
         pluginId: selectedPlugin.id,
@@ -439,7 +459,7 @@ export const PluginCenterView: React.FC = () => {
         targetName: String(target.name || res.title || target.id),
         deviceId: activeNode.id,
         deviceName: activeNode.name,
-        clientId: activeNode.clientId,
+        clientId: resolvedClientId,
         isLocal: Boolean(activeNode.isLocal),
         streamMode: (res.streamMode || selectedPlugin.streamMode || 'frames') as any,
         transport: res.transport || target.transport,
@@ -723,11 +743,20 @@ export const PluginCenterView: React.FC = () => {
                 onChange={(e) => setSelectedDeviceId(e.target.value)}
                 className="bg-transparent text-[12px] font-medium text-[var(--er-text)] outline-none"
               >
-                {controllableNodes.map((node) => (
-                  <option key={node.id} value={node.id}>
-                    {node.isLocal ? `本机 (${node.name})` : `${node.name} (在线对端中继)`}
-                  </option>
-                ))}
+                {controllableNodes.map((node) => {
+                  const routeLabel =
+                    node.transportBadge === 'lan'
+                      ? '局域网直连'
+                      : node.transportBadge === 'tailscale'
+                        ? 'Tailscale 专线'
+                        : '云端在线'
+                  const stateSuffix = node.status === 'controlled' ? ' · 远控中' : ''
+                  return (
+                    <option key={node.id} value={node.id}>
+                      {node.isLocal ? `本机 (${node.name})` : `${node.name} (${routeLabel}${stateSuffix})`}
+                    </option>
+                  )
+                })}
               </select>
             </div>
 
@@ -776,9 +805,31 @@ export const PluginCenterView: React.FC = () => {
             </div>
 
             <div className="flex-1 space-y-1.5 overflow-y-auto p-2.5">
-              {!isLocalNode && (
+              {!isLocalNode && !needsTrustAuth && (
                 <div className="mb-2 rounded-xl border border-emerald-500/25 bg-emerald-500/8 px-2.5 py-2 text-[11px] text-emerald-700 dark:text-emerald-300">
-                  正在通过信令/P2P 远程调用「{activeNode?.name}」宿主上的插件能力
+                  正在通过{activeNode?.transportBadge === 'lan' ? '局域网直连 PeerChannel' : activeNode?.transportBadge === 'tailscale' ? 'Tailscale 专线' : '信令/P2P'}调用「{activeNode?.name}」宿主上的插件能力
+                </div>
+              )}
+              {!isLocalNode && needsTrustAuth && activeNode && (
+                <div className="mb-2 space-y-2 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-[11.5px] text-amber-700 dark:text-amber-300">
+                  <div className="font-semibold">首次直连需对端确认授权</div>
+                  <div>「{activeNode.name}」尚未与本机完成双向永久信任，发起一次只读授权即可解锁其插件与远程操控。</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => startSession(activeNode, { mode: 'view' })}
+                      className="rounded-lg bg-[var(--er-cta-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--er-cta-text)] hover:opacity-90"
+                    >
+                      发起双向信任授权
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void refreshPlugins()}
+                      className="rounded-lg border border-[var(--er-border-strong)] bg-[var(--er-surface)] px-2.5 py-1 text-[11px] text-[var(--er-text)] hover:bg-[var(--er-hover)]"
+                    >
+                      授权后重试
+                    </button>
+                  </div>
                 </div>
               )}
 

@@ -99,6 +99,9 @@ export const WS_TYPES = {
   SECOND_SCREEN_RTC: 'second_screen:rtc',
   SECOND_SCREEN_INPUT: 'second_screen:input',
   SECOND_SCREEN_CLOSED: 'second_screen:closed',
+  SECOND_SCREEN_CLIENT_LEFT: 'second_screen:client_left',
+  SECOND_SCREEN_PAIR_REQUEST: 'second_screen:pair_request',
+  SECOND_SCREEN_PAIR_DECISION: 'second_screen:pair_decision',
 }
 
 export const RPC_ACTIONS = {

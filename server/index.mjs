@@ -18,6 +18,18 @@ import {
 import { API_PATHS, AUTH_HEADERS, ERROR_CODES, WS_TYPES } from '../shared/protocol.mjs'
 import { collectDirectConnectEndpoints } from '../shared/directConnect.mjs'
 import { normalizePublicKeyHex } from '../shared/peerTrust.mjs'
+import {
+  CLIENT_ID_IN_USE,
+  HUB_FORWARDABLE_TYPES,
+  REGISTER_AUTH_RESULT_TYPE,
+  REGISTER_AUTH_TYPE,
+  REGISTER_PENDING_TYPE,
+  ROOM_BOUND_TYPES,
+  ROOM_MEMBER_TYPES,
+  createRegisterNonce,
+  stampForwardedMessage,
+  verifyRegisterAuth,
+} from '../shared/hubAuth.mjs'
 import { evaluateStreamerPolicy } from '../shared/streamerPolicy.mjs'
 import { testProxy } from '../runtime/subsystems/proxyManager.mjs'
 import { sendWakeOnLan } from '../runtime/subsystems/wolSender.mjs'
@@ -162,6 +174,7 @@ function sanitizePeer(p) {
     capabilities: p.capabilities,
     abilityMap: p.abilityMap || null,
     publicKeyHex: p.publicKeyHex || '',
+    verifiedPublicKeyHex: p.verifiedPublicKeyHex || '',
     fingerprint: p.fingerprint || '',
     workspaceId: p.workspaceId || '',
     directEndpoints: Array.isArray(p.directEndpoints) ? p.directEndpoints : [],
@@ -389,6 +402,7 @@ function handleSessionRequest(ws, selfPeer, msg) {
     type: WS_TYPES.SESSION_INCOMING,
     sessionId: room.sessionId,
     fromClientId: selfPeer.clientId,
+    fromVerifiedPublicKeyHex: selfPeer.verifiedPublicKeyHex || '',
     fromAccountId: selfPeer.accountId || '',
     fromName: selfPeer.name,
     fromOs: selfPeer.os,
@@ -406,6 +420,44 @@ function handleSessionRequest(ws, selfPeer, msg) {
     hasActiveSession: Boolean(existingActive && existingActive.controllerClientId !== selfPeer.clientId),
   })
   return { ok: true, room }
+}
+
+/**
+ * Hub-side relay authorization:
+ *  - session lifecycle (accept/reject/close) only from a member of that room, towards its counterpart;
+ *  - session-bound media/WebRTC/relay traffic only between peers linked by an open room;
+ *  - out-of-session tool traffic (channel:rpc / channel:event) only inside a room, between peers of the same
+ *    verified account, or from a sender holding a verified device key (the controlled endpoint still decides).
+ */
+function isRelayAllowed(selfPeer, msg) {
+  const toId = String(msg.toClientId || '')
+  if (!toId) return false
+  if (msg.type === WS_TYPES.SESSION_RESUME) return true
+  if (ROOM_MEMBER_TYPES.has(msg.type)) {
+    const room = roomManager.getRoomForMember(msg.sessionId, selfPeer.clientId)
+    if (!room) return false
+    const counterpart =
+      room.controllerClientId === selfPeer.clientId ? room.controlledClientId : room.controllerClientId
+    if (counterpart !== toId) return false
+    if (msg.type === WS_TYPES.SESSION_ACCEPT && room.controlledClientId !== selfPeer.clientId) return false
+    return true
+  }
+  if (ROOM_BOUND_TYPES.has(msg.type)) {
+    return roomManager.hasOpenRoomBetween(selfPeer.clientId, toId, msg.sessionId || '')
+  }
+  if (msg.type === 'channel:rpc_response') return true
+  if (roomManager.hasOpenRoomBetween(selfPeer.clientId, toId)) return true
+  const target = peersByClientId.get(toId)
+  if (
+    target &&
+    selfPeer.accountVerified &&
+    target.accountVerified &&
+    selfPeer.accountId &&
+    selfPeer.accountId === target.accountId
+  ) {
+    return true
+  }
+  return Boolean(selfPeer.verifiedPublicKeyHex)
 }
 
 const server = http.createServer(async (req, res) => {
@@ -604,23 +656,7 @@ const server = http.createServer(async (req, res) => {
 
 const wss = new WebSocketServer({ server, maxPayload: 32 * 1024 * 1024, perMessageDeflate: false })
 
-const FORWARDABLE_WS_TYPES = new Set([
-  WS_TYPES.SESSION_ACCEPT,
-  WS_TYPES.SESSION_REJECT,
-  WS_TYPES.SESSION_CLOSE,
-  WS_TYPES.SESSION_RESUME,
-  WS_TYPES.SESSION_CONTROL_MODE,
-  'negotiate:info',
-  'webrtc:offer',
-  'webrtc:answer',
-  'webrtc:ice',
-  WS_TYPES.RELAY_FRAME,
-  WS_TYPES.RELAY_MEDIA_PACKET,
-  WS_TYPES.RELAY_CHANNEL,
-  'channel:rpc',
-  'channel:rpc_response',
-  'channel:event',
-])
+const FORWARDABLE_WS_TYPES = HUB_FORWARDABLE_TYPES
 
 wss.on('connection', (ws, req) => {
   req.socket?.setNoDelay?.(true)
@@ -649,13 +685,20 @@ wss.on('connection', (ws, req) => {
 
   if (isSecondScreenHostPath) {
     const ssTok = reqUrl.searchParams.get('ssToken') || ''
-    const sess = secondScreenHub.attachHostStream(ssTok)
+    const sess = secondScreenHub.attachHostStream(ssTok, reqUrl.searchParams.get('ssKey') || '')
     if (!sess) {
       ws.close(4004, 'Second screen session not found')
       return
     }
     ssState.attachedHostSecondScreenToken = ssTok
     sess.hostStreamWs = ws
+  }
+
+  const connAuth = {
+    nonce: createRegisterNonce(),
+    verifiedClientId: '',
+    verifiedPublicKeyHex: '',
+    pendingRegister: null,
   }
 
   sendJson(ws, {
@@ -665,7 +708,133 @@ wss.on('connection', (ws, req) => {
     port: PORT,
     turnAvailable: Boolean(TURN_URL && TURN_SECRET),
     streamerPolicy: evaluateStreamerPolicy({ role: 'controller' }),
+    registerNonce: connAuth.nonce,
   })
+
+  /**
+   * Registers this socket under msg.clientId. A clientId held by another open socket with a verified device key
+   * cannot be taken over without proving the same key via register:auth (the newcomer is parked meanwhile).
+   */
+  const applyRegister = (msg) => {
+    const regClientId = String(msg.clientId || '').trim()
+    if (!regClientId) return
+    const holder = peersByClientId.get(regClientId)
+    if (
+      holder &&
+      holder.ws !== ws &&
+      holder.ws.readyState === holder.ws.OPEN &&
+      holder.verifiedPublicKeyHex &&
+      !(connAuth.verifiedClientId === regClientId && connAuth.verifiedPublicKeyHex === holder.verifiedPublicKeyHex)
+    ) {
+      connAuth.pendingRegister = { clientId: regClientId, msg }
+      sendJson(ws, {
+        type: REGISTER_PENDING_TYPE,
+        clientId: regClientId,
+        code: CLIENT_ID_IN_USE,
+        message: '该设备 ID 已由已验证设备占用，请完成设备密钥验证',
+      })
+      return
+    }
+    connAuth.pendingRegister = null
+    if (currentClientId && currentClientId !== regClientId && peersByClientId.get(currentClientId)?.ws === ws) {
+      peersByClientId.delete(currentClientId)
+    }
+    if (holder && holder.ws !== ws && holder.verifiedPublicKeyHex) {
+      try {
+        holder.ws.close(4009, 'Replaced by verified reconnect')
+      } catch {
+        // ignore
+      }
+    }
+    currentClientId = regClientId
+    cancelPeerReconnectGrace(currentClientId)
+    const existing = peersByClientId.get(currentClientId)
+    const activeHostRoom = roomManager.getActiveRoomForControlled(currentClientId)
+    const activeCtrlPeer = activeHostRoom
+      ? peersByClientId.get(activeHostRoom.controllerClientId)
+      : null
+    const claimedAccountId = String(msg.accountId || '').trim()
+    const verifiedAccountId = authService.resolveVerifiedAccountId(claimedAccountId, msg.accountToken)
+    const peer = {
+      ws,
+      clientId: regClientId,
+      codeId: msg.codeId,
+      name: msg.name || 'EasyRemote 设备',
+      os: msg.os || 'macos',
+      runtime: msg.runtime || 'web',
+      ephemeral: Boolean(msg.ephemeral),
+      accountId: verifiedAccountId,
+      accountVerified: Boolean(verifiedAccountId),
+      allowSameAccountControl: msg.allowSameAccountControl !== false,
+      controlledBy: activeCtrlPeer?.name || existing?.controlledBy || '',
+      controlledByClientId: activeHostRoom?.controllerClientId || existing?.controlledByClientId || '',
+      macAddress: String(msg.macAddress || existing?.macAddress || ''),
+      specs: msg.specs || {},
+      monitors: msg.monitors || [],
+      allowAssist: Boolean(msg.allowAssist),
+      assistCode: msg.assistCode || '',
+      capabilities: msg.capabilities || {},
+      abilityMap: msg.abilityMap || null,
+      publicKeyHex: normalizePublicKeyHex(msg.publicKeyHex),
+      verifiedPublicKeyHex: connAuth.verifiedClientId === regClientId ? connAuth.verifiedPublicKeyHex : '',
+      fingerprint: String(msg.fingerprint || '').trim(),
+      workspaceId: String(msg.workspaceId || '').trim(),
+      directEndpoints: sanitizeDirectEndpoints(msg.directEndpoints),
+      status: activeHostRoom ? 'controlled' : existing?.status || 'online',
+      ip: remoteIp,
+      connectedAt: existing?.connectedAt || Date.now(),
+    }
+    peersByClientId.set(currentClientId, peer)
+    sendJson(ws, { type: WS_TYPES.REGISTERED, peer: sanitizePeer(peer) })
+    if (claimedAccountId && !verifiedAccountId) {
+      sendJson(ws, {
+        type: WS_TYPES.AUTH_REQUIRED,
+        code: ERROR_CODES.INVALID_ACCOUNT_TOKEN,
+        message: '账号登录凭证无效或已过期，请重新登录',
+      })
+    }
+    if (peer.ephemeral) {
+      const list = Array.from(peersByClientId.values())
+        .filter((p) => !p.ephemeral)
+        .map(sanitizePeer)
+      sendJson(ws, { type: WS_TYPES.PEERS_LIST, peers: list, offlineDevices: [] })
+    } else {
+      authService.recordBoundDevice(peer)
+      broadcastPeers()
+    }
+  }
+
+  const applyRegisterAuth = (msg) => {
+    const targetId = String(connAuth.pendingRegister?.clientId || msg.clientId || currentClientId || '').trim()
+    const pub = verifyRegisterAuth({ registerAuth: msg.registerAuth, nonce: connAuth.nonce, clientId: targetId })
+    if (!pub) {
+      sendJson(ws, { type: REGISTER_AUTH_RESULT_TYPE, ok: false, clientId: targetId, error: 'invalid_register_auth' })
+      return
+    }
+    const holder = peersByClientId.get(targetId)
+    if (
+      holder &&
+      holder.ws !== ws &&
+      holder.ws.readyState === holder.ws.OPEN &&
+      holder.verifiedPublicKeyHex &&
+      holder.verifiedPublicKeyHex !== pub
+    ) {
+      sendJson(ws, { type: REGISTER_AUTH_RESULT_TYPE, ok: false, clientId: targetId, code: CLIENT_ID_IN_USE })
+      return
+    }
+    connAuth.verifiedClientId = targetId
+    connAuth.verifiedPublicKeyHex = pub
+    sendJson(ws, { type: REGISTER_AUTH_RESULT_TYPE, ok: true, clientId: targetId, verifiedPublicKeyHex: pub })
+    if (connAuth.pendingRegister && connAuth.pendingRegister.clientId === targetId) {
+      applyRegister(connAuth.pendingRegister.msg)
+      return
+    }
+    const own = currentClientId === targetId ? peersByClientId.get(targetId) : null
+    if (own && own.ws === ws) {
+      own.verifiedPublicKeyHex = pub
+      if (!own.ephemeral) broadcastPeers()
+    }
+  }
 
   ws.on('message', (raw, isBinary) => {
     if (isBinary && secondScreenHub.handleBinaryMessage(ws, raw, ssState)) return
@@ -682,70 +851,40 @@ wss.on('connection', (ws, req) => {
       return
     }
 
-    if (secondScreenHub.handleWsMessage(ws, msg, ssState, remoteIp)) return
+    // Host identity for the second-screen role gate: only a socket that currently owns its registered clientId.
+    const ssClientId =
+      !isSecondScreenPath && currentClientId && peersByClientId.get(currentClientId)?.ws === ws ? currentClientId : ''
+    if (secondScreenHub.handleWsMessage(ws, msg, ssState, remoteIp, { clientId: ssClientId, isLoopback: false })) return
+    // /second-screen-ws skips connection auth, so it may only speak the second-screen protocol:
+    // never register as a peer, request sessions or relay messages to other peers.
+    if (isSecondScreenPath) return
 
     if (msg.type === WS_TYPES.REGISTER) {
-      currentClientId = msg.clientId
-      cancelPeerReconnectGrace(currentClientId)
-      const existing = peersByClientId.get(currentClientId)
-      const activeHostRoom = roomManager.getActiveRoomForControlled(currentClientId)
-      const activeCtrlPeer = activeHostRoom
-        ? peersByClientId.get(activeHostRoom.controllerClientId)
-        : null
-      const claimedAccountId = String(msg.accountId || '').trim()
-      const verifiedAccountId = authService.resolveVerifiedAccountId(claimedAccountId, msg.accountToken)
-      const peer = {
-        ws,
-        clientId: msg.clientId,
-        codeId: msg.codeId,
-        name: msg.name || 'EasyRemote 设备',
-        os: msg.os || 'macos',
-        runtime: msg.runtime || 'web',
-        ephemeral: Boolean(msg.ephemeral),
-        accountId: verifiedAccountId,
-        accountVerified: Boolean(verifiedAccountId),
-        allowSameAccountControl: msg.allowSameAccountControl !== false,
-        controlledBy: activeCtrlPeer?.name || existing?.controlledBy || '',
-        controlledByClientId: activeHostRoom?.controllerClientId || existing?.controlledByClientId || '',
-        macAddress: String(msg.macAddress || existing?.macAddress || ''),
-        specs: msg.specs || {},
-        monitors: msg.monitors || [],
-        allowAssist: Boolean(msg.allowAssist),
-        assistCode: msg.assistCode || '',
-        capabilities: msg.capabilities || {},
-        abilityMap: msg.abilityMap || null,
-        publicKeyHex: normalizePublicKeyHex(msg.publicKeyHex),
-        fingerprint: String(msg.fingerprint || '').trim(),
-        workspaceId: String(msg.workspaceId || '').trim(),
-        directEndpoints: sanitizeDirectEndpoints(msg.directEndpoints),
-        status: activeHostRoom ? 'controlled' : existing?.status || 'online',
-        ip: remoteIp,
-        connectedAt: existing?.connectedAt || Date.now(),
-      }
-      peersByClientId.set(currentClientId, peer)
-      sendJson(ws, { type: WS_TYPES.REGISTERED, peer: sanitizePeer(peer) })
-      if (claimedAccountId && !verifiedAccountId) {
-        sendJson(ws, {
-          type: WS_TYPES.AUTH_REQUIRED,
-          code: ERROR_CODES.INVALID_ACCOUNT_TOKEN,
-          message: '账号登录凭证无效或已过期，请重新登录',
-        })
-      }
-      if (peer.ephemeral) {
-        const list = Array.from(peersByClientId.values())
-          .filter((p) => !p.ephemeral)
-          .map(sanitizePeer)
-        sendJson(ws, { type: WS_TYPES.PEERS_LIST, peers: list, offlineDevices: [] })
-      } else {
-        authService.recordBoundDevice(peer)
-        broadcastPeers()
-      }
+      applyRegister(msg)
+      return
+    }
+
+    if (msg.type === REGISTER_AUTH_TYPE) {
+      applyRegisterAuth(msg)
       return
     }
 
     if (!currentClientId) return
     const selfPeer = peersByClientId.get(currentClientId)
-    if (!selfPeer) return
+    if (!selfPeer || selfPeer.ws !== ws) return
+
+    if (HUB_FORWARDABLE_TYPES.has(msg.type) && !isRelayAllowed(selfPeer, msg)) {
+      if (msg.type === 'channel:rpc' && msg.requestId) {
+        sendJson(ws, {
+          type: 'channel:rpc_response',
+          requestId: msg.requestId,
+          fromClientId: msg.toClientId,
+          ok: false,
+          error: '未授权：请先建立远程会话或完成同账号 / 设备密钥验证',
+        })
+      }
+      return
+    }
 
     if (msg.type === WS_TYPES.UPDATE_PEER) {
       if (typeof msg.name === 'string') selfPeer.name = msg.name
@@ -849,12 +988,11 @@ wss.on('connection', (ws, req) => {
         })
         return
       }
-      if (!msg.toClientId) {
-        msg.toClientId =
-          resumable.controllerClientId === selfPeer.clientId
-            ? resumable.controlledClientId
-            : resumable.controllerClientId
-      }
+      // Always resume towards the room counterpart; never let the client redirect it elsewhere.
+      msg.toClientId =
+        resumable.controllerClientId === selfPeer.clientId
+          ? resumable.controlledClientId
+          : resumable.controllerClientId
     }
 
     if (msg.type === WS_TYPES.RELAY_FRAME || msg.type === WS_TYPES.RELAY_MEDIA_PACKET) {
@@ -890,7 +1028,13 @@ wss.on('connection', (ws, req) => {
       }
       const target = peersByClientId.get(msg.toClientId)
       if (target) {
-        sendJson(target.ws, { ...msg, fromClientId: selfPeer.clientId })
+        sendJson(
+          target.ws,
+          stampForwardedMessage(msg, {
+            fromClientId: selfPeer.clientId,
+            verifiedPublicKeyHex: selfPeer.verifiedPublicKeyHex || '',
+          })
+        )
       } else if (msg.type === 'channel:rpc' && msg.requestId) {
         sendJson(ws, {
           type: 'channel:rpc_response',
@@ -904,7 +1048,9 @@ wss.on('connection', (ws, req) => {
   })
 
   ws.on('close', () => {
-    secondScreenHub.cleanupSocket(ws, ssState, currentClientId)
+    // A socket that was replaced by a newer connection for the same clientId must not tear down that client's sessions.
+    const ownsClientId = Boolean(currentClientId && peersByClientId.get(currentClientId)?.ws === ws)
+    secondScreenHub.cleanupSocket(ws, ssState, ownsClientId ? currentClientId : null)
     if (currentClientId) {
       const leavingPeer = peersByClientId.get(currentClientId)
       if (leavingPeer && leavingPeer.ws !== ws) {

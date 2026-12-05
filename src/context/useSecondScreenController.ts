@@ -32,7 +32,81 @@ export function computeVirtualDisplaySpec(
   const cssShort = Math.min(cssW, cssH)
   const isPhone = cssShort < 520
   const mode: SecondScreenScaleMode = scaleModeOverride || screen.scaleMode || (isPhone ? 'large' : 'balanced')
-  const aspect = Math.max(physW, physH) / Math.max(1, Math.min(physW, physH))
+  const longPhys = Math.max(physW, physH)
+  const shortPhys = Math.max(1, Math.min(physW, physH))
+  const aspect = longPhys / shortPhys
+  const isStandard16x9 = !isPhone && Math.abs(aspect - 16 / 9) < 0.09
+
+  if (isStandard16x9) {
+    let stdLong: number
+    let stdShort: number
+    if (hiDPI) {
+      if (longPhys >= 3600) {
+        // 4K 面板 (3840×2160) 对齐 macOS 原生显示器缩放阶梯：
+        // 较大文字: 1280×720@2x (2560×1440) | 默认: 1920×1080@2x (3840×2160 点对点) | 更多空间: 2560×1440@2x (5120×2880 超采样至 4K)
+        if (mode === 'large') {
+          stdLong = 1280
+          stdShort = 720
+        } else if (mode === 'compact') {
+          stdLong = 2560
+          stdShort = 1440
+        } else {
+          stdLong = 1920
+          stdShort = 1080
+        }
+      } else if (longPhys >= 2400) {
+        if (mode === 'large') {
+          stdLong = 1280
+          stdShort = 720
+        } else if (mode === 'compact') {
+          stdLong = 2560
+          stdShort = 1440
+        } else {
+          stdLong = 1920
+          stdShort = 1080
+        }
+      } else {
+        stdLong = mode === 'large' ? 1280 : 1920
+        stdShort = mode === 'large' ? 720 : 1080
+      }
+    } else {
+      if (longPhys >= 3600) {
+        // 4K 面板非 HiDPI: 大字 1080P，标准 2K 1440P，超广原生 1:1 4K 3840×2160
+        if (mode === 'large') {
+          stdLong = 1920
+          stdShort = 1080
+        } else if (mode === 'balanced') {
+          stdLong = 2560
+          stdShort = 1440
+        } else {
+          stdLong = 3840
+          stdShort = 2160
+        }
+      } else if (longPhys >= 2400) {
+        if (mode === 'large') {
+          stdLong = 1920
+          stdShort = 1080
+        } else {
+          stdLong = 2560
+          stdShort = 1440
+        }
+      } else {
+        if (mode === 'large') {
+          stdLong = 1280
+          stdShort = 720
+        } else {
+          stdLong = 1920
+          stdShort = 1080
+        }
+      }
+    }
+    return {
+      width: isLandscape ? stdLong : stdShort,
+      height: isLandscape ? stdShort : stdLong,
+      orientation,
+      scaleMode: mode,
+    }
+  }
 
   let shortLogical: number
   if (hiDPI) {
@@ -40,30 +114,32 @@ export function computeVirtualDisplaySpec(
       shortLogical = mode === 'large' ? 540 : mode === 'balanced' ? 720 : 960
     } else {
       const baseCss = cssShort
-      const mult = mode === 'large' ? 0.85 : mode === 'compact' ? 1.25 : 1.0
+      const mult = mode === 'large' ? 0.85 : mode === 'compact' ? 1.15 : 1.0
       shortLogical = Math.max(540, Math.round(baseCss * mult))
     }
     let longLogical = Math.round(shortLogical * aspect)
-    if (longLogical > 2048) {
-      longLogical = 2048
+    const maxLogicalLong = Math.min(1920, Math.max(1280, Math.round(longPhys / 2)))
+    if (longLogical > maxLogicalLong) {
+      longLogical = maxLogicalLong
       shortLogical = Math.max(540, Math.round(longLogical / aspect))
     }
     const rawW = isLandscape ? longLogical : shortLogical
     const rawH = isLandscape ? shortLogical : longLogical
     return {
-      width: Math.min(2048, Math.max(540, rawW & ~1)),
-      height: Math.min(2048, Math.max(540, rawH & ~1)),
+      width: Math.min(1920, Math.max(540, rawW & ~1)),
+      height: Math.min(1920, Math.max(540, rawH & ~1)),
       orientation,
       scaleMode: mode,
     }
   } else {
     const baseShort = isPhone
       ? (mode === 'large' ? 600 : mode === 'balanced' ? 760 : 960)
-      : Math.max(600, Math.round(cssShort * (mode === 'large' ? 0.85 : mode === 'compact' ? 1.25 : 1.0)))
+      : Math.max(720, Math.round(cssShort * (mode === 'large' ? 0.85 : mode === 'compact' ? 1.25 : 1.0)))
     let longPx = Math.round(baseShort * aspect)
     let shortPx = baseShort
-    if (longPx > 2560) {
-      longPx = 2560
+    const maxLong = Math.min(3840, Math.max(1920, longPhys))
+    if (longPx > maxLong) {
+      longPx = maxLong
       shortPx = Math.max(480, Math.round(longPx / aspect))
     }
     const rawW = isLandscape ? longPx : shortPx
@@ -186,6 +262,10 @@ export interface SecondScreenControllerDeps {
   signalingToken?: string
   accountToken?: string
   signalingRef: React.MutableRefObject<SignalingClient | null>
+  /** This device's own LAN hub (hosts the second screen + approval pairing), or null when unavailable. */
+  getLanSecondScreenTransport?: () => { port: number; client: SignalingClient } | null
+  /** Set by this hook: resolves the client the active second-screen session is bound to. */
+  secondScreenClientRef?: React.MutableRefObject<(() => SignalingClient | null) | null>
   settingsRef: React.MutableRefObject<AppSettings>
   preferredStunUrlsRef: React.MutableRefObject<string[]>
   secondScreenRef: React.MutableRefObject<SecondScreenState>
@@ -234,6 +314,8 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
     signalingToken,
     accountToken,
     signalingRef,
+    getLanSecondScreenTransport,
+    secondScreenClientRef,
     settingsRef,
     preferredStunUrlsRef,
     secondScreenRef,
@@ -254,6 +336,36 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
   } = deps
 
   const secondScreenFsmRef = useRef(createSecondScreenStateMachine())
+  /**
+   * Transport the current session lives on. 'lan' = this device's own LocalLanHost (receivers connect to it directly,
+   * sessions are created over IPC); 'signaling' = the main signaling server (HTTP API + main socket).
+   */
+  const ssTransportRef = useRef<{ mode: 'lan' | 'signaling'; port: number; hostKey: string; httpBase: string } | null>(null)
+  const getLanTransportRef = useRef(getLanSecondScreenTransport)
+  getLanTransportRef.current = getLanSecondScreenTransport
+  const ssClient = (): SignalingClient | null => {
+    const t = ssTransportRef.current
+    if (t?.mode === 'lan') return getLanTransportRef.current?.()?.client || null
+    return signalingRef.current
+  }
+  const ssSend = (payload: Record<string, any>) => {
+    ssClient()?.send(payload)
+  }
+  if (secondScreenClientRef) secondScreenClientRef.current = ssClient
+
+  /** Deletes a session on whichever transport created it. */
+  const deleteSessionOnTransport = async (
+    t: { mode: 'lan' | 'signaling'; httpBase: string } | null,
+    token: string
+  ) => {
+    if (!token) return
+    if (t?.mode === 'lan') {
+      await window.easyRemoteNative?.lanSecondScreenSession?.({ action: 'delete', token }).catch(() => null)
+      return
+    }
+    const base = t?.httpBase || signalingRef.current?.getHttpBaseUrl() || DEFAULT_LOCAL_HTTP_URL
+    await deleteSecondScreenSession({ baseUrl: base, signalingToken, accountToken }, token).catch(() => null)
+  }
 
   const transitionSecondScreen = useCallback(
     (next: SecondScreenFsmState, meta?: Record<string, unknown>) => {
@@ -288,14 +400,14 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
       if (!bridge?.getCaptureSourceId && !bridge?.captureDisplayFrame) {
         const msg = '当前运行在浏览器模式，不支持 macOS 虚拟副屏采集'
         setSecondScreen((p) => ({ ...p, lastError: msg }))
-        signalingRef.current?.send({ type: 'second_screen:error', token, message: msg })
+        ssSend({ type: 'second_screen:error', token, message: msg })
         pushToast('error', msg)
         return
       }
 
       const emitError = (msg: string) => {
         setSecondScreen((p) => (p.token === token ? { ...p, lastError: msg } : p))
-        signalingRef.current?.send({ type: 'second_screen:error', token, message: msg })
+        ssSend({ type: 'second_screen:error', token, message: msg })
         pushToast('error', msg)
       }
 
@@ -327,7 +439,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
                     : p
                 )
               }
-              signalingRef.current?.send({
+              ssSend({
                 type: 'second_screen:frame',
                 token,
                 packetType: 3,
@@ -433,7 +545,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
                 : p
             )
           }
-          signalingRef.current?.send({
+          ssSend({
             type: 'second_screen:frame',
             token,
             packetType: 3,
@@ -597,6 +709,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
           }
         })()
         const isLanSig =
+          ssTransportRef.current?.mode === 'lan' ||
           sigHost === 'localhost' ||
           sigHost === '127.0.0.1' ||
           sigHost.startsWith('192.168.') ||
@@ -652,7 +765,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
 
         pc.onicecandidate = (ev) => {
           if (ev.candidate) {
-            signalingRef.current?.send({
+            ssSend({
               type: 'second_screen:rtc',
               token,
               receiverId: key,
@@ -669,7 +782,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
         secondScreenRtcPeersRef.current.set(key, { pc, dc, sender })
         const offer = await pc.createOffer()
         await pc.setLocalDescription(offer)
-        signalingRef.current?.send({
+        ssSend({
           type: 'second_screen:rtc',
           token,
           receiverId: key,
@@ -719,14 +832,30 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
       setSecondScreen((p) => (p.token === token ? { ...p, framesSent: 0 } : p))
 
       const hiDPI = secondScreenRef.current.hiDPI !== false
-      const capW = Math.max(w, pixelW || (hiDPI ? w * 2 : w))
-      const capH = Math.max(h, pixelH || (hiDPI ? h * 2 : h))
+      let capW = Math.max(w, pixelW || (hiDPI ? w * 2 : w))
+      let capH = Math.max(h, pixelH || (hiDPI ? h * 2 : h))
+      const capMax = Math.max(capW, capH)
+      if (capMax > 3840) {
+        const sc = 3840 / capMax
+        capW = Math.max(2, Math.round(capW * sc) & ~1)
+        capH = Math.max(2, Math.round(capH * sc) & ~1)
+      }
+      const targetBitrate =
+        capMax >= 3200 ? 32_000_000 : capMax >= 2400 ? 20_000_000 : capMax >= 1800 ? 12_000_000 : 8_000_000
 
-      const httpBase = signalingRef.current?.getHttpBaseUrl() || DEFAULT_LOCAL_HTTP_URL
-      const wsBase = httpBase.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:')
-      const tokAuth = signalingToken ? `&token=${encodeURIComponent(signalingToken)}` : ''
-      const accAuth = accountToken ? `&accountToken=${encodeURIComponent(accountToken)}` : ''
-      const directWsUrl = `${wsBase}/second-screen-host-ws?ssToken=${encodeURIComponent(token)}${tokAuth}${accAuth}`
+      const transport = ssTransportRef.current
+      const keyQ = transport?.hostKey ? `&ssKey=${encodeURIComponent(transport.hostKey)}` : ''
+      let directWsUrl: string
+      if (transport?.mode === 'lan') {
+        // Own LAN hub: loopback host stream authenticated by the per-session hostKey only.
+        directWsUrl = `ws://127.0.0.1:${transport.port}/second-screen-host-ws?ssToken=${encodeURIComponent(token)}${keyQ}`
+      } else {
+        const httpBase = transport?.httpBase || signalingRef.current?.getHttpBaseUrl() || DEFAULT_LOCAL_HTTP_URL
+        const wsBase = httpBase.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:')
+        const tokAuth = signalingToken ? `&token=${encodeURIComponent(signalingToken)}` : ''
+        const accAuth = accountToken ? `&accountToken=${encodeURIComponent(accountToken)}` : ''
+        directWsUrl = `${wsBase}/second-screen-host-ws?ssToken=${encodeURIComponent(token)}${keyQ}${tokAuth}${accAuth}`
+      }
 
       if (window.easyRemoteNative?.startNativeMediaStream) {
         const startRes = await window.easyRemoteNative.startNativeMediaStream({
@@ -735,11 +864,11 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
           width: capW,
           height: capH,
           fps: codec === 'jpeg' ? Math.min(60, fps) : fps,
-          bitrate: 12_000_000,
+          bitrate: targetBitrate,
           codec,
           showsCursor: true,
           captureAudio: false,
-          quality: 0.68,
+          quality: 0.8,
           directWsUrl,
           directToken: token,
         })
@@ -755,11 +884,11 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
             secondScreenRef.current.virtualDisplayId === virtualDisplayId &&
             secondScreenFramesRef.current === 0
           ) {
-            console.warn('[SecondScreen] native stream produced 0 frames within 2000ms, switching to fallback')
+            console.warn('[SecondScreen] native stream produced 0 frames within 4500ms, switching to fallback')
             window.easyRemoteNative?.stopNativeMediaStream?.(`ss_${token}`).catch(() => {})
             void startSecondScreenElectronFallback(token, virtualDisplayId, capW, capH, fps)
           }
-        }, 2000)
+        }, 4500)
       } else {
         await startSecondScreenElectronFallback(token, virtualDisplayId, capW, capH, fps)
       }
@@ -797,11 +926,11 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
         const codec = ss.codec || 'jpeg'
         const hiDPI = ss.hiDPI !== false
         const minSide = hiDPI ? 540 : 480
-        const maxSide = hiDPI ? 2048 : 3840
+        const maxSide = hiDPI ? 3008 : 3840
         const w = Math.min(maxSide, Math.max(minSide, Math.round(targetW) & ~1))
         const h = Math.min(maxSide, Math.max(minSide, Math.round(targetH) & ~1))
         const scaleTitle =
-          scaleMode === 'large' ? '大字触控' : scaleMode === 'balanced' ? '标准清晰' : scaleMode === 'compact' ? '超广空间' : ''
+          scaleMode === 'large' ? '较大文字' : scaleMode === 'balanced' ? '默认' : scaleMode === 'compact' ? '更多空间' : ''
 
         const scrForSwitch = receiverScr || ss.receiverDevice
         const targetOrientModes = scrForSwitch
@@ -839,13 +968,31 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
             secondScreenRef.current = fastState
             setSecondScreen(fastState)
 
+            let streamCapW = actualPixW
+            let streamCapH = actualPixH
+            const streamMax = Math.max(streamCapW, streamCapH)
+            if (streamMax > 3840) {
+              const sc = 3840 / streamMax
+              streamCapW = Math.max(2, Math.round(streamCapW * sc) & ~1)
+              streamCapH = Math.max(2, Math.round(streamCapH * sc) & ~1)
+            }
+            const streamBitrate =
+              Math.max(streamCapW, streamCapH) >= 3200
+                ? 32_000_000
+                : Math.max(streamCapW, streamCapH) >= 2400
+                  ? 20_000_000
+                  : Math.max(streamCapW, streamCapH) >= 1800
+                    ? 12_000_000
+                    : 8_000_000
+
             await window.easyRemoteNative?.reconfigureNativeMediaStream?.(`ss_${token}`, {
-              width: actualPixW,
-              height: actualPixH,
+              width: streamCapW,
+              height: streamCapH,
+              bitrate: streamBitrate,
               displayId: ss.virtualDisplayId,
             }).catch(() => {})
 
-            signalingRef.current?.send({
+            ssSend({
               type: 'second_screen:reconfigured',
               token,
               virtualDisplayId: ss.virtualDisplayId,
@@ -855,7 +1002,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
               orientation,
             })
             if (scaleTitle || flippedOrient) {
-              signalingRef.current?.send({
+              ssSend({
                 type: 'second_screen:toast',
                 token,
                 level: 'info',
@@ -922,7 +1069,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
         secondScreenRef.current = updated
         setSecondScreen(updated)
 
-        signalingRef.current?.send({
+        ssSend({
           type: 'second_screen:reconfigured',
           token,
           virtualDisplayId: newDisplayId,
@@ -1022,17 +1169,26 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
           secondScreenFsmRef.current.reset(SECOND_SCREEN_STATES.IDLE)
         }
       }
-      transitionSecondScreen(SECOND_SCREEN_STATES.PROVISIONING, { codec: opts.codec || 'jpeg' })
+      const prevSs = secondScreenRef.current
+      if (prevSs.token) {
+        await window.easyRemoteNative?.stopNativeMediaStream?.(`ss_${prevSs.token}`).catch(() => {})
+        await deleteSessionOnTransport(ssTransportRef.current, prevSs.token)
+        ssTransportRef.current = null
+      }
+      if (prevSs.virtualDisplayId && window.easyRemoteNative?.removeVirtualDisplay) {
+        await window.easyRemoteNative.removeVirtualDisplay(prevSs.virtualDisplayId).catch(() => {})
+      }
+      transitionSecondScreen(SECOND_SCREEN_STATES.PROVISIONING, { codec: opts.codec || 'h264' })
       stopSecondScreenFallback()
       const resMode = opts.resolutionMode || secondScreenRef.current.resolutionMode || 'auto'
-      const nextScaleMode = opts.scaleMode || secondScreenRef.current.scaleMode || 'large'
-      const baseW = opts.width || (resMode === 'auto' ? 1280 : 1920)
-      const baseH = opts.height || (resMode === 'auto' ? 720 : 1200)
+      const nextScaleMode = opts.scaleMode || secondScreenRef.current.scaleMode || 'balanced'
+      const baseW = opts.width || 1920
+      const baseH = opts.height || 1080
       const isLandscape = secondScreenRef.current.direction === 'landscape'
       const w = (isLandscape ? Math.max(baseW, baseH) : Math.min(baseW, baseH)) & ~1
       const h = (isLandscape ? Math.min(baseW, baseH) : Math.max(baseW, baseH)) & ~1
       const fps = opts.fps || secondScreenRef.current.frameRate || 60
-      const codec = opts.codec || secondScreenRef.current.codec || 'jpeg'
+      const codec = opts.codec || secondScreenRef.current.codec || 'h264'
       const hiDPI = opts.hiDPI !== undefined ? opts.hiDPI : secondScreenRef.current.hiDPI !== false
 
       setSecondScreen((p) => ({
@@ -1068,21 +1224,45 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
           }
         }
 
-        const httpBase = signalingRef.current?.getHttpBaseUrl() || DEFAULT_LOCAL_HTTP_URL
-        const resp = await createSecondScreenSession(
-          { baseUrl: httpBase, signalingToken, accountToken },
-          {
-            hostClientId: clientId,
-            virtualDisplayId,
-            width: actualLogW,
-            height: actualLogH,
-            fps,
-            orientation: secondScreenRef.current.direction,
+        const sessionBody = {
+          hostClientId: clientId,
+          virtualDisplayId,
+          width: actualLogW,
+          height: actualLogH,
+          fps,
+          orientation: secondScreenRef.current.direction,
+        }
+        let token = ''
+        let lanUrl = ''
+        // Prefer this device's own LAN hub: receivers on the LAN connect to it directly and can be approved here.
+        const lanTransport = getLanTransportRef.current?.() || null
+        if (lanTransport && window.easyRemoteNative?.lanSecondScreenSession) {
+          const lanRes = await window.easyRemoteNative
+            .lanSecondScreenSession({ action: 'create', ...sessionBody })
+            .catch(() => null)
+          if (lanRes?.ok && lanRes.session?.token) {
+            token = lanRes.session.token
+            lanUrl = lanRes.session.lanUrl
+            ssTransportRef.current = {
+              mode: 'lan',
+              port: Number(lanRes.port || lanTransport.port),
+              hostKey: String(lanRes.session.hostKey || ''),
+              httpBase: `http://127.0.0.1:${Number(lanRes.port || lanTransport.port)}`,
+            }
           }
-        )
-
-        const token = resp.data?.session?.token || `ss_${Date.now()}`
-        const lanUrl = resp.data?.session?.lanUrl || `${httpBase}/second-screen?token=${token}`
+        }
+        if (!token) {
+          const httpBase = signalingRef.current?.getHttpBaseUrl() || DEFAULT_LOCAL_HTTP_URL
+          const resp = await createSecondScreenSession({ baseUrl: httpBase, signalingToken, accountToken }, sessionBody)
+          const session = resp.data?.session
+          if (!session?.token) {
+            // Never invent a predictable fallback token: without a hub session there is nothing receivers can join.
+            throw new Error(resp.data?.message || '信令服务器未能创建副屏会话')
+          }
+          token = String(session.token)
+          lanUrl = String(session.lanUrl || `${httpBase}/second-screen?token=${token}`)
+          ssTransportRef.current = { mode: 'signaling', port: 0, hostKey: String(session.hostKey || ''), httpBase }
+        }
 
         const nextState: SecondScreenState = {
           ...secondScreenRef.current,
@@ -1141,13 +1321,102 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
     async (mode: SecondScreenScaleMode) => {
       setSecondScreen((p) => ({ ...p, scaleMode: mode }))
       const ss = secondScreenRef.current
-      if (ss.active && ss.resolutionMode !== 'manual' && ss.receiverDevice) {
-        const spec = computeVirtualDisplaySpec(ss.receiverDevice, ss.hiDPI !== false, mode)
-        await reconfigureWirelessSecondScreenDisplay(spec.width, spec.height, spec.orientation, mode, ss.receiverDevice)
+      if (ss.active && ss.resolutionMode !== 'manual') {
+        const refScreen = ss.receiverDevice || {
+          cssWidth: 1920,
+          cssHeight: 1080,
+          physWidth: 3840,
+          physHeight: 2160,
+          dpr: 2,
+          orientation: ss.direction,
+        }
+        const spec = computeVirtualDisplaySpec(refScreen, ss.hiDPI !== false, mode)
+        await reconfigureWirelessSecondScreenDisplay(spec.width, spec.height, spec.orientation, mode, refScreen)
       }
     },
     [reconfigureWirelessSecondScreenDisplay, secondScreenRef, setSecondScreen]
   )
+
+  // Live sync when the user adjusts virtual display resolution / HiDPI scaling directly in macOS System Settings -> Displays
+  useEffect(() => {
+    const off = window.easyRemoteNative?.onVirtualDisplayMetricsChanged?.((payload) => {
+      const ss = secondScreenRef.current
+      if (!ss.active || !ss.token || !ss.virtualDisplayId || ss.virtualDisplayId !== payload.displayId) return
+      if (secondScreenReconfigBusyRef.current) return
+
+      const logW = Math.max(2, Math.round(payload.logicalWidth) & ~1)
+      const logH = Math.max(2, Math.round(payload.logicalHeight) & ~1)
+      const pixW = Math.max(logW, Math.round(payload.pixelWidth) & ~1)
+      const pixH = Math.max(logH, Math.round(payload.pixelHeight) & ~1)
+      const isHiDPI = payload.scaleFactor > 1.05 || pixW > logW
+      const nextDir: 'landscape' | 'portrait' = logW >= logH ? 'landscape' : 'portrait'
+
+      if (
+        ss.width === logW &&
+        ss.height === logH &&
+        ss.pixelWidth === pixW &&
+        ss.pixelHeight === pixH &&
+        Boolean(ss.hiDPI) === isHiDPI
+      ) {
+        return
+      }
+
+      let capW = pixW
+      let capH = pixH
+      const maxEdge = Math.max(capW, capH)
+      if (maxEdge > 3840) {
+        const sc = 3840 / maxEdge
+        capW = Math.max(2, Math.round(capW * sc) & ~1)
+        capH = Math.max(2, Math.round(capH * sc) & ~1)
+      }
+      const targetBitrate =
+        Math.max(capW, capH) >= 3200
+          ? 32_000_000
+          : Math.max(capW, capH) >= 2400
+            ? 20_000_000
+            : Math.max(capW, capH) >= 1800
+              ? 12_000_000
+              : 8_000_000
+
+      const nextState: SecondScreenState = {
+        ...ss,
+        width: logW,
+        height: logH,
+        pixelWidth: pixW,
+        pixelHeight: pixH,
+        hiDPI: isHiDPI,
+        direction: nextDir,
+      }
+      secondScreenRef.current = nextState
+      setSecondScreen(nextState)
+
+      void window.easyRemoteNative
+        ?.reconfigureNativeMediaStream?.(`ss_${ss.token}`, {
+          width: capW,
+          height: capH,
+          bitrate: targetBitrate,
+          displayId: payload.displayId,
+        })
+        .catch(() => {})
+
+      ssSend({
+        type: 'second_screen:reconfigured',
+        token: ss.token,
+        virtualDisplayId: payload.displayId,
+        width: logW,
+        height: logH,
+        fps: ss.frameRate || 60,
+        orientation: nextDir,
+      })
+      pushToast(
+        'info',
+        `已同步系统显示器设置：${logW}×${logH}${isHiDPI ? ' HiDPI' : ''}（推流 ${capW}×${capH}）`
+      )
+    })
+    return () => {
+      off?.()
+    }
+  }, [pushToast, secondScreenReconfigBusyRef, secondScreenRef, setSecondScreen, signalingRef])
 
   const stopWirelessSecondScreen = useCallback(async () => {
     if (secondScreenFsmRef.current.getState() !== SECOND_SCREEN_STATES.IDLE) {
@@ -1160,8 +1429,8 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
     const ss = secondScreenRef.current
     if (ss.token) {
       await window.easyRemoteNative?.stopNativeMediaStream?.(`ss_${ss.token}`).catch(() => {})
-      const httpBase = signalingRef.current?.getHttpBaseUrl() || DEFAULT_LOCAL_HTTP_URL
-      await deleteSecondScreenSession({ baseUrl: httpBase, signalingToken, accountToken }, ss.token)
+      await deleteSessionOnTransport(ssTransportRef.current, ss.token)
+      ssTransportRef.current = null
     }
     if (ss.virtualDisplayId && window.easyRemoteNative?.removeVirtualDisplay) {
       await window.easyRemoteNative.removeVirtualDisplay(ss.virtualDisplayId).catch(() => {})
@@ -1224,7 +1493,32 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
     return secondScreenFsmRef.current.getState()
   }, [])
 
+  /** Approve / reject a token-less receiver waiting on this device's own LAN hub. */
+  const decideSecondScreenPair = useCallback(
+    (pairId: string, approve: boolean) => {
+      const lanClient = getLanTransportRef.current?.()?.client
+      setSecondScreen((prev) => ({
+        ...prev,
+        pairRequests: (prev.pairRequests || []).filter((r) => r.pairId !== pairId),
+      }))
+      if (!lanClient) {
+        pushToast('error', '本机局域网服务不可用，无法处理副屏接入请求')
+        return
+      }
+      const ss = secondScreenRef.current
+      lanClient.send({
+        type: 'second_screen:pair_decision',
+        pairId,
+        approve,
+        ...(ss.active && ss.token && ssTransportRef.current?.mode === 'lan' ? { token: ss.token } : {}),
+      })
+      pushToast(approve ? 'success' : 'info', approve ? '已允许该设备接入无线副屏' : '已拒绝该设备的副屏接入请求')
+    },
+    [pushToast, secondScreenRef, setSecondScreen]
+  )
+
   return {
+    decideSecondScreenPair,
     getSecondScreenFsmState,
     stopSecondScreenFallback,
     startSecondScreenElectronFallback,

@@ -130,12 +130,17 @@ final class VideoToolboxEncoder {
   private var session: VTCompressionSession?
   private let emitter: FrameEmitter
   private let codec: String
+  private let colorMode: String
+  private let hdr: Bool
   private(set) var codecId: UInt8
   private(set) var trueColorActive: Bool = false
   private(set) var hdrActive: Bool = false
   private var forceKeyframeNext = true
   private let sessionLock = NSLock()
+  private var encWidth: Int32
+  private var encHeight: Int32
   private var frameRate: Int32
+  private var bitrate: Int32
 
   init(
     width: Int32,
@@ -148,7 +153,12 @@ final class VideoToolboxEncoder {
     emitter: FrameEmitter
   ) {
     self.emitter = emitter
-    self.frameRate = fps
+    self.encWidth = max(64, width & ~1)
+    self.encHeight = max(64, height & ~1)
+    self.frameRate = max(5, min(144, fps))
+    self.bitrate = min(120_000_000, max(500_000, bitrate))
+    self.colorMode = colorMode
+    self.hdr = hdr
     let effectiveHevc = hdr || colorMode == "truecolor" || codec == "hevc"
     self.codec = effectiveHevc ? "hevc" : codec
     if hdr {
@@ -158,14 +168,25 @@ final class VideoToolboxEncoder {
     } else {
       self.codecId = (self.codec == "hevc") ? 2 : 1
     }
+    sessionLock.lock()
+    createSessionLocked()
+    sessionLock.unlock()
+  }
+
+  private func createSessionLocked() {
+    if let old = session {
+      VTCompressionSessionCompleteFrames(old, untilPresentationTimeStamp: .invalid)
+      VTCompressionSessionInvalidate(old)
+      session = nil
+    }
     let vtCodec: CMVideoCodecType = (self.codec == "hevc") ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
 
     var sessOut: VTCompressionSession?
     let refcon = Unmanaged.passUnretained(self).toOpaque()
     let status = VTCompressionSessionCreate(
       allocator: kCFAllocatorDefault,
-      width: width,
-      height: height,
+      width: encWidth,
+      height: encHeight,
       codecType: vtCodec,
       encoderSpecification: nil,
       imageBufferAttributes: nil,
@@ -182,9 +203,9 @@ final class VideoToolboxEncoder {
       VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
       let bytesPerSec = max(250_000, Int(Double(bitrate) * 1.5 / 8.0))
       VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_DataRateLimits, value: [bytesPerSec, 1] as CFArray)
-      VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: fps as CFNumber)
-      VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (fps * 10) as CFNumber)
-      VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 10.0 as CFNumber)
+      VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: frameRate as CFNumber)
+      VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (frameRate * 4) as CFNumber)
+      VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 4.0 as CFNumber)
       if hdr {
         if VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main10_AutoLevel) == noErr {
           self.hdrActive = true
@@ -205,9 +226,27 @@ final class VideoToolboxEncoder {
       } else {
         let profile = (self.codec == "hevc") ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: profile)
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
       }
       VTCompressionSessionPrepareToEncodeFrames(sess)
       self.session = sess
+      self.forceKeyframeNext = true
+    }
+  }
+
+  func reconfigureSize(width: Int32, height: Int32) {
+    let nextW = max(64, width & ~1)
+    let nextH = max(64, height & ~1)
+    sessionLock.lock()
+    defer { sessionLock.unlock() }
+    if nextW != encWidth || nextH != encHeight || session == nil {
+      encWidth = nextW
+      encHeight = nextH
+      createSessionLocked()
+    } else {
+      forceKeyframeNext = true
     }
   }
 
@@ -217,6 +256,7 @@ final class VideoToolboxEncoder {
     guard let sess = session else { return }
     if let br = bitrate {
       let clampedBr = min(120_000_000, max(500_000, br))
+      self.bitrate = clampedBr
       VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: clampedBr as CFNumber)
       let bytesPerSec = max(250_000, Int(Double(clampedBr) * 1.5 / 8.0))
       VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_DataRateLimits, value: [bytesPerSec, 1] as CFArray)
@@ -225,7 +265,7 @@ final class VideoToolboxEncoder {
       let clamped = max(5, min(144, fr))
       frameRate = clamped
       VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: clamped as CFNumber)
-      VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (clamped * 10) as CFNumber)
+      VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (clamped * 4) as CFNumber)
     }
     forceKeyframeNext = true
   }
@@ -239,6 +279,13 @@ final class VideoToolboxEncoder {
   func encode(pixelBuffer: CVPixelBuffer) {
     sessionLock.lock()
     defer { sessionLock.unlock() }
+    let pbW = Int32(CVPixelBufferGetWidth(pixelBuffer)) & ~1
+    let pbH = Int32(CVPixelBufferGetHeight(pixelBuffer)) & ~1
+    if pbW >= 64 && pbH >= 64 && (pbW != encWidth || pbH != encHeight || session == nil) {
+      encWidth = pbW
+      encHeight = pbH
+      createSessionLocked()
+    }
     guard let sess = session else { return }
     let pts = emitter.elapsedTime
     let dur = CMTimeMake(value: 1, timescale: frameRate)
@@ -419,8 +466,9 @@ final class CaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
 
   func emitJpegFromCGImage(_ cgImg: CGImage) {
     var img = CIImage(cgImage: cgImg)
-    if img.extent.width > 1440 || img.extent.height > 1440 {
-      let scale = 1440.0 / max(img.extent.width, img.extent.height)
+    let maxAllowed = Double(max(1920, min(3840, max(opts.width, opts.height))))
+    if img.extent.width > maxAllowed || img.extent.height > maxAllowed {
+      let scale = maxAllowed / max(img.extent.width, img.extent.height)
       img = img.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
     }
     let sharpQuality = max(opts.jpegQuality, 0.78)
@@ -1088,8 +1136,8 @@ struct EasyRemoteMediaEngineMain {
         var capH = resolvedCapH
         if opts.codec == "jpeg" {
           let maxEdge = max(capW, capH)
-          if maxEdge > 1440 {
-            let scale = 1440.0 / Double(maxEdge)
+          if maxEdge > 3840 {
+            let scale = 3840.0 / Double(maxEdge)
             capW = max(2, Int(Double(capW) * scale) & ~1)
             capH = max(2, Int(Double(capH) * scale) & ~1)
           }
@@ -1103,7 +1151,7 @@ struct EasyRemoteMediaEngineMain {
         cfg.capturesAudio = scWindow != nil ? false : opts.captureAudio
         if #available(macOS 14.0, *), opts.codec != "jpeg" {
           cfg.captureResolution = .best
-          cfg.scalesToFit = false
+          cfg.scalesToFit = true
         }
       }
       if !opts.audioOnly && opts.hdr {
@@ -1242,14 +1290,15 @@ struct EasyRemoteMediaEngineMain {
             var capH = rh
             if opts.codec == "jpeg" {
               let maxEdge = max(capW, capH)
-              if maxEdge > 1440 {
-                let scale = 1440.0 / Double(maxEdge)
+              if maxEdge > 3840 {
+                let scale = 3840.0 / Double(maxEdge)
                 capW = max(2, Int(Double(capW) * scale) & ~1)
                 capH = max(2, Int(Double(capH) * scale) & ~1)
               }
             }
             cfg.width = capW & ~1
             cfg.height = capH & ~1
+            vtEncoder?.reconfigureSize(width: Int32(cfg.width), height: Int32(cfg.height))
             needStreamUpdate = true
           }
           if let sc = (json["showsCursor"] as? NSNumber)?.boolValue, !opts.audioOnly {

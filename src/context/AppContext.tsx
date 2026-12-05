@@ -13,6 +13,7 @@ import {
   NavTab,
   NetworkMode,
   PasteFileTransferState,
+  PeerPoolEntrySummary,
   PluginSessionView,
   PortMappingRule,
   RemoteCursorShape,
@@ -50,6 +51,7 @@ import {
   NativeAudioPlayer,
 } from '../services/nativeMediaDecoder'
 import { NativeMediaTransportClient } from '../services/nativeMediaTransport'
+import { normalizeDirectWsUrl, PeerTransportPool } from '../services/peerTransportPool'
 import { RemotePeerSummary, SignalingClient } from '../services/signalingClient'
 import { RelayFramePayload, STREAMER_CHANNELS, WebRTCSessionManager } from '../services/webrtcSession'
 import {
@@ -85,6 +87,8 @@ import { toElectronAccelerator } from '../utils/shortcutMatcher'
 
 interface ControllerSlotRuntime {
   rtc: WebRTCSessionManager
+  signalClient: SignalingClient
+  directWsUrl?: string
   nativeMediaTransport: NativeMediaTransportClient | null
   liveMediaStream: MediaStream | null
   relayFrame: RelayFramePayload | null
@@ -306,6 +310,12 @@ interface AppContextValue {
     action: string,
     payload?: Record<string, any>
   ) => Promise<T>
+  requestDeviceRpc: <T = any>(
+    device: Device,
+    action: string,
+    payload?: Record<string, any>
+  ) => Promise<T>
+  peerPoolEntries: PeerPoolEntrySummary[]
   subscribeRemoteTermOutput: (cb: (payload: { termId: string; data: string }) => void) => () => void
   subscribeRemoteTermExit: (cb: (payload: { termId: string; code: number }) => void) => () => void
   chromeDeviceId: string | null
@@ -377,6 +387,7 @@ interface AppContextValue {
   setSecondScreen: React.Dispatch<React.SetStateAction<SecondScreenState>>
   connectSecondScreen: (targetId: string) => void
   disconnectSecondScreen: () => void
+  decideSecondScreenPair: (pairId: string, approve: boolean) => void
   startWirelessSecondScreen: (opts?: {
     width?: number
     height?: number
@@ -538,6 +549,71 @@ function isRemoteCloudUrl(url: string) {
     return false
   }
 }
+
+function isLoopbackHubUrl(url: string) {
+  try {
+    const h = new URL(String(url || '')).hostname.toLowerCase().replace(/^\[|\]$/g, '')
+    return h === 'localhost' || h === '::1' || /^127\./.test(h)
+  } catch {
+    return false
+  }
+}
+
+function normalizeHubUrl(url?: string) {
+  const raw = String(url || '').trim()
+  if (!raw) return ''
+  try {
+    const u = new URL(raw)
+    u.search = ''
+    u.hash = ''
+    return u.toString().replace(/\/$/, '').toLowerCase()
+  } catch {
+    return raw.replace(/\/$/, '').toLowerCase()
+  }
+}
+
+function isPrivateOrLoopbackHubHost(url: string) {
+  try {
+    const h = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, '')
+    if (!h || h === 'localhost' || h.endsWith('.local') || h.endsWith('.localhost')) return true
+    if (/^(127\.|10\.|192\.168\.|169\.254\.)/.test(h)) return true
+    if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true
+    if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h)) return true
+    if (h === '::1' || /^f[cd][0-9a-f]{2}:/.test(h) || /^fe[89ab][0-9a-f]:/.test(h)) return true
+    return false
+  } catch {
+    return true
+  }
+}
+
+/**
+ * An "authority" hub is the cloud or self-hosted signaling server the user configured. Only an authority hub's
+ * account claims (sameAccount / autoAccept / verified accountId) are honoured by the controlled endpoint.
+ * LAN peer hubs (another device's LocalLanHost), direct-connect targets and discovered LAN nodes never are.
+ */
+function isAuthoritySignalingUrl(url: string, s: AppSettings): boolean {
+  const target = normalizeHubUrl(url)
+  if (!target) return false
+  const mode = s.networkMode || 'cloud'
+  if (mode !== 'cloud' && mode !== 'self-hosted') return false
+  if (target === normalizeHubUrl(s.directConnectSignalingUrl)) return false
+  const nodes = s.backboneNodes || []
+  if (nodes.some((n) => (n.kind === 'lan' || n.id === 'node-lan') && normalizeHubUrl(n.url) === target)) return false
+  const explicit = new Set(
+    [
+      s.cloudSignalingUrl,
+      mode === 'self-hosted' ? s.selfHostedSignalingUrl : '',
+      ...nodes.filter((n) => n.kind !== 'lan' && n.id !== 'node-lan').map((n) => n.url),
+    ]
+      .map((u) => normalizeHubUrl(u))
+      .filter(Boolean)
+  )
+  if (explicit.has(target)) return true
+  return isRemoteCloudUrl(url) && !isPrivateOrLoopbackHubHost(url)
+}
+
+/** RPC actions a not-yet-authorized peer may call (read-only, pre-accept UI hints). */
+const PRE_SESSION_READONLY_RPC = new Set<string>([RPC_ACTIONS.LIST_DISPLAY_MODES])
 
 function getWebOriginDefaultSignalingUrl() {
   if (typeof window === 'undefined' || window.easyRemoteNative?.isElectron) return ''
@@ -704,13 +780,18 @@ export const AppProvider: React.FC<{
   const deviceIdentityRef = useRef<DeviceIdentitySummary | null>(null)
   deviceIdentityRef.current = deviceIdentity
   const [directEndpoints, setDirectEndpoints] = useState<DirectConnectEndpoint[]>([])
+  const directEndpointsRef = useRef<DirectConnectEndpoint[]>([])
+  directEndpointsRef.current = directEndpoints
   const [workspaceCa, setWorkspaceCa] = useState<WorkspaceCaSummary | null>(null)
+  const workspaceCaRef = useRef<WorkspaceCaSummary | null>(null)
+  workspaceCaRef.current = workspaceCa
   const [trustedPeers, setTrustedPeers] = useState<TrustedPeerRecord[]>([])
   const [tailscaleStatus, setTailscaleStatus] = useState<TailscaleStatusResult | null>(null)
   const [tailscaleLoading, setTailscaleLoading] = useState(false)
   const [lanHostStatus, setLanHostStatus] = useState<{
     ok: boolean
     running: boolean
+    secondScreenHub?: boolean
     externalServerDetected?: boolean
     port: number
     discoveryPort: number
@@ -722,12 +803,24 @@ export const AppProvider: React.FC<{
   } | null>(null)
   const [lanPeers, setLanPeers] = useState<LanDiscoveredPeer[]>([])
   const [lanScanning, setLanScanning] = useState(false)
+  const [configLoaded, setConfigLoaded] = useState(() => !Boolean(window.easyRemoteNative?.isElectron))
+  const [peerPoolEntries, setPeerPoolEntries] = useState<PeerPoolEntrySummary[]>([])
+  const peerPoolRef = useRef<PeerTransportPool | null>(null)
+  const lastFallbackIdrAtRef = useRef<number>(0)
+  const controllerMsgHandlerRef = useRef<
+    ((msg: Record<string, any>, sourceClient: SignalingClient) => Promise<boolean> | boolean) | null
+  >(null)
+  const pluginSessionSignalMapRef = useRef<Map<string, SignalingClient>>(new Map())
   const activeHostSignalClientRef = useRef<SignalingClient | null>(null)
   const activeHostRtcRef = useRef<WebRTCSessionManager | null>(null)
   const incomingHostSignalClientRef = useRef<SignalingClient | null>(null)
   const incomingHostRtcRef = useRef<WebRTCSessionManager | null>(null)
   const localRegisterPayloadRef = useRef<Record<string, any> | null>(null)
   const localLanLoopbackClientRef = useRef<SignalingClient | null>(null)
+  /** Resolves the signaling client the active second-screen session is bound to (own LAN hub or main signaling). */
+  const secondScreenClientRef = useRef<(() => SignalingClient | null) | null>(null)
+  /** Handler for hub-originated second_screen:* messages, shared by the main and the LAN loopback client. */
+  const secondScreenHubHandlerRef = useRef<((msg: Record<string, any>, replyClient: SignalingClient) => Promise<void>) | null>(null)
   const hostRpcExecutorRef = useRef<
     ((action: string, payload: Record<string, any>, fromClientId: string, reply: (ok: boolean, dataOrErr: any) => void) => void) | null
   >(null)
@@ -925,6 +1018,130 @@ export const AppProvider: React.FC<{
   const devicesRef = useRef<Device[]>([])
   const livePeersRef = useRef<RemotePeerSummary[]>([])
   livePeersRef.current = livePeers
+  const trustedPeersRef = useRef<TrustedPeerRecord[]>([])
+  trustedPeersRef.current = trustedPeers
+  const lanHostPortRef = useRef(0)
+  lanHostPortRef.current = lanHostStatus?.running ? Number(lanHostStatus.port || 0) : 0
+
+  // ---- Controlled-endpoint session authorization (the hub only routes; this endpoint decides) ----
+  // The single host-session grant: set ONLY when the user accepted, this device verified the peer's Ed25519 trust,
+  // or an authority hub vouched for same-account / assist-code autoAccept. webrtc:offer, session:resume,
+  // channel:event and channel:rpc from anyone else are refused.
+  const hostGrantRef = useRef<{
+    sessionId: string
+    peerId: string
+    client: SignalingClient | null
+    verifiedPub: string
+    expiresAt: number
+  } | null>(null)
+
+  const isOwnLanHubClient = (client: SignalingClient | null | undefined) => {
+    if (!client) return false
+    if (client === localLanLoopbackClientRef.current) return true
+    const port = lanHostPortRef.current
+    if (!port) return false
+    try {
+      const u = new URL(client.getUrl())
+      return (u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]') && Number(u.port) === port
+    } catch {
+      return false
+    }
+  }
+
+  const lanHostStatusRef = useRef(lanHostStatus)
+  lanHostStatusRef.current = lanHostStatus
+  /** This device's own LAN hub, when it is up and hosts the wireless second screen (not an external 9446 server). */
+  const getLanSecondScreenTransport = useCallback((): { port: number; client: SignalingClient } | null => {
+    const st = lanHostStatusRef.current
+    if (!st?.running || st.externalServerDetected || st.secondScreenHub === false || !st.port) return null
+    const c =
+      localLanLoopbackClientRef.current ?? (isOwnLanHubClient(signalingRef.current) ? signalingRef.current : null)
+    if (!c || !c.connected) return null
+    return { port: st.port, client: c }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const isAuthorityHubClient = (client: SignalingClient | null | undefined) =>
+    Boolean(client && !isOwnLanHubClient(client) && isAuthoritySignalingUrl(client.getUrl(), settingsRef.current))
+
+  /** Hubs whose stamped `fromVerifiedPublicKeyHex` we believe: our own LocalLanHost and the authority hub. */
+  const isTrustedStampHubClient = (client: SignalingClient | null | undefined) =>
+    isOwnLanHubClient(client) || isAuthorityHubClient(client)
+
+  const grantHostSession = (
+    sessionId: string,
+    peerId: string,
+    client: SignalingClient | null,
+    verifiedPub?: string
+  ) => {
+    hostGrantRef.current = {
+      sessionId,
+      peerId,
+      client,
+      verifiedPub: isTrustedStampHubClient(client) ? String(verifiedPub || '').toLowerCase() : '',
+      expiresAt: 0,
+    }
+  }
+
+  const getValidHostGrant = () => {
+    const g = hostGrantRef.current
+    if (!g) return null
+    if (g.expiresAt && Date.now() > g.expiresAt) {
+      hostGrantRef.current = null
+      return null
+    }
+    return g
+  }
+
+  const isGrantedHostPeer = (
+    peerId: string | undefined,
+    client: SignalingClient | null | undefined,
+    sessionId?: string
+  ) => {
+    const g = getValidHostGrant()
+    if (!g || !peerId || g.peerId !== peerId) return false
+    if (sessionId && g.sessionId !== sessionId) return false
+    if (g.client && client && g.client !== client) return false
+    return true
+  }
+
+  const isControllerRemotePeer = (peerId: string | undefined) =>
+    Boolean(peerId && sessionPoolRef.current.list().some((slot) => slot.session.remoteClientId === peerId))
+
+  /** channel:event / relay:channel are bidirectional: accept from our granted controller or a host we control. */
+  const isSessionCounterpart = (peerId: string | undefined, client: SignalingClient | null | undefined) =>
+    isGrantedHostPeer(peerId, client) || isControllerRemotePeer(peerId)
+
+  /**
+   * Out-of-band RPC over signaling. Allowed for: the granted controller; a sender whose hub-verified device key is
+   * the granted controller's key (its pop-out windows) or a locally trusted (paired) key; a same-account peer as
+   * reported by the authority hub; or a small read-only set before acceptance.
+   */
+  const isHostRpcAuthorized = (msg: Record<string, any>, client: SignalingClient | null | undefined) => {
+    const from = String(msg.fromClientId || '')
+    if (!from) return false
+    if (isGrantedHostPeer(from, client)) return true
+    const vpub = isTrustedStampHubClient(client) ? String(msg.fromVerifiedPublicKeyHex || '').toLowerCase() : ''
+    if (vpub) {
+      const g = getValidHostGrant()
+      if (g?.verifiedPub && g.verifiedPub === vpub) return true
+      if (trustedPeersRef.current.some((t) => String(t.publicKeyHex || '').toLowerCase() === vpub)) return true
+    }
+    const cur = settingsRef.current
+    const localAccountId = cur.account?.loggedIn ? cur.account.accountId : ''
+    if (localAccountId && cur.allowSameAccountControl !== false && isAuthorityHubClient(client)) {
+      const peers = livePeersRef.current
+      if (peers.some((p) => p.clientId === from && p.accountId === localAccountId)) return true
+      if (vpub && peers.some((p) => p.accountId === localAccountId && String(p.verifiedPublicKeyHex || '').toLowerCase() === vpub)) {
+        return true
+      }
+    }
+    const localWsId = workspaceCaRef.current?.configured ? workspaceCaRef.current.workspaceId : ''
+    if (localWsId && vpub && livePeersRef.current.some((p) => p.workspaceId === localWsId && String(p.publicKeyHex || '').toLowerCase() === vpub)) {
+      return true
+    }
+    return PRE_SESSION_READONLY_RPC.has(String(msg.action || ''))
+  }
   const appLowPowerRef = useRef(false)
   const signalingConnectedRef = useRef(false)
   const lastRttUiUpdateAtRef = useRef(0)
@@ -1053,6 +1270,14 @@ export const AppProvider: React.FC<{
       const currentSid = activeHostSessionIdRef.current
       if (opts?.expectedSessionId && currentSid && opts.expectedSessionId !== currentSid) {
         return false
+      }
+      if (reason === 'host_ice_disconnected') {
+        // Keep the grant briefly so the same controller can ICE-restart / re-offer the same session.
+        if (hostGrantRef.current && !hostGrantRef.current.expiresAt) {
+          hostGrantRef.current.expiresAt = Date.now() + 60_000
+        }
+      } else if (reason !== 'takeover_handoff') {
+        hostGrantRef.current = null
       }
       hostSessionGenRef.current += 1
       if (cursorPollTimerRef.current !== null) {
@@ -1325,8 +1550,13 @@ export const AppProvider: React.FC<{
   )
 
   const createControllerSlotRuntime = useCallback(
-    (sessionId: string, config: RemoteSessionConfig): ControllerSlotRuntime => {
-      const client = signalingRef.current
+    (
+      sessionId: string,
+      config: RemoteSessionConfig,
+      signalClientOverride?: SignalingClient,
+      directWsUrl?: string
+    ): ControllerSlotRuntime => {
+      const client = signalClientOverride || signalingRef.current
       if (!client) {
         throw new Error('SignalingClient is not initialized')
       }
@@ -1353,6 +1583,8 @@ export const AppProvider: React.FC<{
 
       const runtime: ControllerSlotRuntime = {
         rtc: slotRtc,
+        signalClient: client,
+        ...(directWsUrl ? { directWsUrl } : {}),
         nativeMediaTransport: null,
         liveMediaStream: null,
         relayFrame: null,
@@ -1528,25 +1760,26 @@ export const AppProvider: React.FC<{
       }
       if (options?.sendRemoteClose && closed.session.remoteClientId) {
         const remoteId = closed.session.remoteClientId
+        const slotClient = closed.runtime.signalClient || signalingRef.current
         if (closed.runtime.virtualDisplayId !== null) {
-          signalingRef.current
+          slotClient
             ?.requestRpc(remoteId, 'system:remove_virtual_display', {
               displayId: closed.runtime.virtualDisplayId,
             })
             .catch(() => {})
         }
         if (closed.session.privacyMode !== 'off') {
-          signalingRef.current
+          slotClient
             ?.requestRpc(remoteId, 'system:privacy_screen', { mode: 'off' })
             .catch(() => {})
         }
         if (closed.session.remoteMute) {
-          signalingRef.current?.requestRpc(remoteId, 'system:mute', { muted: false }).catch(() => {})
+          slotClient?.requestRpc(remoteId, 'system:mute', { muted: false }).catch(() => {})
         }
         if (options.lockHost ?? closed.session.autoLockOnDisconnect) {
           closed.runtime.rtc.sendControl({ type: 'SimpleAction.lockScreen' })
         }
-        signalingRef.current?.send({
+        slotClient?.send({
           type: 'session:close',
           toClientId: remoteId,
           sessionId: closed.sessionId,
@@ -1609,9 +1842,17 @@ export const AppProvider: React.FC<{
             .replace(/[^a-zA-Z0-9_-]/g, '')
             .slice(0, 32) || String(Date.now())
         const mediaTunnelId = `media_${cleanSess}_${String(Date.now()).slice(-6)}`
-        const sigUrl = settingsRef.current.signalingUrl
-        const sigTok = settingsRef.current.signalingToken
-        const accTok = settingsRef.current.account?.loggedIn ? settingsRef.current.account.token : ''
+        const sigUrl =
+          targetSlot?.runtime.directWsUrl ||
+          targetSlot?.runtime.signalClient?.getUrl() ||
+          settingsRef.current.signalingUrl
+        const sigTok =
+          targetSlot?.runtime.signalClient?.getAuthToken?.() ?? settingsRef.current.signalingToken
+        // The account token only ever goes to the user's authority hub, never to a peer device's LAN hub.
+        const accTok =
+          settingsRef.current.account?.loggedIn && isAuthoritySignalingUrl(sigUrl, settingsRef.current)
+            ? settingsRef.current.account.token
+            : ''
         const ctrlWsUrl = buildTunnelWsUrl(sigUrl, mediaTunnelId, 'controller', sigTok, accTok)
         const hostWsUrl = buildTunnelWsUrl(sigUrl, mediaTunnelId, 'host', sigTok, accTok)
 
@@ -1782,8 +2023,10 @@ export const AppProvider: React.FC<{
       if (!String(res?.config?.signalingToken || '').trim()) {
         tryAutoSyncToken()
       }
+      setConfigLoaded(true)
     }).catch(() => {
       tryAutoSyncToken()
+      setConfigLoaded(true)
     })
 
     if (bridge.peerGetIdentity) {
@@ -1911,6 +2154,8 @@ export const AppProvider: React.FC<{
     const applyLowPower = (lowPower: boolean) => {
       appLowPowerRef.current = lowPower
       signalingRef.current?.setLowPowerMode(lowPower)
+      localLanLoopbackClientRef.current?.setLowPowerMode(lowPower)
+      peerPoolRef.current?.setLowPowerMode(lowPower)
     }
     const unsubPower = window.easyRemoteNative?.onAppPowerState?.((state) => {
       applyLowPower(Boolean(state?.lowPower))
@@ -1925,23 +2170,27 @@ export const AppProvider: React.FC<{
         const client = signalingRef.current
         if (client && !client.connected) {
           client.connect()
-        } else if (client?.connected) {
-          for (const slot of slots) {
-            if (
-              slot.session.remoteClientId &&
-              !slot.session.isLoopback &&
-              slot.runtime.connectionState !== 'connected'
-            ) {
-              slot.runtime.pendingSession = {
-                sessionId: slot.sessionId,
-                remoteClientId: slot.session.remoteClientId,
-              }
-              client.send({
-                type: 'session:resume',
-                sessionId: slot.sessionId,
-                toClientId: slot.session.remoteClientId,
-              })
+        }
+        for (const slot of slots) {
+          const slotClient = slot.runtime.signalClient || client
+          if (slotClient && !slotClient.connected) {
+            slotClient.connect()
+          }
+          if (
+            slot.session.remoteClientId &&
+            !slot.session.isLoopback &&
+            (!slot.runtime.rtc.isConnected() || slot.runtime.rtc.getTransportPath() === 'relay-tcp') &&
+            slotClient?.connected
+          ) {
+            slot.runtime.pendingSession = {
+              sessionId: slot.sessionId,
+              remoteClientId: slot.session.remoteClientId,
             }
+            slotClient.send({
+              type: 'session:resume',
+              sessionId: slot.sessionId,
+              toClientId: slot.session.remoteClientId,
+            })
           }
         }
       }
@@ -2029,7 +2278,9 @@ export const AppProvider: React.FC<{
       const ch = payload.kind === 'text' || payload.kind === 'file_ref' ? STREAMER_CHANNELS.TEXT : STREAMER_CHANNELS.BINARY
       if (activeSessionRef.current?.remoteClientId) {
         if (!rtcRef.current?.sendChannelDirect(ch, payload)) {
-          signalingRef.current?.send({
+          const activeSlotClient =
+            sessionPoolRef.current.getActive()?.runtime.signalClient || signalingRef.current
+          activeSlotClient?.send({
             type: 'relay:channel',
             toClientId: targetId,
             channel: ch,
@@ -2037,7 +2288,7 @@ export const AppProvider: React.FC<{
           })
         }
       } else if (!hostRtcRef.current?.sendChannelDirect(ch, payload)) {
-        signalingRef.current?.send({
+        ;(activeHostSignalClientRef.current || signalingRef.current)?.send({
           type: 'relay:channel',
           toClientId: targetId,
           channel: ch,
@@ -2053,8 +2304,17 @@ export const AppProvider: React.FC<{
 
   // Initialize Signaling + WebRTC Manager
   useEffect(() => {
-    const accTok = settings.account?.loggedIn ? settings.account.token || '' : ''
-    const client = new SignalingClient(settings.signalingUrl, settings.signalingToken || '', accTok)
+    const accTokRaw = settings.account?.loggedIn ? settings.account.token || '' : ''
+    const initialAuthority = isAuthoritySignalingUrl(settings.signalingUrl, settings)
+    const client = new SignalingClient(
+      settings.signalingUrl,
+      initialAuthority ? settings.signalingToken || '' : '',
+      initialAuthority ? accTokRaw : ''
+    )
+    client.setCredentialPolicy({
+      accountToken: initialAuthority,
+      assistCode: initialAuthority || isLoopbackHubUrl(settings.signalingUrl),
+    })
     const hostRtc = new WebRTCSessionManager(client)
     if (preferredStunUrlsRef.current.length > 0) {
       hostRtc.setPreferredStunServers(preferredStunUrlsRef.current)
@@ -2072,6 +2332,7 @@ export const AppProvider: React.FC<{
         .replace(/\/ws\/?$/i, '')
         .replace(/\/+$/, '')
       const relayTok = relayNode.authToken || settings.signalingToken || ''
+      const accTok = isAuthoritySignalingUrl(relayNode.url, settings) ? accTokRaw : ''
       fallbackIceEndpointRef.current = { httpBase, relayTok, accTok }
       hostRtc.setFallbackIceEndpoint(httpBase, relayTok, accTok)
     } else {
@@ -2081,6 +2342,18 @@ export const AppProvider: React.FC<{
     hostRtcRef.current = hostRtc
     activeHostSignalClientRef.current = client
     activeHostRtcRef.current = hostRtc
+    const peerPool = new PeerTransportPool({
+      onPeerMessage: (msg, sourceClient) => {
+        void controllerMsgHandlerRef.current?.(msg, sourceClient)
+      },
+      onPoolChange: (entries) => {
+        setPeerPoolEntries(entries)
+      },
+    })
+    if (localRegisterPayloadRef.current) {
+      peerPool.setRegisterPayload(localRegisterPayloadRef.current as any)
+    }
+    peerPoolRef.current = peerPool
 
     const unsubMedia = window.easyRemoteNative?.onMediaPacket?.((pkt) => {
       const ss = secondScreenRef.current
@@ -2156,7 +2429,7 @@ export const AppProvider: React.FC<{
               : prev
           )
         }
-        client.send({
+        ;(secondScreenClientRef.current?.() || client).send({
           type: 'second_screen:frame',
           token: ss.token,
           packetType: pkt.packetType,
@@ -2203,15 +2476,28 @@ export const AppProvider: React.FC<{
           })
         }
         if (!sentDirect) {
-          const base64Payload = pkt.base64 || (pkt.bytes ? uint8ToBase64(pkt.bytes) : '')
-          ;(activeHostSignalClientRef.current || client).send({
-            type: 'relay:media_packet',
-            toClientId: target,
-            packetType: pkt.packetType,
-            codecId: pkt.codecId,
-            timestampMs: pkt.timestampMs,
-            base64: base64Payload,
-          })
+          const targetSig = activeHostSignalClientRef.current || client
+          const rtcPath = targetHostRtc.getTransportPath()
+          const allowWsFallback =
+            pkt.streamId === 'main-audio' ||
+            rtcPath === 'relay-tcp' ||
+            (pkt.packetType === 1 &&
+              !targetHostRtc.isMediaVideoConnected() &&
+              Date.now() - lastFallbackIdrAtRef.current >= 1500)
+          if (allowWsFallback && targetSig.getBufferedAmount() < 512 * 1024) {
+            if (pkt.packetType === 1 && pkt.streamId === 'main-remote') {
+              lastFallbackIdrAtRef.current = Date.now()
+            }
+            const base64Payload = pkt.base64 || (pkt.bytes ? uint8ToBase64(pkt.bytes) : '')
+            targetSig.send({
+              type: 'relay:media_packet',
+              toClientId: target,
+              packetType: pkt.packetType,
+              codecId: pkt.codecId,
+              timestampMs: pkt.timestampMs,
+              base64: base64Payload,
+            })
+          }
         }
       }
     })
@@ -2800,7 +3086,10 @@ export const AppProvider: React.FC<{
         setSignalingRttMs(0)
         setRttHistory((prev) => (prev.length === 0 ? prev : []))
         for (const slot of sessionPoolRef.current.list()) {
-          if (slot.session.remoteClientId && !slot.session.isLoopback) {
+          if (slot.runtime.signalClient !== client) continue
+          const isHealthyP2P =
+            slot.runtime.rtc.isConnected() && slot.runtime.rtc.getTransportPath() !== 'relay-tcp'
+          if (slot.session.remoteClientId && !slot.session.isLoopback && !isHealthyP2P) {
             slot.runtime.reconnectOverlay = {
               active: true,
               attempt: 1,
@@ -2817,8 +3106,11 @@ export const AppProvider: React.FC<{
       if (!wasConnected) {
         void hostRtc.prefetchIceCredentials().catch(() => {})
         for (const slot of sessionPoolRef.current.list()) {
+          if (slot.runtime.signalClient !== client) continue
           void slot.runtime.rtc.prefetchIceCredentials().catch(() => {})
-          if (slot.session.remoteClientId && !slot.session.isLoopback) {
+          const isHealthyP2P =
+            slot.runtime.rtc.isConnected() && slot.runtime.rtc.getTransportPath() !== 'relay-tcp'
+          if (slot.session.remoteClientId && !slot.session.isLoopback && !isHealthyP2P) {
             slot.runtime.pendingSession = {
               sessionId: slot.sessionId,
               remoteClientId: slot.session.remoteClientId,
@@ -2929,11 +3221,12 @@ export const AppProvider: React.FC<{
 
     // Forward local plugin session frames, terminal output, state & stop notices to remote controller
     const unsubPluginFrame = window.easyRemoteNative?.onPluginSessionFrame?.((frame) => {
-      const ownerClientId = pluginSessionOwnerMapRef.current.get(String(frame?.sessionId || ''))
+      const sid = String(frame?.sessionId || '')
+      const ownerClientId = pluginSessionOwnerMapRef.current.get(sid)
       if (!ownerClientId) return
       const payload = { type: 'plugin:frame', ...frame }
       const curRtc = activeHostRtcRef.current || hostRtc
-      const curClient = activeHostSignalClientRef.current || client
+      const curClient = pluginSessionSignalMapRef.current.get(sid) || activeHostSignalClientRef.current || client
       const sentDirect =
         ownerClientId === activeHostPeerIdRef.current &&
         curRtc.sendChannelDirect(STREAMER_CHANNELS.BINARY, payload)
@@ -2946,11 +3239,12 @@ export const AppProvider: React.FC<{
       }
     })
     const unsubPluginTerm = window.easyRemoteNative?.onPluginSessionTerminal?.((termEv) => {
-      const ownerClientId = pluginSessionOwnerMapRef.current.get(String(termEv?.sessionId || ''))
+      const sid = String(termEv?.sessionId || '')
+      const ownerClientId = pluginSessionOwnerMapRef.current.get(sid)
       if (!ownerClientId) return
       const payload = { type: 'plugin:terminal', ...termEv }
       const curRtc = activeHostRtcRef.current || hostRtc
-      const curClient = activeHostSignalClientRef.current || client
+      const curClient = pluginSessionSignalMapRef.current.get(sid) || activeHostSignalClientRef.current || client
       const sentDirect =
         ownerClientId === activeHostPeerIdRef.current &&
         curRtc.sendChannelDirect(STREAMER_CHANNELS.TEXT, payload)
@@ -2963,9 +3257,11 @@ export const AppProvider: React.FC<{
       }
     })
     const unsubPluginState = window.easyRemoteNative?.onPluginSessionState?.((stateEv) => {
-      const ownerClientId = pluginSessionOwnerMapRef.current.get(String(stateEv?.sessionId || ''))
+      const sid = String(stateEv?.sessionId || '')
+      const ownerClientId = pluginSessionOwnerMapRef.current.get(sid)
       if (!ownerClientId) return
-      ;(activeHostSignalClientRef.current || client).send({
+      const curClient = pluginSessionSignalMapRef.current.get(sid) || activeHostSignalClientRef.current || client
+      curClient.send({
         type: 'channel:event',
         toClientId: ownerClientId,
         payload: { type: 'plugin:state', ...stateEv },
@@ -2974,9 +3270,13 @@ export const AppProvider: React.FC<{
     const unsubPluginStopped = window.easyRemoteNative?.onPluginSessionStopped?.((info) => {
       const sid = String(info?.sessionId || '')
       const ownerClientId = pluginSessionOwnerMapRef.current.get(sid)
-      if (sid) pluginSessionOwnerMapRef.current.delete(sid)
+      const curClient = pluginSessionSignalMapRef.current.get(sid) || activeHostSignalClientRef.current || client
+      if (sid) {
+        pluginSessionOwnerMapRef.current.delete(sid)
+        pluginSessionSignalMapRef.current.delete(sid)
+      }
       if (ownerClientId) {
-        ;(activeHostSignalClientRef.current || client).send({
+        curClient.send({
           type: 'channel:event',
           toClientId: ownerClientId,
           payload: { type: 'plugin:stopped', ...info },
@@ -3133,246 +3433,29 @@ export const AppProvider: React.FC<{
       }
     })
 
-    const unsubMsg = client.onMessage(async (msg) => {
-      if (msg.type === 'peers:list' && Array.isArray(msg.peers)) {
-        setLivePeers(msg.peers)
-        if (Array.isArray(msg.offlineDevices)) {
-          setOfflineBoundPeers(msg.offlineDevices)
-        }
-        const recordFn = window.easyRemoteNative?.peerRecordEndpoints
-        if (recordFn) {
-          for (const p of msg.peers) {
-            if (!p || p.clientId === clientId || !p.publicKeyHex) continue
-            if (!Array.isArray(p.directEndpoints) || p.directEndpoints.length === 0) continue
-            const sig =
-              p.directEndpoints
-                .map((ep: any) => String(ep?.wsUrl || ''))
-                .sort()
-                .join('|') +
-              '::' +
-              String(p.workspaceId || '')
-            if (recordedEndpointHashRef.current.get(p.publicKeyHex) === sig) continue
-            recordedEndpointHashRef.current.set(p.publicKeyHex, sig)
-            void recordFn({
-              publicKeyHex: p.publicKeyHex,
-              fingerprint: p.fingerprint || '',
-              workspaceId: p.workspaceId || '',
-              name: p.name || 'Polaris Peer',
-              os: p.os || 'unknown',
-              clientId: p.clientId || '',
-              source: 'signaling-gossip',
-              endpoints: p.directEndpoints,
-            })
-              .then((saved) => {
-                if (saved?.ok && Array.isArray(saved.records)) {
-                  setKnownPeerEndpoints(saved.records)
-                }
-              })
-              .catch(() => {})
-          }
-        }
-        return
+    const buildHostIdentityPayload = (trustedByHost = false) => {
+      const id = deviceIdentityRef.current
+      if (!id?.publicKeyHex) return undefined
+      const localDev = devicesRef.current.find((d) => d.isLocal) ?? devicesRef.current[0]
+      const ws = workspaceCaRef.current
+      return {
+        publicKeyHex: id.publicKeyHex,
+        fingerprint: id.fingerprint || '',
+        name: localDev?.name || 'Polaris Peer',
+        os: localDev?.os || 'macos',
+        workspaceId: ws?.configured ? ws.workspaceId || '' : '',
+        directEndpoints: directEndpointsRef.current || [],
+        trustedByHost,
       }
+    }
 
-      if (msg.type === 'session:kicked') {
-        authFsmHandlersRef.current.markAuthKicked('session_kicked')
-        const curAcc = settingsRef.current.account || DEFAULT_SETTINGS.account
-        updateSettings({ account: { ...curAcc, loggedIn: false, token: undefined }, clearAccountToken: true } as any)
-        pushToast('warning', msg.message || '当前设备已被同账号其他端移除下线')
-        return
-      }
-
-      if (msg.type === 'auth:required') {
-        authFsmHandlersRef.current.markAuthExpired('auth_required')
-        const curAcc = settingsRef.current.account || DEFAULT_SETTINGS.account
-        if (curAcc.loggedIn || curAcc.token) {
-          updateSettings({ account: { ...curAcc, loggedIn: false, token: undefined }, clearAccountToken: true } as any)
-          pushToast('warning', msg.message || '当前节点账号登录凭证无效或已过期，请重新登录')
-        }
-        return
-      }
-
-      if (msg.type === 'local:action' && msg.requestId) {
-        const handleLocalAction = createLocalActionHandler({
-          clientId,
-          devicesRef,
-          portMappingsRef,
-          settingsRef,
-          addPortMappingRef,
-          sendSignalingMessage: (payload) => client.send(payload),
-        })
-        await handleLocalAction(msg)
-        return
-      }
-
-      if (msg.type === 'session:incoming') {
-        const curSettings = settingsRef.current
-        const localAccountId = curSettings.account?.loggedIn ? curSettings.account.accountId : ''
-        const isSameAccount = Boolean(
-          msg.sameAccount || (localAccountId && msg.fromAccountId && localAccountId === msg.fromAccountId)
-        )
-
-        if (isSameAccount && !curSettings.allowSameAccountControl) {
-          client.send({
-            type: 'session:reject',
-            toClientId: msg.fromClientId,
-            sessionId: msg.sessionId,
-            message: '被控端已关闭「允许同账号免确认控制本设备」',
-          })
-          return
-        }
-
-        // Same-account unattended control (or verified assist-code match): auto-accept like UURemote.
-        if (msg.autoAccept && (!isSameAccount || curSettings.allowSameAccountControl)) {
-          if (isElectronRuntime) {
-            ensureStunProbedLazily()
-            if (activeHostSessionIdRef.current && activeHostSessionIdRef.current !== msg.sessionId) {
-              teardownHostSession('takeover_handoff')
-            }
-            activeHostSessionIdRef.current = msg.sessionId
-            activeHostPeerIdRef.current = msg.fromClientId
-            activeHostSignalClientRef.current = client
-            activeHostRtcRef.current = hostRtc
-            const info = await window.easyRemoteNative?.getSystemInfo?.().catch(() => null)
-            if (info) {
-              const granted = info.screenRecordingStatus === 'granted'
-              screenRecordingGrantedRef.current = granted
-              setScreenRecordingGranted(granted)
-            }
-            upsertControlledSession({
-              sessionId: msg.sessionId,
-              fromClientId: msg.fromClientId,
-              fromName: msg.fromName,
-              mode: msg.mode || 'control',
-              sameAccount: isSameAccount,
-              startedAt: Date.now(),
-            })
-            void hostRtc.preacquireDisplayStream().catch(() => {})
-            client.send({
-              type: 'session:accept',
-              toClientId: msg.fromClientId,
-              sessionId: msg.sessionId,
-            })
-            pushToast(
-              'info',
-              `已自动接受「${msg.fromName}」的${isSameAccount ? '同账号免确认' : '验证码'}远程连接`
-            )
-            return
-          }
-          // Browser runtime requires a user gesture for getDisplayMedia().
-          setIncomingRequest({
-            sessionId: msg.sessionId,
-            fromClientId: msg.fromClientId,
-            fromName: msg.fromName,
-            fromOs: msg.fromOs,
-            fromPublicKeyHex: msg.fromPublicKeyHex || msg.peerAuth?.publicKeyHex,
-            fromFingerprint: msg.fromFingerprint || msg.peerAuth?.fingerprint,
-            fromWorkspaceId: msg.fromWorkspaceId,
-            peerAuth: msg.peerAuth || null,
-            mode: msg.mode || 'control',
-            sameAccount: isSameAccount,
-            reason: 'web_gesture',
-          })
-          return
-        }
-
-        // Zero-Server Ed25519 Workspace Root CA / Pairwise Trusted Peer Verification
-        if (!isSameAccount && msg.peerAuth?.publicKeyHex && window.easyRemoteNative?.peerVerifyChallenge) {
-          const ver = await window.easyRemoteNative
-            .peerVerifyChallenge({
-              peerAuth: msg.peerAuth,
-              sessionId: msg.sessionId,
-              fromClientId: msg.fromClientId,
-              targetClientId: clientId,
-            })
-            .catch(() => null)
-
-          if (ver?.revoked) {
-            client.send({
-              type: 'session:reject',
-              toClientId: msg.fromClientId,
-              sessionId: msg.sessionId,
-              message: '该设备工作区证书已被吊销',
-            })
-            pushToast('warning', `已拦截已吊销设备「${msg.fromName}」的连接请求`)
-            void window.easyRemoteNative?.peerGetIdentity?.().then((res) => {
-              if (res?.ok && res.workspace) setWorkspaceCa(res.workspace)
-            })
-            return
-          }
-
-          if (ver?.ok && ver.trusted) {
-            if (ver.trustSource === 'workspace-ca') {
-              void window.easyRemoteNative?.peerGetIdentity?.().then((res) => {
-                if (res?.ok && res.workspace) setWorkspaceCa(res.workspace)
-              })
-            }
-            if (isElectronRuntime) {
-              ensureStunProbedLazily()
-              if (activeHostSessionIdRef.current && activeHostSessionIdRef.current !== msg.sessionId) {
-                teardownHostSession('takeover_handoff')
-              }
-              activeHostSessionIdRef.current = msg.sessionId
-              activeHostPeerIdRef.current = msg.fromClientId
-              activeHostSignalClientRef.current = client
-              activeHostRtcRef.current = hostRtc
-              const info = await window.easyRemoteNative?.getSystemInfo?.().catch(() => null)
-              if (info) {
-                const granted = info.screenRecordingStatus === 'granted'
-                screenRecordingGrantedRef.current = granted
-                setScreenRecordingGranted(granted)
-              }
-              upsertControlledSession({
-                sessionId: msg.sessionId,
-                fromClientId: msg.fromClientId,
-                fromName: msg.fromName,
-                mode: msg.mode || 'control',
-                sameAccount: false,
-                startedAt: Date.now(),
-              })
-              void hostRtc.preacquireDisplayStream().catch(() => {})
-              client.send({
-                type: 'session:accept',
-                toClientId: msg.fromClientId,
-                sessionId: msg.sessionId,
-              })
-              pushToast(
-                'info',
-                `已通过 Ed25519 ${ver.trustSource === 'workspace-ca' ? '设备组证书' : '信任密钥'}自动接受「${msg.fromName}」的连接`
-              )
-              return
-            }
-          }
-        }
-
-        incomingHostSignalClientRef.current = client
-        incomingHostRtcRef.current = hostRtc
-        const fromFp = msg.fromFingerprint || msg.peerAuth?.fingerprint || ''
-        const fromPub = msg.fromPublicKeyHex || msg.peerAuth?.publicKeyHex || ''
-        setIncomingRequest({
-          sessionId: msg.sessionId,
-          fromClientId: msg.fromClientId,
-          fromName: msg.fromName,
-          fromOs: msg.fromOs,
-          fromPublicKeyHex: fromPub,
-          fromFingerprint: fromFp,
-          fromWorkspaceId: msg.fromWorkspaceId,
-          peerAuth: msg.peerAuth || null,
-          mode: msg.mode || 'control',
-          sameAccount: false,
-          verifyCode: computeVisualVerifyCode(
-            deviceIdentityRef.current?.fingerprint || deviceIdentityRef.current?.publicKeyHex || clientId,
-            fromFp || fromPub || msg.fromClientId
-          ),
-          isLanDirect: Boolean(msg.isLanDirect),
-          reason: msg.reason || 'confirmation',
-        })
-        return
-      }
-
+    const handleControllerSignalingMsg = async (
+      msg: Record<string, any>,
+      sigClient: SignalingClient
+    ): Promise<boolean> => {
       if (msg.type === 'session:peer_reconnecting') {
         const slot = msg.sessionId ? sessionPoolRef.current.get(msg.sessionId) : null
-        if (slot) {
+        if (slot && slot.runtime.signalClient === sigClient) {
           slot.runtime.connectionState = 'disconnected'
           slot.runtime.reconnectOverlay = {
             active: true,
@@ -3385,268 +3468,290 @@ export const AppProvider: React.FC<{
             setReconnectOverlay(slot.runtime.reconnectOverlay)
             transitionSessionFsm(REMOTE_SESSION_STATES.RECONNECTING, { reason: 'peer_reconnecting' })
           }
-        } else if (activeHostSessionIdRef.current === msg.sessionId) {
-          pushToast('info', msg.message || '主控端网络波动，等待 12 秒内恢复...')
+          return true
         }
-        return
-      }
-
-      if (msg.type === 'session:resume' && msg.sessionId && msg.fromClientId) {
-        if (activeHostSessionIdRef.current === msg.sessionId) {
-          activeHostPeerIdRef.current = msg.fromClientId
-          void hostRtc.preacquireDisplayStream().catch(() => {})
-          client.send({
-            type: 'session:accept',
-            toClientId: msg.fromClientId,
-            sessionId: msg.sessionId,
-            resumed: true,
-          })
-        }
-        return
+        return false
       }
 
       if (msg.type === 'session:accept') {
         const slot = msg.sessionId ? sessionPoolRef.current.get(msg.sessionId) : null
         const pending = slot?.runtime.pendingSession
-        if (slot && pending && pending.sessionId === msg.sessionId) {
-          slot.runtime.pendingSession = null
-          slot.runtime.connectStage = 'ice_stun'
-          if (sessionPoolRef.current.activeSessionId === msg.sessionId) {
-            pendingControllerSessionRef.current = null
-            setConnectStage('ice_stun')
-            transitionSessionFsm(REMOTE_SESSION_STATES.HANDSHAKING, { sessionId: msg.sessionId })
+        if (!slot || !pending || pending.sessionId !== msg.sessionId) {
+          return false
+        }
+        // Reciprocal bidirectional trust & direct endpoint cache from host's session:accept
+        const hi = msg.hostIdentity
+        if (hi?.publicKeyHex && window.easyRemoteNative) {
+          const mergedEps = [
+            ...(Array.isArray(hi.directEndpoints) ? hi.directEndpoints : []),
+            ...(slot.runtime.directWsUrl
+              ? [{ kind: 'lan', host: '', port: 9446, wsUrl: slot.runtime.directWsUrl }]
+              : []),
+          ].filter((ep: any) => ep && ep.wsUrl)
+          if (mergedEps.length > 0 && window.easyRemoteNative.peerRecordEndpoints) {
+            window.easyRemoteNative
+              .peerRecordEndpoints({
+                publicKeyHex: String(hi.publicKeyHex),
+                fingerprint: String(hi.fingerprint || ''),
+                workspaceId: String(hi.workspaceId || ''),
+                name: String(hi.name || slot.session.deviceName || 'Polaris Peer'),
+                os: String(hi.os || slot.session.deviceOs || 'macos'),
+                clientId: String(msg.fromClientId || ''),
+                source: 'session-accept',
+                endpoints: mergedEps,
+              })
+              .then((saved) => {
+                if (saved?.ok && Array.isArray(saved.records)) setKnownPeerEndpoints(saved.records)
+              })
+              .catch(() => {})
           }
-          try {
-            if (slot.runtime.disposed || !sessionPoolRef.current.get(msg.sessionId)) return
-            await slot.runtime.rtc.startAsController(msg.sessionId, msg.fromClientId, {
-              highSpeedTransit: Boolean(slot.session.highSpeedTransit),
-              localAbilityMap: localAbilityMapRef.current || undefined,
-            })
-
-            const curSet = settingsRef.current
-            const slotAfter = sessionPoolRef.current.get(msg.sessionId)
-            const sessNow = slotAfter?.session
-            if (!slotAfter || slotAfter.runtime.disposed || !sessNow || sessNow.sessionId !== msg.sessionId) {
-              return
-            }
-
-            // Auto Virtual Display: prioritize mobile HiDPI virtual screen, else desktop autoVirtualDisplay
-            let mobileVirtualSize: { width: number; height: number } | null = null
-            if (
-              detectMobileController() &&
-              sessNow.deviceOs === 'macos' &&
-              !sessNow.isLoopback &&
-              sessNow.autoRotateMobileDisplay !== false &&
-              !msg.resumed
-            ) {
-              const dpr = Math.max(1, Number(window.devicePixelRatio || 1))
-              const coarse = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches)
-              const spec = computeMobileControllerDisplaySpec({
-                cssWidth: Number(window.visualViewport?.width || window.innerWidth || 390),
-                cssHeight: Number(window.visualViewport?.height || window.innerHeight || 844),
-                dpr,
-                hiDPI: true,
-                coarsePointer: coarse,
+          if (hi.trustedByHost && window.easyRemoteNative.peerTrust) {
+            window.easyRemoteNative
+              .peerTrust({
+                publicKeyHex: String(hi.publicKeyHex),
+                name: String(hi.name || slot.session.deviceName || 'Polaris Peer'),
+                os: String(hi.os || slot.session.deviceOs || 'macos'),
               })
-              const vd = await client
-                .requestRpc<{ ok?: boolean; displayId?: number; pixelWidth?: number; pixelHeight?: number }>(
-                  msg.fromClientId,
-                  'system:create_virtual_display',
-                  {
-                    width: spec.logicalWidth,
-                    height: spec.logicalHeight,
-                    refreshRate: sessNow.fps || 60,
-                    hiDPI: spec.hiDPI,
-                  }
-                )
-                .catch(() => null)
-              if (vd?.ok && vd.displayId) {
-                const sCheck = sessionPoolRef.current.get(msg.sessionId)
-                if (!sCheck || sCheck.runtime.disposed) {
-                  void client
-                    .requestRpc(msg.fromClientId, 'system:remove_virtual_display', { displayId: vd.displayId })
-                    .catch(() => {})
-                  return
+              .then((trRes) => {
+                if (trRes?.ok && Array.isArray(trRes.peers)) {
+                  setTrustedPeers(trRes.peers)
+                  pushToast('success', `已与「${hi.name || slot.session.deviceName}」完成双向永久信任`)
                 }
-                slotAfter.runtime.virtualDisplayId = vd.displayId
-                if (sessionPoolRef.current.activeSessionId === msg.sessionId) {
-                  activeVirtualDisplayIdRef.current = vd.displayId
-                }
-                mobileVirtualSize = {
-                  width: Number(vd.pixelWidth || spec.pixelWidth),
-                  height: Number(vd.pixelHeight || spec.pixelHeight),
-                }
-                updateControllerSlotSession(msg.sessionId, {
-                  customResolution: `${spec.logicalWidth}×${spec.logicalHeight}`,
-                })
-              }
-            } else if (
-              curSet.autoVirtualDisplay &&
-              !sessNow.isLoopback &&
-              !slotAfter.runtime.virtualDisplayId
-            ) {
-              client
-                .requestRpc<{ ok?: boolean; displayId?: number }>(
-                  msg.fromClientId,
-                  'system:create_virtual_display',
-                  {
-                    width: window.screen?.width || 1920,
-                    height: window.screen?.height || 1080,
-                    refreshRate: 60,
-                    hiDPI: false,
-                  }
-                )
-                .then((vd) => {
-                  if (vd?.ok && vd.displayId) {
-                    const s = sessionPoolRef.current.get(msg.sessionId)
-                    if (!s || s.runtime.disposed) {
-                      void client
-                        .requestRpc(msg.fromClientId, 'system:remove_virtual_display', { displayId: vd.displayId })
-                        .catch(() => {})
-                      return
-                    }
-                    s.runtime.virtualDisplayId = vd.displayId
-                    if (sessionPoolRef.current.activeSessionId === msg.sessionId) {
-                      activeVirtualDisplayIdRef.current = vd.displayId
-                    }
-                    pushToast('info', '已自动为本次远控创建匹配分辨率虚拟屏')
-                  }
-                })
-                .catch(() => {})
-            }
-
-            // Sync controller auto-lock policy to host so host can lock on unexpected disconnect
-            if (!sessNow.isLoopback) {
-              client.send({
-                type: 'channel:event',
-                toClientId: msg.fromClientId,
-                payload: {
-                  type: 'SimpleAction.setAutoLock',
-                  enabled: Boolean(sessNow.autoLockOnDisconnect),
-                },
               })
-            }
-
-            // Auto Privacy Screen when defaultPrivacyMode is configured
-            if (curSet.defaultPrivacyMode && curSet.defaultPrivacyMode !== 'off' && !sessNow.isLoopback) {
-              client
-                .requestRpc(msg.fromClientId, 'system:privacy_screen', {
-                  mode: curSet.defaultPrivacyMode,
-                  screensaverPreset: sessNow.screensaverPreset,
-                  customWallpaper: curSet.customPrivacyWallpaper || '',
-                })
-                .catch(() => {})
-              if (sessNow.remoteMute) {
-                client.requestRpc(msg.fromClientId, 'system:mute', { muted: true }).catch(() => {})
-              }
-              pushToast('info', '已按安全设置自动启用被控端防窥遮罩')
-            }
-
-            // Default Native Hardware Engine (ScreenCaptureKit + VideoToolbox) for BOTH Electron & WebCodecs mobile/web clients
-            const supportedNativeCodec =
-              curSet.preferNativeEngine && sessNow.deviceOs === 'macos'
-                ? await detectPreferredNativeCodec()
-                : null
-            const slotBeforeMedia = sessionPoolRef.current.get(msg.sessionId)
-            if (!slotBeforeMedia || slotBeforeMedia.runtime.disposed) return
-            if (supportedNativeCodec) {
-              const codecChoice: 'h264' | 'hevc' =
-                sessNow.nativeCodec === 'hevc' && supportedNativeCodec === 'hevc'
-                  ? 'hevc'
-                  : supportedNativeCodec
-              const followHost = !mobileVirtualSize && (sessNow.resolutionMode ?? 'controlled') === 'controlled'
-              const phys = mobileVirtualSize || getPhysicalCaptureSize(3840, 2160)
-              const defaultMbps =
-                sessNow.customBitrateMbps ||
-                (sessNow.quality === 'original' ? 50 : sessNow.quality === 'speed' ? 4 : 16)
-              const direct = openDirectMediaTransport(msg.sessionId, sessNow.highSpeedTransit)
-              client
-                .requestRpc<{ ok?: boolean }>(msg.fromClientId, 'system:start_native_media', {
-                  codec: codecChoice,
-                  fps: sessNow.fps || 60,
-                  followHost,
-                  width: followHost ? undefined : phys.width,
-                  height: followHost ? undefined : phys.height,
-                  bitrate: Math.round(defaultMbps * 1_000_000),
-                  colorMode: sessNow.colorMode || 'normal',
-                  hdr: Boolean(sessNow.hdrEnabled),
-                  showsCursor: shouldCaptureHostCursor(sessNow),
-                  directMediaWsUrl: direct?.hostWsUrl,
-                })
-                .then((nm) => {
-                  const slotNow = sessionPoolRef.current.get(msg.sessionId)
-                  if (!slotNow || slotNow.runtime.disposed) {
-                    closeDirectMediaTransport(msg.sessionId)
-                    return
-                  }
-                  if (nm?.ok) {
-                    updateControllerSlotSession(msg.sessionId, {
-                      nativeEngineEnabled: true,
-                      nativeCodec: codecChoice,
-                      nativeDirectMedia: Boolean(direct?.hostWsUrl),
-                      ...(direct?.hostWsUrl ? { transportPath: 'native-hw' } : {}),
-                    })
-                    for (const delayMs of [450, 1600]) {
-                      const kickTimer = window.setTimeout(() => {
-                        const s = sessionPoolRef.current.get(msg.sessionId)
-                        if (!s || s.runtime.disposed || s.runtime.hasFirstFrame) return
-                        s.runtime.rtc.sendControl({ type: 'request_keyframe' })
-                      }, delayMs)
-                      slotNow.runtime.keyframeKickTimers.push(kickTimer)
-                    }
-                  } else {
-                    closeDirectMediaTransport(msg.sessionId)
-                  }
-                })
-                .catch(() => {
-                  closeDirectMediaTransport(msg.sessionId)
-                })
-            }
-
-            // Launch quick app if entered via Quick Launch card
-            const targetAppName =
-              sessNow?.launchAppName ||
-              (sessNow?.launchAppId
-                ? staticDevices.find((d) => d.id === sessNow.deviceId)?.quickApps.find((a) => a.id === sessNow.launchAppId)
-                    ?.name
-                : '')
-            if (targetAppName) {
-              client
-                .requestRpc<{ ok?: boolean; error?: string }>(msg.fromClientId, 'system:launch_app', {
-                  appName: targetAppName,
-                })
-                .then((res) => {
-                  if (res && !res.ok) {
-                    pushToast('warning', `远端启动「${targetAppName}」失败：${res.error || '未找到应用'}`)
-                  }
-                })
-                .catch(() => {
-                  pushToast('warning', `远端启动「${targetAppName}」失败`)
-                })
-            }
-          } catch (err: any) {
-            pushToast('error', `流媒体启动失败：${err?.message || '未知错误'}`)
+              .catch(() => {})
           }
         }
-        return
+
+        slot.runtime.pendingSession = null
+        slot.runtime.connectStage = 'ice_stun'
+        if (sessionPoolRef.current.activeSessionId === msg.sessionId) {
+          pendingControllerSessionRef.current = null
+          setConnectStage('ice_stun')
+          transitionSessionFsm(REMOTE_SESSION_STATES.HANDSHAKING, { sessionId: msg.sessionId })
+        }
+        try {
+          if (slot.runtime.disposed || !sessionPoolRef.current.get(msg.sessionId)) return true
+          await slot.runtime.rtc.startAsController(msg.sessionId, msg.fromClientId, {
+            highSpeedTransit: Boolean(slot.session.highSpeedTransit),
+            localAbilityMap: localAbilityMapRef.current || undefined,
+          })
+
+          const curSet = settingsRef.current
+          const slotAfter = sessionPoolRef.current.get(msg.sessionId)
+          const sessNow = slotAfter?.session
+          if (!slotAfter || slotAfter.runtime.disposed || !sessNow || sessNow.sessionId !== msg.sessionId) {
+            return true
+          }
+
+          let mobileVirtualSize: { width: number; height: number } | null = null
+          if (
+            detectMobileController() &&
+            sessNow.deviceOs === 'macos' &&
+            !sessNow.isLoopback &&
+            sessNow.autoRotateMobileDisplay !== false &&
+            !msg.resumed
+          ) {
+            const dpr = Math.max(1, Number(window.devicePixelRatio || 1))
+            const coarse = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches)
+            const spec = computeMobileControllerDisplaySpec({
+              cssWidth: Number(window.visualViewport?.width || window.innerWidth || 390),
+              cssHeight: Number(window.visualViewport?.height || window.innerHeight || 844),
+              dpr,
+              hiDPI: true,
+              coarsePointer: coarse,
+            })
+            const vd = await sigClient
+              .requestRpc<{ ok?: boolean; displayId?: number; pixelWidth?: number; pixelHeight?: number }>(
+                msg.fromClientId,
+                'system:create_virtual_display',
+                {
+                  width: spec.logicalWidth,
+                  height: spec.logicalHeight,
+                  refreshRate: sessNow.fps || 60,
+                  hiDPI: spec.hiDPI,
+                }
+              )
+              .catch(() => null)
+            if (vd?.ok && vd.displayId) {
+              const sCheck = sessionPoolRef.current.get(msg.sessionId)
+              if (!sCheck || sCheck.runtime.disposed) {
+                void sigClient
+                  .requestRpc(msg.fromClientId, 'system:remove_virtual_display', { displayId: vd.displayId })
+                  .catch(() => {})
+                return true
+              }
+              slotAfter.runtime.virtualDisplayId = vd.displayId
+              if (sessionPoolRef.current.activeSessionId === msg.sessionId) {
+                activeVirtualDisplayIdRef.current = vd.displayId
+              }
+              mobileVirtualSize = {
+                width: Number(vd.pixelWidth || spec.pixelWidth),
+                height: Number(vd.pixelHeight || spec.pixelHeight),
+              }
+              updateControllerSlotSession(msg.sessionId, {
+                customResolution: `${spec.logicalWidth}×${spec.logicalHeight}`,
+              })
+            }
+          } else if (
+            curSet.autoVirtualDisplay &&
+            !sessNow.isLoopback &&
+            !slotAfter.runtime.virtualDisplayId
+          ) {
+            sigClient
+              .requestRpc<{ ok?: boolean; displayId?: number }>(
+                msg.fromClientId,
+                'system:create_virtual_display',
+                {
+                  width: window.screen?.width || 1920,
+                  height: window.screen?.height || 1080,
+                  refreshRate: 60,
+                  hiDPI: false,
+                }
+              )
+              .then((vd) => {
+                if (vd?.ok && vd.displayId) {
+                  const s = sessionPoolRef.current.get(msg.sessionId)
+                  if (!s || s.runtime.disposed) {
+                    void sigClient
+                      .requestRpc(msg.fromClientId, 'system:remove_virtual_display', { displayId: vd.displayId })
+                      .catch(() => {})
+                    return
+                  }
+                  s.runtime.virtualDisplayId = vd.displayId
+                  if (sessionPoolRef.current.activeSessionId === msg.sessionId) {
+                    activeVirtualDisplayIdRef.current = vd.displayId
+                  }
+                  pushToast('info', '已自动为本次远控创建匹配分辨率虚拟屏')
+                }
+              })
+              .catch(() => {})
+          }
+
+          if (!sessNow.isLoopback) {
+            sigClient.send({
+              type: 'channel:event',
+              toClientId: msg.fromClientId,
+              payload: {
+                type: 'SimpleAction.setAutoLock',
+                enabled: Boolean(sessNow.autoLockOnDisconnect),
+              },
+            })
+          }
+
+          if (curSet.defaultPrivacyMode && curSet.defaultPrivacyMode !== 'off' && !sessNow.isLoopback) {
+            sigClient
+              .requestRpc(msg.fromClientId, 'system:privacy_screen', {
+                mode: curSet.defaultPrivacyMode,
+                screensaverPreset: sessNow.screensaverPreset,
+                customWallpaper: curSet.customPrivacyWallpaper || '',
+              })
+              .catch(() => {})
+            if (sessNow.remoteMute) {
+              sigClient.requestRpc(msg.fromClientId, 'system:mute', { muted: true }).catch(() => {})
+            }
+            pushToast('info', '已按安全设置自动启用被控端防窥遮罩')
+          }
+
+          const supportedNativeCodec =
+            curSet.preferNativeEngine && sessNow.deviceOs === 'macos'
+              ? await detectPreferredNativeCodec()
+              : null
+          const slotBeforeMedia = sessionPoolRef.current.get(msg.sessionId)
+          if (!slotBeforeMedia || slotBeforeMedia.runtime.disposed) return true
+          if (supportedNativeCodec) {
+            const codecChoice: 'h264' | 'hevc' =
+              sessNow.nativeCodec === 'hevc' && supportedNativeCodec === 'hevc'
+                ? 'hevc'
+                : supportedNativeCodec
+            const followHost = !mobileVirtualSize && (sessNow.resolutionMode ?? 'controlled') === 'controlled'
+            const phys = mobileVirtualSize || getPhysicalCaptureSize(3840, 2160)
+            const defaultMbps =
+              sessNow.customBitrateMbps ||
+              (sessNow.quality === 'original' ? 50 : sessNow.quality === 'speed' ? 4 : 16)
+            const direct = openDirectMediaTransport(msg.sessionId, sessNow.highSpeedTransit)
+            sigClient
+              .requestRpc<{ ok?: boolean }>(msg.fromClientId, 'system:start_native_media', {
+                codec: codecChoice,
+                fps: sessNow.fps || 60,
+                followHost,
+                width: followHost ? undefined : phys.width,
+                height: followHost ? undefined : phys.height,
+                bitrate: Math.round(defaultMbps * 1_000_000),
+                colorMode: sessNow.colorMode || 'normal',
+                hdr: Boolean(sessNow.hdrEnabled),
+                showsCursor: shouldCaptureHostCursor(sessNow),
+                directMediaWsUrl: direct?.hostWsUrl,
+              })
+              .then((nm) => {
+                const slotNow = sessionPoolRef.current.get(msg.sessionId)
+                if (!slotNow || slotNow.runtime.disposed) {
+                  closeDirectMediaTransport(msg.sessionId)
+                  return
+                }
+                if (nm?.ok) {
+                  updateControllerSlotSession(msg.sessionId, {
+                    nativeEngineEnabled: true,
+                    nativeCodec: codecChoice,
+                    nativeDirectMedia: Boolean(direct?.hostWsUrl),
+                    ...(direct?.hostWsUrl ? { transportPath: 'native-hw' } : {}),
+                  })
+                  for (const delayMs of [450, 1600]) {
+                    const kickTimer = window.setTimeout(() => {
+                      const s = sessionPoolRef.current.get(msg.sessionId)
+                      if (!s || s.runtime.disposed || s.runtime.hasFirstFrame) return
+                      s.runtime.rtc.sendControl({ type: 'request_keyframe' })
+                    }, delayMs)
+                    slotNow.runtime.keyframeKickTimers.push(kickTimer)
+                  }
+                } else {
+                  closeDirectMediaTransport(msg.sessionId)
+                }
+              })
+              .catch(() => {
+                closeDirectMediaTransport(msg.sessionId)
+              })
+          }
+
+          const targetAppName =
+            sessNow?.launchAppName ||
+            (sessNow?.launchAppId
+              ? staticDevices.find((d) => d.id === sessNow.deviceId)?.quickApps.find((a) => a.id === sessNow.launchAppId)
+                  ?.name
+              : '')
+          if (targetAppName) {
+            sigClient
+              .requestRpc<{ ok?: boolean; error?: string }>(msg.fromClientId, 'system:launch_app', {
+                appName: targetAppName,
+              })
+              .then((res) => {
+                if (res && !res.ok) {
+                  pushToast('warning', `远端启动「${targetAppName}」失败：${res.error || '未找到应用'}`)
+                }
+              })
+              .catch(() => {
+                pushToast('warning', `远端启动「${targetAppName}」失败`)
+              })
+          }
+        } catch (err: any) {
+          pushToast('error', `流媒体启动失败：${err?.message || '未知错误'}`)
+        }
+        return true
       }
 
       if (msg.type === 'session:takeover') {
         const targetSlot = msg.sessionId
           ? sessionPoolRef.current.get(msg.sessionId)
           : msg.fromClientId
-            ? sessionPoolRef.current.list().find((s) => s.session.remoteClientId === msg.fromClientId) || null
-            : sessionPoolRef.current.getActive()
-        if (!targetSlot) {
-          return
-        }
+            ? sessionPoolRef.current.list().find((s) => s.runtime.signalClient === sigClient && s.session.remoteClientId === msg.fromClientId) || null
+            : null
+        if (!targetSlot || targetSlot.runtime.signalClient !== sigClient) return false
         teardownControllerSlot(targetSlot.sessionId, {
           reason: 'takeover',
           kickedOut: true,
           toastMessage: msg.message || '当前远控会话已被其他端接管',
           toastType: 'warning',
         })
-        return
+        return true
       }
 
       if (msg.type === 'negotiate:info') {
@@ -3666,29 +3771,33 @@ export const AppProvider: React.FC<{
         const targetSlot =
           (msg.sessionId && sessionPoolRef.current.get(msg.sessionId)) ||
           (msg.fromClientId &&
-            sessionPoolRef.current.list().find((s) => s.session.remoteClientId === msg.fromClientId)) ||
-          sessionPoolRef.current.getActive()
-        if (targetSlot) {
+            sessionPoolRef.current.list().find((s) => s.runtime.signalClient === sigClient && s.session.remoteClientId === msg.fromClientId)) ||
+          null
+        if (targetSlot && targetSlot.runtime.signalClient === sigClient) {
           targetSlot.runtime.rtc.setNegotiatedAbilities(negotiated)
           updateControllerSlotSession(targetSlot.sessionId, { negotiatedAbilities: negotiated })
+          return true
         }
-        return
+        return false
       }
 
       if (msg.type === 'relay:frame') {
         const targetSlot =
           (msg.sessionId && sessionPoolRef.current.get(msg.sessionId)) ||
           (msg.fromClientId &&
-            sessionPoolRef.current.list().find((s) => s.session.remoteClientId === msg.fromClientId)) ||
-          sessionPoolRef.current.getActive()
-        targetSlot?.runtime.rtc.handleIncomingRelayFrame({
-          dataUrl: msg.dataUrl,
-          width: msg.width,
-          height: msg.height,
-          ts: msg.ts,
-          seq: msg.seq,
-        })
-        return
+            sessionPoolRef.current.list().find((s) => s.runtime.signalClient === sigClient && s.session.remoteClientId === msg.fromClientId)) ||
+          null
+        if (targetSlot && targetSlot.runtime.signalClient === sigClient) {
+          targetSlot.runtime.rtc.handleIncomingRelayFrame({
+            dataUrl: msg.dataUrl,
+            width: msg.width,
+            height: msg.height,
+            ts: msg.ts,
+            seq: msg.seq,
+          })
+          return true
+        }
+        return false
       }
 
       if (msg.type === 'relay:media_packet') {
@@ -3701,9 +3810,192 @@ export const AppProvider: React.FC<{
         const targetSlot =
           (msg.sessionId && sessionPoolRef.current.get(msg.sessionId)) ||
           (msg.fromClientId &&
-            sessionPoolRef.current.list().find((s) => s.session.remoteClientId === msg.fromClientId)) ||
-          sessionPoolRef.current.getActive()
-        deliverNativePacket(pkt, 'signaling', targetSlot?.sessionId)
+            sessionPoolRef.current.list().find((s) => s.runtime.signalClient === sigClient && s.session.remoteClientId === msg.fromClientId)) ||
+          null
+        if (targetSlot && targetSlot.runtime.signalClient === sigClient) {
+          deliverNativePacket(pkt, 'signaling', targetSlot.sessionId)
+          return true
+        }
+        return false
+      }
+
+      if (msg.type === 'session:reject' || msg.type === 'session:error') {
+        const targetSlot =
+          (msg.sessionId && sessionPoolRef.current.get(msg.sessionId)) ||
+          (msg.fromClientId &&
+            sessionPoolRef.current.list().find((s) => s.runtime.signalClient === sigClient && s.session.remoteClientId === msg.fromClientId)) ||
+          null
+        if (targetSlot && targetSlot.runtime.signalClient === sigClient) {
+          teardownControllerSlot(targetSlot.sessionId, {
+            reason: msg.type,
+            toastMessage: msg.message || '对方拒绝了远程连接',
+            toastType: 'error',
+          })
+          return true
+        }
+        if (sigClient === signalingRef.current) {
+          closeSessionFsm(msg.type)
+          pendingControllerSessionRef.current = null
+          setReconnectOverlay(null)
+          pushToast('error', msg.message || '对方拒绝了远程连接')
+          return true
+        }
+        return false
+      }
+
+      if (msg.type === 'webrtc:answer') {
+        const targetSlot =
+          (msg.sessionId && sessionPoolRef.current.get(msg.sessionId)) ||
+          sessionPoolRef.current.list().find((s) => s.runtime.signalClient === sigClient) ||
+          null
+        if (targetSlot && targetSlot.runtime.signalClient === sigClient) {
+          await targetSlot.runtime.rtc.handleAnswer(msg.sdp, msg.sessionId)
+          return true
+        }
+        return false
+      }
+
+      if (msg.type === 'webrtc:ice') {
+        const isForHost =
+          sigClient === activeHostSignalClientRef.current &&
+          Boolean(
+            (msg.sessionId && msg.sessionId === activeHostSessionIdRef.current) ||
+              (!msg.sessionId && msg.fromClientId && msg.fromClientId === activeHostPeerIdRef.current)
+          )
+        if (!isForHost) {
+          const targetSlot =
+            (msg.sessionId && sessionPoolRef.current.get(msg.sessionId)) ||
+            sessionPoolRef.current.list().find((s) => s.runtime.signalClient === sigClient && s.session.remoteClientId === msg.fromClientId) ||
+            null
+          if (targetSlot && targetSlot.runtime.signalClient === sigClient) {
+            await targetSlot.runtime.rtc.handleIceCandidate(msg.candidate, msg.sessionId)
+            return true
+          }
+        }
+        return false
+      }
+
+      if (msg.type === 'session:close') {
+        const ctrlSlot = msg.sessionId
+          ? sessionPoolRef.current.get(msg.sessionId)
+          : msg.fromClientId
+            ? sessionPoolRef.current.list().find((s) => s.runtime.signalClient === sigClient && s.session.remoteClientId === msg.fromClientId) || null
+            : null
+        const isHostClose =
+          sigClient === activeHostSignalClientRef.current &&
+          Boolean(
+            activeHostSessionIdRef.current &&
+              (!msg.sessionId || msg.sessionId === activeHostSessionIdRef.current)
+          )
+        if (ctrlSlot && ctrlSlot.runtime.signalClient === sigClient && !isHostClose) {
+          const closeReason = msg.reason === 'peer_disconnect' ? 'peer_disconnect' : 'remote_close'
+          teardownControllerSlot(ctrlSlot.sessionId, {
+            reason: closeReason,
+            toastMessage: msg.message || '对端已结束远程会话',
+            toastType: msg.reason === 'peer_disconnect' ? 'warning' : 'info',
+          })
+          return true
+        }
+        return false
+      }
+
+      if (msg.type === 'channel:event' && msg.payload && sigClient !== signalingRef.current) {
+        // Handle controller-side events coming back over PeerTransportPool connections
+        const isPluginEvent = String(msg.payload.type || '').startsWith('plugin:')
+        const isActivePluginOwner = Boolean(
+          msg.fromClientId && activePluginSessionRef.current?.clientId === msg.fromClientId
+        )
+        if (!isControllerRemotePeer(msg.fromClientId) && !(isPluginEvent && isActivePluginOwner)) {
+          return false
+        }
+        if (msg.payload.type === 'term:output') {
+          for (const fn of remoteTermListenersRef.current) fn({ termId: msg.payload.termId, data: msg.payload.data })
+          return true
+        }
+        if (msg.payload.type === 'term:exit') {
+          for (const fn of remoteTermExitListenersRef.current) fn({ termId: msg.payload.termId, code: Number(msg.payload.code ?? 0) })
+          return true
+        }
+        if (msg.payload.type === 'chrome:frame') {
+          for (const fn of remoteChromeFrameListenersRef.current) fn(msg.payload as any)
+          return true
+        }
+        if (msg.payload.type === 'chrome:state') {
+          for (const fn of remoteChromeStateListenersRef.current) fn(msg.payload as any)
+          return true
+        }
+        if (msg.payload.type === 'chrome:stopped') {
+          for (const fn of remoteChromeStoppedListenersRef.current) fn({ reason: msg.payload.reason, code: msg.payload.code })
+          return true
+        }
+        if (msg.payload.type === 'plugin:frame') {
+          for (const fn of remotePluginFrameListenersRef.current) fn(msg.payload as any)
+          return true
+        }
+        if (msg.payload.type === 'plugin:terminal') {
+          for (const fn of remotePluginTermListenersRef.current) fn(msg.payload as any)
+          return true
+        }
+        if (msg.payload.type === 'plugin:state') {
+          for (const fn of remotePluginStateListenersRef.current) fn(msg.payload as any)
+          return true
+        }
+        if (msg.payload.type === 'plugin:stopped') {
+          for (const fn of remotePluginStoppedListenersRef.current) fn(msg.payload as any)
+          return true
+        }
+        if (msg.payload.type === 'control:untrusted') {
+          const slot = sessionPoolRef.current.list().find((s) => s.runtime.signalClient === sigClient && s.session.remoteClientId === msg.fromClientId)
+          if (slot) slot.runtime.remoteControlUntrusted = true
+          if (!slot || slot.sessionId === sessionPoolRef.current.activeSessionId) setRemoteControlUntrusted(true)
+          return true
+        }
+        if (msg.payload.type === 'capture:untrusted') {
+          const slot = sessionPoolRef.current.list().find((s) => s.runtime.signalClient === sigClient && s.session.remoteClientId === msg.fromClientId)
+          if (slot) slot.runtime.remoteCaptureUntrusted = true
+          if (!slot || slot.sessionId === sessionPoolRef.current.activeSessionId) setRemoteCaptureUntrusted(true)
+          return true
+        }
+        if (msg.payload.type === 'privacy:dismissed') {
+          const targetSlot =
+            (msg.payload.sessionId && sessionPoolRef.current.get(msg.payload.sessionId)) ||
+            sessionPoolRef.current.list().find((s) => s.runtime.signalClient === sigClient && s.session.remoteClientId === msg.fromClientId)
+          if (targetSlot) updateControllerSlotSession(targetSlot.sessionId, { privacyMode: 'off' })
+          pushToast('warning', '被控端已通过本地快捷键退出隐私防偷窥模式')
+          return true
+        }
+        handleIncomingControl(msg.payload, msg.fromClientId)
+        return true
+      }
+
+      return false
+    }
+    controllerMsgHandlerRef.current = handleControllerSignalingMsg
+
+    // Hub-originated wireless second-screen messages (from the main signaling or this device's own LAN hub).
+    secondScreenHubHandlerRef.current = async (msg, replyClient) => {
+      if (msg.type === 'second_screen:pair_request') {
+        const pairId = String(msg.pairId || '')
+        if (!pairId) return
+        if (msg.cancelled) {
+          setSecondScreen((prev) => ({
+            ...prev,
+            pairRequests: (prev.pairRequests || []).filter((r) => r.pairId !== pairId),
+          }))
+          return
+        }
+        const req = {
+          pairId,
+          pairCode: String(msg.pairCode || ''),
+          receiverIp: String(msg.receiverIp || ''),
+          deviceLabel: String(msg.deviceLabel || ''),
+          expiresAt: Number(msg.expiresAt || Date.now() + 120_000),
+        }
+        setSecondScreen((prev) => ({
+          ...prev,
+          pairRequests: [...(prev.pairRequests || []).filter((r) => r.pairId !== pairId), req],
+        }))
+        pushToast('info', `有设备请求接入无线副屏（${req.deviceLabel || req.receiverIp}，配对码 ${req.pairCode || '—'}），请在副屏页面确认`)
         return
       }
 
@@ -3804,7 +4096,7 @@ export const AppProvider: React.FC<{
         if (res && res.trusted === false) {
           setAccessibilityTrusted(false)
           if (secondScreenRef.current.token) {
-            client.send({
+            replyClient.send({
               type: 'second_screen:toast',
               token: secondScreenRef.current.token,
               level: 'warn',
@@ -3814,13 +4106,308 @@ export const AppProvider: React.FC<{
         }
         return
       }
+    }
+
+    const unsubMsg = client.onMessage(async (msg) => {
+      if (await handleControllerSignalingMsg(msg, client)) {
+        return
+      }
+      if (msg.type === 'peers:list' && Array.isArray(msg.peers)) {
+        setLivePeers(msg.peers)
+        if (Array.isArray(msg.offlineDevices)) {
+          setOfflineBoundPeers(msg.offlineDevices)
+        }
+        const recordFn = window.easyRemoteNative?.peerRecordEndpoints
+        if (recordFn) {
+          for (const p of msg.peers) {
+            if (!p || p.clientId === clientId || !p.publicKeyHex) continue
+            if (!Array.isArray(p.directEndpoints) || p.directEndpoints.length === 0) continue
+            const sig =
+              p.directEndpoints
+                .map((ep: any) => String(ep?.wsUrl || ''))
+                .sort()
+                .join('|') +
+              '::' +
+              String(p.workspaceId || '')
+            if (recordedEndpointHashRef.current.get(p.publicKeyHex) === sig) continue
+            recordedEndpointHashRef.current.set(p.publicKeyHex, sig)
+            void recordFn({
+              publicKeyHex: p.publicKeyHex,
+              fingerprint: p.fingerprint || '',
+              workspaceId: p.workspaceId || '',
+              name: p.name || 'Polaris Peer',
+              os: p.os || 'unknown',
+              clientId: p.clientId || '',
+              source: 'signaling-gossip',
+              endpoints: p.directEndpoints,
+            })
+              .then((saved) => {
+                if (saved?.ok && Array.isArray(saved.records)) {
+                  setKnownPeerEndpoints(saved.records)
+                }
+              })
+              .catch(() => {})
+          }
+        }
+        return
+      }
+
+      if (msg.type === 'session:kicked') {
+        authFsmHandlersRef.current.markAuthKicked('session_kicked')
+        const curAcc = settingsRef.current.account || DEFAULT_SETTINGS.account
+        updateSettings({ account: { ...curAcc, loggedIn: false, token: undefined }, clearAccountToken: true } as any)
+        pushToast('warning', msg.message || '当前设备已被同账号其他端移除下线')
+        return
+      }
+
+      if (msg.type === 'auth:required') {
+        authFsmHandlersRef.current.markAuthExpired('auth_required')
+        const curAcc = settingsRef.current.account || DEFAULT_SETTINGS.account
+        if (curAcc.loggedIn || curAcc.token) {
+          updateSettings({ account: { ...curAcc, loggedIn: false, token: undefined }, clearAccountToken: true } as any)
+          pushToast('warning', msg.message || '当前节点账号登录凭证无效或已过期，请重新登录')
+        }
+        return
+      }
+
+      if (msg.type === 'local:action' && msg.requestId) {
+        const handleLocalAction = createLocalActionHandler({
+          clientId,
+          devicesRef,
+          portMappingsRef,
+          settingsRef,
+          addPortMappingRef,
+          sendSignalingMessage: (payload) => client.send(payload),
+        })
+        await handleLocalAction(msg)
+        return
+      }
+
+      if (msg.type === 'session:incoming') {
+        const curSettings = settingsRef.current
+        const localAccountId = curSettings.account?.loggedIn ? curSettings.account.accountId : ''
+        // Account claims and hub-computed autoAccept are only meaningful from the authority hub.
+        const fromAuthorityHub = isAuthorityHubClient(client)
+        const isSameAccount = Boolean(
+          fromAuthorityHub &&
+            (msg.sameAccount || (localAccountId && msg.fromAccountId && localAccountId === msg.fromAccountId))
+        )
+
+        if (isSameAccount && !curSettings.allowSameAccountControl) {
+          client.send({
+            type: 'session:reject',
+            toClientId: msg.fromClientId,
+            sessionId: msg.sessionId,
+            message: '被控端已关闭「允许同账号免确认控制本设备」',
+          })
+          return
+        }
+
+        // Same-account unattended control (or verified assist-code match): auto-accept like UURemote.
+        if (fromAuthorityHub && msg.autoAccept && (!isSameAccount || curSettings.allowSameAccountControl)) {
+          if (isElectronRuntime) {
+            ensureStunProbedLazily()
+            if (activeHostSessionIdRef.current && activeHostSessionIdRef.current !== msg.sessionId) {
+              teardownHostSession('takeover_handoff')
+            }
+            activeHostSessionIdRef.current = msg.sessionId
+            activeHostPeerIdRef.current = msg.fromClientId
+            grantHostSession(msg.sessionId, msg.fromClientId, client, msg.fromVerifiedPublicKeyHex)
+            activeHostSignalClientRef.current = client
+            activeHostRtcRef.current = hostRtc
+            const info = await window.easyRemoteNative?.getSystemInfo?.().catch(() => null)
+            if (info) {
+              const granted = info.screenRecordingStatus === 'granted'
+              screenRecordingGrantedRef.current = granted
+              setScreenRecordingGranted(granted)
+            }
+            upsertControlledSession({
+              sessionId: msg.sessionId,
+              fromClientId: msg.fromClientId,
+              fromName: msg.fromName,
+              mode: msg.mode || 'control',
+              sameAccount: isSameAccount,
+              startedAt: Date.now(),
+            })
+            void hostRtc.preacquireDisplayStream().catch(() => {})
+            client.send({
+              type: 'session:accept',
+              toClientId: msg.fromClientId,
+              sessionId: msg.sessionId,
+              ...(buildHostIdentityPayload(false) ? { hostIdentity: buildHostIdentityPayload(false) } : {}),
+            })
+            pushToast(
+              'info',
+              `已自动接受「${msg.fromName}」的${isSameAccount ? '同账号免确认' : '验证码'}远程连接`
+            )
+            return
+          }
+          // Browser runtime requires a user gesture for getDisplayMedia().
+          setIncomingRequest({
+            sessionId: msg.sessionId,
+            fromClientId: msg.fromClientId,
+            fromName: msg.fromName,
+            fromOs: msg.fromOs,
+            fromPublicKeyHex: msg.fromPublicKeyHex || msg.peerAuth?.publicKeyHex,
+          fromVerifiedPublicKeyHex: msg.fromVerifiedPublicKeyHex || '',
+            fromFingerprint: msg.fromFingerprint || msg.peerAuth?.fingerprint,
+            fromWorkspaceId: msg.fromWorkspaceId,
+            peerAuth: msg.peerAuth || null,
+            mode: msg.mode || 'control',
+            sameAccount: isSameAccount,
+            reason: 'web_gesture',
+          })
+          return
+        }
+
+        // Zero-Server Ed25519 Workspace Root CA / Pairwise Trusted Peer Verification
+        if (!isSameAccount && msg.peerAuth?.publicKeyHex && window.easyRemoteNative?.peerVerifyChallenge) {
+          const ver = await window.easyRemoteNative
+            .peerVerifyChallenge({
+              peerAuth: msg.peerAuth,
+              sessionId: msg.sessionId,
+              fromClientId: msg.fromClientId,
+              targetClientId: clientId,
+            })
+            .catch(() => null)
+
+          if (ver?.revoked) {
+            client.send({
+              type: 'session:reject',
+              toClientId: msg.fromClientId,
+              sessionId: msg.sessionId,
+              message: '该设备工作区证书已被吊销',
+            })
+            pushToast('warning', `已拦截已吊销设备「${msg.fromName}」的连接请求`)
+            void window.easyRemoteNative?.peerGetIdentity?.().then((res) => {
+              if (res?.ok && res.workspace) setWorkspaceCa(res.workspace)
+            })
+            return
+          }
+
+          if (ver?.ok && ver.trusted) {
+            if (ver.trustSource === 'workspace-ca') {
+              void window.easyRemoteNative?.peerGetIdentity?.().then((res) => {
+                if (res?.ok && res.workspace) setWorkspaceCa(res.workspace)
+              })
+            }
+            if (isElectronRuntime) {
+              ensureStunProbedLazily()
+              if (activeHostSessionIdRef.current && activeHostSessionIdRef.current !== msg.sessionId) {
+                teardownHostSession('takeover_handoff')
+              }
+              activeHostSessionIdRef.current = msg.sessionId
+              activeHostPeerIdRef.current = msg.fromClientId
+              grantHostSession(msg.sessionId, msg.fromClientId, client, msg.fromVerifiedPublicKeyHex)
+              activeHostSignalClientRef.current = client
+              activeHostRtcRef.current = hostRtc
+              const info = await window.easyRemoteNative?.getSystemInfo?.().catch(() => null)
+              if (info) {
+                const granted = info.screenRecordingStatus === 'granted'
+                screenRecordingGrantedRef.current = granted
+                setScreenRecordingGranted(granted)
+              }
+              upsertControlledSession({
+                sessionId: msg.sessionId,
+                fromClientId: msg.fromClientId,
+                fromName: msg.fromName,
+                mode: msg.mode || 'control',
+                sameAccount: false,
+                startedAt: Date.now(),
+              })
+              void hostRtc.preacquireDisplayStream().catch(() => {})
+              client.send({
+                type: 'session:accept',
+                toClientId: msg.fromClientId,
+                sessionId: msg.sessionId,
+                ...(buildHostIdentityPayload(false) ? { hostIdentity: buildHostIdentityPayload(false) } : {}),
+              })
+              pushToast(
+                'info',
+                `已通过 Ed25519 ${ver.trustSource === 'workspace-ca' ? '设备组证书' : '信任密钥'}自动接受「${msg.fromName}」的连接`
+              )
+              return
+            }
+          }
+        }
+
+        incomingHostSignalClientRef.current = client
+        incomingHostRtcRef.current = hostRtc
+        const fromFp = msg.fromFingerprint || msg.peerAuth?.fingerprint || ''
+        const fromPub = msg.fromPublicKeyHex || msg.peerAuth?.publicKeyHex || ''
+        setIncomingRequest({
+          sessionId: msg.sessionId,
+          fromClientId: msg.fromClientId,
+          fromName: msg.fromName,
+          fromOs: msg.fromOs,
+          fromPublicKeyHex: fromPub,
+          fromVerifiedPublicKeyHex: msg.fromVerifiedPublicKeyHex || '',
+          fromFingerprint: fromFp,
+          fromWorkspaceId: msg.fromWorkspaceId,
+          peerAuth: msg.peerAuth || null,
+          mode: msg.mode || 'control',
+          sameAccount: false,
+          verifyCode: computeVisualVerifyCode(
+            deviceIdentityRef.current?.fingerprint || deviceIdentityRef.current?.publicKeyHex || clientId,
+            fromFp || fromPub || msg.fromClientId
+          ),
+          isLanDirect: Boolean(msg.isLanDirect),
+          reason: msg.reason || 'confirmation',
+        })
+        return
+      }
+
+      if (msg.type === 'session:peer_reconnecting') {
+        const slot = msg.sessionId ? sessionPoolRef.current.get(msg.sessionId) : null
+        if (slot) {
+          slot.runtime.connectionState = 'disconnected'
+          slot.runtime.reconnectOverlay = {
+            active: true,
+            attempt: 1,
+            maxAttempts: 5,
+            message: msg.message || '对端网络波动，正在尝试 12 秒内无感重连...',
+          }
+          if (sessionPoolRef.current.activeSessionId === slot.sessionId) {
+            setConnectionState('disconnected')
+            setReconnectOverlay(slot.runtime.reconnectOverlay)
+            transitionSessionFsm(REMOTE_SESSION_STATES.RECONNECTING, { reason: 'peer_reconnecting' })
+          }
+        } else if (activeHostSessionIdRef.current === msg.sessionId) {
+          pushToast('info', msg.message || '主控端网络波动，等待 12 秒内恢复...')
+        }
+        return
+      }
+
+      if (msg.type === 'session:resume' && msg.sessionId && msg.fromClientId) {
+        if (
+          activeHostSessionIdRef.current === msg.sessionId &&
+          isGrantedHostPeer(msg.fromClientId, client, msg.sessionId)
+        ) {
+          activeHostPeerIdRef.current = msg.fromClientId
+          void hostRtc.preacquireDisplayStream().catch(() => {})
+          client.send({
+            type: 'session:accept',
+            toClientId: msg.fromClientId,
+            sessionId: msg.sessionId,
+            resumed: true,
+          })
+        }
+        return
+      }
+
+      if (typeof msg.type === 'string' && msg.type.startsWith('second_screen:')) {
+        await secondScreenHubHandlerRef.current?.(msg, client)
+        return
+      }
 
       if (msg.type === 'relay:channel' && msg.payload) {
         if (msg.payload.type === 'transport:switch_relay') {
+          if (!isGrantedHostPeer(msg.fromClientId, client)) return
           activeHostPeerIdRef.current = msg.fromClientId
           hostRtc.switchToRelay('host')
           return
         }
+        if (!isSessionCounterpart(msg.fromClientId, client)) return
         handleIncomingControl(msg.payload, msg.fromClientId)
         return
       }
@@ -3881,6 +4468,18 @@ export const AppProvider: React.FC<{
       }
 
       if (msg.type === 'webrtc:offer') {
+        if (!msg.sessionId || !isGrantedHostPeer(msg.fromClientId, client, msg.sessionId)) {
+          // Never answer an offer for a session this endpoint has not accepted (screen + input would be exposed).
+          client.send({
+            type: 'session:reject',
+            toClientId: msg.fromClientId,
+            sessionId: msg.sessionId,
+            message: '被控端未授权该会话，请重新发起连接',
+          })
+          return
+        }
+        // A re-offer from the granted controller restores the session: cancel any ICE-disconnect grace expiry.
+        if (hostGrantRef.current) hostGrantRef.current.expiresAt = 0
         try {
           if (activeHostSessionIdRef.current && msg.sessionId && activeHostSessionIdRef.current !== msg.sessionId) {
             teardownHostSession('takeover_handoff')
@@ -3954,6 +4553,7 @@ export const AppProvider: React.FC<{
       }
 
       if (msg.type === 'channel:event' && msg.payload) {
+        if (!isSessionCounterpart(msg.fromClientId, client) && !isHostRpcAuthorized(msg, client)) return
         if (msg.payload.type === 'term:output') {
           for (const fn of remoteTermListenersRef.current) {
             fn({ termId: msg.payload.termId, data: msg.payload.data })
@@ -4084,6 +4684,16 @@ export const AppProvider: React.FC<{
 
       // Handle incoming RPC requests when acting as host
       if (msg.type === 'channel:rpc' && msg.requestId) {
+        if (!isHostRpcAuthorized(msg, client)) {
+          client.send({
+            type: 'channel:rpc_response',
+            toClientId: msg.fromClientId,
+            requestId: msg.requestId,
+            ok: false,
+            error: '未授权：请先建立远程会话，或使用同账号 / 已配对设备访问',
+          })
+          return
+        }
         executeHostRpc(msg.action, msg.payload || {}, msg.fromClientId, (ok, dataOrErr) => {
           client.send({
             type: 'channel:rpc_response',
@@ -4152,26 +4762,37 @@ export const AppProvider: React.FC<{
       }
       rtcRef.current = null
       hostRtc.cleanup()
+      peerPool.dispose()
+      if (peerPoolRef.current === peerPool) peerPoolRef.current = null
+      controllerMsgHandlerRef.current = null
       client.disconnect()
     }
   }, [])
 
   // Update signaling URL or auth token when changed in settings
   useEffect(() => {
-    const accTok = settings.account?.loggedIn ? settings.account.token || '' : ''
+    // Credentials (hub token, account token, assist code) only go to the user's authority hub. A peer device's LAN
+    // hub or a direct-connect target never sees them (it could replay the account token against the cloud).
+    const authority = isAuthoritySignalingUrl(settings.signalingUrl, settings)
+    const accTok = authority && settings.account?.loggedIn ? settings.account.token || '' : ''
     const holdCloud =
       !isElectronRuntime &&
       isRemoteCloudUrl(settings.signalingUrl) &&
       !settings.account?.loggedIn &&
       !settings.signalingToken
-    const tokenForUrl =
-      settings.networkMode === 'self-hosted' || isRemoteCloudUrl(settings.signalingUrl)
-        ? settings.signalingToken || ''
-        : ''
+    const tokenForUrl = authority ? settings.signalingToken || '' : ''
+    signalingRef.current?.setCredentialPolicy({
+      accountToken: authority,
+      assistCode: authority || isLoopbackHubUrl(settings.signalingUrl),
+    })
     signalingRef.current?.setUrl(settings.signalingUrl, tokenForUrl, accTok, !holdCloud)
   }, [
     isElectronRuntime,
     settings.networkMode,
+    settings.cloudSignalingUrl,
+    settings.selfHostedSignalingUrl,
+    settings.directConnectSignalingUrl,
+    settings.backboneNodes,
     settings.signalingUrl,
     settings.signalingToken,
     settings.account?.loggedIn,
@@ -4180,22 +4801,29 @@ export const AppProvider: React.FC<{
 
   // Secondary Passive Local Loopback Listener: keeps local 9446 host reachable for LAN/Tailscale callers
   // even while the primary signaling channel stays connected to Cloud ECS or Cloudflare Edge.
+  const lanHostIpsKey = (lanHostStatus?.lanIps || []).join(',')
   useEffect(() => {
-    if (!isElectronRuntime || standaloneDesktop || !lanHostStatus?.running || !lanHostStatus.port) {
+    if (!configLoaded || !isElectronRuntime || standaloneDesktop || !lanHostStatus?.running || !lanHostStatus.port) {
       return
     }
-    const port = lanHostStatus.port
+    const port = Number(lanHostStatus.port || 9446)
     const primaryUrl = String(settings.signalingUrl || '').trim()
-    const localHostUrls = new Set<string>([
-      `ws://127.0.0.1:${port}`,
-      `ws://localhost:${port}`,
-      ...(lanHostStatus.lanIps || []).map((ip) => `ws://${ip}:${port}`),
-    ])
-    if (localHostUrls.has(primaryUrl)) {
+    const localHostnames = new Set<string>(['127.0.0.1', 'localhost', '::1', ...(lanHostStatus.lanIps || [])])
+    let primaryPointsHere = false
+    try {
+      const u = new URL(primaryUrl)
+      const uPort = Number(u.port || (u.protocol === 'wss:' ? 443 : 9446))
+      primaryPointsHere = localHostnames.has(u.hostname) && uPort === port
+    } catch {
+      primaryPointsHere = false
+    }
+    if (primaryPointsHere) {
       return
     }
 
     const lanClient = new SignalingClient(`ws://127.0.0.1:${port}`, '', '')
+    // Own LAN hub: it verifies inbound assist codes for us, but cannot verify (and must not hold) the account token.
+    lanClient.setCredentialPolicy({ accountToken: false, assistCode: true })
     const lanHostRtc = new WebRTCSessionManager(lanClient)
     if (preferredStunUrlsRef.current.length > 0) {
       lanHostRtc.setPreferredStunServers(preferredStunUrlsRef.current)
@@ -4234,26 +4862,36 @@ export const AppProvider: React.FC<{
     if (localRegisterPayloadRef.current) {
       lanClient.setRegisterPayload(localRegisterPayloadRef.current as any)
     }
+    lanClient.setLowPowerMode(appLowPowerRef.current)
     localLanLoopbackClientRef.current = lanClient
 
+    const makeLanHostIdentity = (trustedByHost = false) => {
+      const id = deviceIdentityRef.current
+      if (!id?.publicKeyHex) return undefined
+      const localDev = devicesRef.current.find((d) => d.isLocal) ?? devicesRef.current[0]
+      const ws = workspaceCaRef.current
+      return {
+        publicKeyHex: id.publicKeyHex,
+        fingerprint: id.fingerprint || '',
+        name: localDev?.name || 'Polaris Peer',
+        os: localDev?.os || 'macos',
+        workspaceId: ws?.configured ? ws.workspaceId || '' : '',
+        directEndpoints: directEndpointsRef.current || [],
+        trustedByHost,
+      }
+    }
+
     const unsubLanMsg = lanClient.onMessage(async (msg) => {
+      if (typeof msg.type === 'string' && msg.type.startsWith('second_screen:')) {
+        await secondScreenHubHandlerRef.current?.(msg, lanClient)
+        return
+      }
       if (msg.type === 'session:incoming') {
-        const curSettings = settingsRef.current
-        const localAccountId = curSettings.account?.loggedIn ? curSettings.account.accountId : ''
-        const isSameAccount = Boolean(
-          msg.sameAccount || (localAccountId && msg.fromAccountId && localAccountId === msg.fromAccountId)
-        )
-        if (isSameAccount && !curSettings.allowSameAccountControl) {
-          lanClient.send({
-            type: 'session:reject',
-            toClientId: msg.fromClientId,
-            sessionId: msg.sessionId,
-            message: '被控端已关闭「允许同账号免确认控制本设备」',
-          })
-          return
-        }
-        let verifiedAuto = Boolean(msg.autoAccept && (!isSameAccount || curSettings.allowSameAccountControl))
-        if (!verifiedAuto && !isSameAccount && msg.peerAuth?.publicKeyHex && window.easyRemoteNative?.peerVerifyChallenge) {
+        // The LAN hub cannot verify accounts: ignore its sameAccount / autoAccept / fromAccountId claims entirely.
+        // Auto-accept only after this device verifies the peer's Ed25519 trust locally; otherwise ask the user.
+        const isSameAccount = false
+        let verifiedAuto = false
+        if (msg.peerAuth?.publicKeyHex && window.easyRemoteNative?.peerVerifyChallenge) {
           const ver = await window.easyRemoteNative
             .peerVerifyChallenge({
               peerAuth: msg.peerAuth,
@@ -4274,6 +4912,7 @@ export const AppProvider: React.FC<{
           }
           activeHostSessionIdRef.current = msg.sessionId
           activeHostPeerIdRef.current = msg.fromClientId
+          grantHostSession(msg.sessionId, msg.fromClientId, lanClient, msg.fromVerifiedPublicKeyHex)
           activeHostSignalClientRef.current = lanClient
           activeHostRtcRef.current = lanHostRtc
           const info = await window.easyRemoteNative?.getSystemInfo?.().catch(() => null)
@@ -4294,7 +4933,12 @@ export const AppProvider: React.FC<{
             ...prev.filter((s) => s.sessionId !== msg.sessionId),
           ])
           void lanHostRtc.preacquireDisplayStream().catch(() => {})
-          lanClient.send({ type: 'session:accept', toClientId: msg.fromClientId, sessionId: msg.sessionId })
+          lanClient.send({
+            type: 'session:accept',
+            toClientId: msg.fromClientId,
+            sessionId: msg.sessionId,
+            ...(makeLanHostIdentity(false) ? { hostIdentity: makeLanHostIdentity(false) } : {}),
+          })
           pushToast('info', `已接受「${msg.fromName}」的局域网直连控制`)
           return
         }
@@ -4308,6 +4952,7 @@ export const AppProvider: React.FC<{
           fromName: msg.fromName || '局域网设备',
           fromOs: msg.fromOs || 'macos',
           fromPublicKeyHex: fromPub,
+          fromVerifiedPublicKeyHex: msg.fromVerifiedPublicKeyHex || '',
           fromFingerprint: fromFp,
           fromWorkspaceId: msg.fromWorkspaceId,
           peerAuth: msg.peerAuth || null,
@@ -4323,7 +4968,10 @@ export const AppProvider: React.FC<{
         return
       }
       if (msg.type === 'session:resume' && msg.sessionId && msg.fromClientId) {
-        if (activeHostSessionIdRef.current === msg.sessionId) {
+        if (
+          activeHostSessionIdRef.current === msg.sessionId &&
+          isGrantedHostPeer(msg.fromClientId, lanClient, msg.sessionId)
+        ) {
           activeHostPeerIdRef.current = msg.fromClientId
           activeHostSignalClientRef.current = lanClient
           activeHostRtcRef.current = lanHostRtc
@@ -4338,10 +4986,21 @@ export const AppProvider: React.FC<{
         return
       }
       if (msg.type === 'session:control_mode') {
+        if (!isGrantedHostPeer(msg.fromClientId, lanClient)) return
         hostControlHandlerRef.current?.({ type: 'session:control_mode', mode: msg.mode }, msg.fromClientId)
         return
       }
       if (msg.type === 'webrtc:offer') {
+        if (!msg.sessionId || !isGrantedHostPeer(msg.fromClientId, lanClient, msg.sessionId)) {
+          lanClient.send({
+            type: 'session:reject',
+            toClientId: msg.fromClientId,
+            sessionId: msg.sessionId,
+            message: '被控端未授权该会话，请重新发起连接',
+          })
+          return
+        }
+        if (hostGrantRef.current) hostGrantRef.current.expiresAt = 0
         if (activeHostSessionIdRef.current && msg.sessionId && activeHostSessionIdRef.current !== msg.sessionId) {
           teardownHostSessionRef.current?.('takeover_handoff')
         }
@@ -4375,7 +5034,11 @@ export const AppProvider: React.FC<{
         await lanHostRtc.handleIceCandidate(msg.candidate, msg.sessionId)
         return
       }
-      if (msg.type === 'session:close' && activeHostSessionIdRef.current === msg.sessionId) {
+      if (
+        msg.type === 'session:close' &&
+        activeHostSessionIdRef.current === msg.sessionId &&
+        isGrantedHostPeer(msg.fromClientId, lanClient)
+      ) {
         const reason = msg.reason === 'peer_disconnect' ? 'peer_disconnect' : 'remote_close'
         teardownHostSessionRef.current?.(reason, {
           lockHost: Boolean(msg.lockHost),
@@ -4387,12 +5050,45 @@ export const AppProvider: React.FC<{
         )
         return
       }
+      if (msg.type === 'relay:channel' && msg.payload) {
+        if (msg.payload.type === 'transport:switch_relay') {
+          if (!isGrantedHostPeer(msg.fromClientId, lanClient)) return
+          activeHostPeerIdRef.current = msg.fromClientId
+          activeHostSignalClientRef.current = lanClient
+          activeHostRtcRef.current = lanHostRtc
+          lanHostRtc.switchToRelay('host')
+          return
+        }
+        if (!isGrantedHostPeer(msg.fromClientId, lanClient) && !isHostRpcAuthorized(msg, lanClient)) return
+        hostControlHandlerRef.current?.(msg.payload, msg.fromClientId)
+        return
+      }
       if (msg.type === 'channel:event' && msg.payload) {
+        if (!isGrantedHostPeer(msg.fromClientId, lanClient) && !isHostRpcAuthorized(msg, lanClient)) return
         hostControlHandlerRef.current?.(msg.payload, msg.fromClientId)
         return
       }
       if (msg.type === 'channel:rpc' && msg.requestId) {
+        if (!isHostRpcAuthorized(msg, lanClient)) {
+          lanClient.send({
+            type: 'channel:rpc_response',
+            toClientId: msg.fromClientId,
+            requestId: msg.requestId,
+            ok: false,
+            error: String(msg.action || '').startsWith('plugin:')
+              ? 'NEED_PEER_TRUST: 该局域网节点尚未完成双向信任授权'
+              : '未授权：请先建立局域网会话，或使用已配对设备访问',
+          })
+          return
+        }
         hostRpcExecutorRef.current?.(msg.action, msg.payload || {}, msg.fromClientId, (ok, dataOrErr) => {
+          if (
+            ok &&
+            msg.action === RPC_ACTIONS.PLUGIN_SESSION_START &&
+            dataOrErr?.session?.sessionId
+          ) {
+            pluginSessionSignalMapRef.current.set(String(dataOrErr.session.sessionId), lanClient)
+          }
           lanClient.send({
             type: 'channel:rpc_response',
             toClientId: msg.fromClientId,
@@ -4412,7 +5108,7 @@ export const AppProvider: React.FC<{
       lanHostRtc.cleanup()
       lanClient.disconnect()
     }
-  }, [clientId, isElectronRuntime, lanHostStatus?.running, lanHostStatus?.port, lanHostStatus?.lanIps, pushToast, settings.signalingUrl, standaloneDesktop])
+  }, [clientId, configLoaded, isElectronRuntime, lanHostStatus?.running, lanHostStatus?.port, lanHostIpsKey, pushToast, settings.signalingUrl, standaloneDesktop])
 
   // Register/refresh local peer metadata whenever system info or assist toggle updates
   useEffect(() => {
@@ -4455,6 +5151,7 @@ export const AppProvider: React.FC<{
     localRegisterPayloadRef.current = regPayload
     signalingRef.current?.setRegisterPayload(regPayload as any)
     localLanLoopbackClientRef.current?.setRegisterPayload(regPayload as any)
+    peerPoolRef.current?.setRegisterPayload(regPayload as any)
     if (isElectronRuntime) {
       window.easyRemoteNative?.lanUpdateMetadata?.({
         deviceName: regPayload.name,
@@ -4481,76 +5178,316 @@ export const AppProvider: React.FC<{
     workspaceCa?.workspaceId,
   ])
 
-  // Merge same-account, same-Workspace-CA, and pairwise-trusted live peers into Device List
+  // Merge all 4 discovery sources (Primary signaling livePeers + LAN AirDrop + Tailscale + Ed25519 trusted/CA)
   const devices = useMemo<Device[]>(() => {
     const localAccountId = settings.account?.loggedIn ? settings.account.accountId : ''
     const localWorkspaceId = workspaceCa?.configured ? workspaceCa.workspaceId : ''
+    const selfPubLower = String(deviceIdentity?.publicKeyHex || '').trim().toLowerCase()
+    const selfFp = String(deviceIdentity?.fingerprint || '').trim()
+    const primaryUrlStr = String(settings.signalingUrl || '')
+    const isPrimaryLan = /^wss?:\/\/(localhost|127\.0\.0\.1|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(
+      primaryUrlStr
+    )
     const revokedSet = new Set<string>(
       Array.isArray(workspaceCa?.crl?.payload?.revokedPublicKeys)
         ? workspaceCa.crl.payload.revokedPublicKeys.map((k: string) => String(k || '').toLowerCase())
         : []
     )
-    const trustedPubSet = new Set<string>(trustedPeers.map((t) => t.publicKeyHex.toLowerCase()))
-    const remoteLiveDevices: Device[] = livePeers
+    const trustedByPub = new Map<string, TrustedPeerRecord>()
+    for (const t of trustedPeers) {
+      if (t?.publicKeyHex) trustedByPub.set(t.publicKeyHex.toLowerCase(), t)
+    }
+    const endpointsByPub = new Map<string, KnownPeerEndpointRecord>()
+    for (const r of knownPeerEndpoints) {
+      if (r?.publicKeyHex) endpointsByPub.set(r.publicKeyHex.toLowerCase(), r)
+    }
+    const poolHostByWsUrl = new Map<string, { hostClientId?: string; rttMs?: number }>()
+    for (const entry of peerPoolEntries) {
+      if (entry.wsUrl) {
+        poolHostByWsUrl.set(normalizeDirectWsUrl(entry.wsUrl), {
+          hostClientId: entry.hostClientId,
+          rttMs: entry.rttMs,
+        })
+      }
+    }
+
+    const mergedDevices: Device[] = livePeers
       .filter((p) => {
-        if (p.clientId === clientId) return false
+        if (!p || p.clientId === clientId) return false
         const pk = String(p.publicKeyHex || '').toLowerCase()
+        if (pk && selfPubLower && pk === selfPubLower) return false
         if (pk && revokedSet.has(pk)) return false
         const sameAcc = Boolean(localAccountId && p.accountId === localAccountId)
         const sameWs = Boolean(localWorkspaceId && p.workspaceId === localWorkspaceId)
-        const trustedPair = Boolean(pk && trustedPubSet.has(pk))
-        return sameAcc || sameWs || trustedPair
+        const trustedPair = Boolean(pk && trustedByPub.has(pk))
+        return sameAcc || sameWs || trustedPair || isPrimaryLan
       })
-      .map((p) => ({
-        id: `live-${p.clientId}`,
-        clientId: p.clientId,
-        isLivePeer: true,
-        accountId: p.accountId,
-        isSameAccount: Boolean(localAccountId && p.accountId === localAccountId),
-        allowSameAccountControl: p.allowSameAccountControl !== false,
-        macAddress: p.macAddress || undefined,
-        publicKeyHex: p.publicKeyHex || undefined,
-        fingerprint: p.fingerprint || undefined,
-        workspaceId: p.workspaceId || undefined,
-        runtime: p.runtime,
-        capabilities: {
-          screenCapture: Boolean(p.capabilities?.screenCapture ?? true),
-          inputInjection: Boolean(p.capabilities?.inputInjection),
-          realFs: Boolean(p.capabilities?.realFs),
-          realTerminal: Boolean(p.capabilities?.realTerminal),
-          realPortForward: Boolean(p.capabilities?.realPortForward),
-        },
-        codeId: p.codeId,
-        name: p.name,
-        os: p.os || 'macos',
-        category: 'mine',
-        status: p.status || 'online',
-        controlledBy: p.controlledBy || undefined,
-        controlledByClientId: p.controlledByClientId || undefined,
-        wallpaper:
-          p.runtime === 'electron'
-            ? 'linear-gradient(135deg, #06283D 0%, #0B66DD 52%, #0EFFAF 100%)'
-            : 'linear-gradient(135deg, #172554 0%, #3A7BFC 65%, #38BDF8 100%)',
-        specs: {
-          cpu: p.specs?.cpu || '实时在线节点',
-          gpu: p.specs?.gpu || (p.runtime === 'electron' ? '硬件加速采集' : '浏览器媒体采集'),
-          memory: p.specs?.memory || '实时状态',
-          networkCard: p.specs?.networkCard || 'WebSocket + WebRTC',
-          osVersion: p.specs?.osVersion || (p.runtime === 'electron' ? 'Electron Desktop' : 'Web Browser'),
-        },
-        monitors:
-          p.monitors && p.monitors.length > 0
-            ? p.monitors
-            : [{ id: 'm1', name: '实时捕获屏', resolution: '1920×1080', refreshRate: 60, isPrimary: true }],
-        quickApps: [],
-        latencyMs: signalingRttMsRef.current || 8,
-        ip: p.ip || '127.0.0.1',
-      }))
+      .map((p) => {
+        const pk = String(p.publicKeyHex || '').toLowerCase()
+        const isTrusted = Boolean(pk && trustedByPub.has(pk))
+        const firstEp =
+          Array.isArray(p.directEndpoints) && p.directEndpoints.length > 0
+            ? String(p.directEndpoints[0]?.wsUrl || '')
+            : undefined
+        return {
+          id: `live-${p.clientId}`,
+          clientId: p.clientId,
+          isLivePeer: true,
+          accountId: p.accountId,
+          isSameAccount: Boolean(localAccountId && p.accountId === localAccountId),
+          allowSameAccountControl: p.allowSameAccountControl !== false,
+          macAddress: p.macAddress || undefined,
+          publicKeyHex: p.publicKeyHex || undefined,
+          fingerprint: p.fingerprint || undefined,
+          workspaceId: p.workspaceId || undefined,
+          transportBadge: isPrimaryLan ? ('lan' as const) : ('cloud' as const),
+          availableRoutes: [isPrimaryLan ? ('lan' as const) : ('cloud' as const)],
+          ...(firstEp ? { directWsUrl: firstEp } : {}),
+          ...(isTrusted ? { isTrustedPeer: true, trustSource: '双向永久信任' } : {}),
+          runtime: p.runtime,
+          capabilities: {
+            screenCapture: Boolean(p.capabilities?.screenCapture ?? true),
+            inputInjection: Boolean(p.capabilities?.inputInjection),
+            realFs: Boolean(p.capabilities?.realFs),
+            realTerminal: Boolean(p.capabilities?.realTerminal),
+            realPortForward: Boolean(p.capabilities?.realPortForward),
+          },
+          codeId: p.codeId,
+          name: p.name,
+          os: p.os || 'macos',
+          category: 'mine',
+          status: p.status || 'online',
+          controlledBy: p.controlledBy || undefined,
+          controlledByClientId: p.controlledByClientId || undefined,
+          wallpaper:
+            p.runtime === 'electron'
+              ? 'linear-gradient(135deg, #06283D 0%, #0B66DD 52%, #0EFFAF 100%)'
+              : 'linear-gradient(135deg, #172554 0%, #3A7BFC 65%, #38BDF8 100%)',
+          specs: {
+            cpu: p.specs?.cpu || '实时在线节点',
+            gpu: p.specs?.gpu || (p.runtime === 'electron' ? '硬件加速采集' : '浏览器媒体采集'),
+            memory: p.specs?.memory || '实时状态',
+            networkCard: p.specs?.networkCard || 'WebSocket + WebRTC',
+            osVersion: p.specs?.osVersion || (p.runtime === 'electron' ? 'Electron Desktop' : 'Web Browser'),
+          },
+          monitors:
+            p.monitors && p.monitors.length > 0
+              ? p.monitors
+              : [{ id: 'm1', name: '实时捕获屏', resolution: '1920×1080', refreshRate: 60, isPrimary: true }],
+          quickApps: [],
+          latencyMs: signalingRttMsRef.current || 8,
+          ip: p.ip || '127.0.0.1',
+        }
+      })
+
+    const findMatchingDevice = (hint: {
+      publicKeyHex?: string
+      fingerprint?: string
+      ip?: string
+      name?: string
+    }) => {
+      const pk = String(hint.publicKeyHex || '').trim().toLowerCase()
+      const fp = String(hint.fingerprint || '').trim()
+      const ip = String(hint.ip || '').trim()
+      const nm = String(hint.name || '').trim().toLowerCase()
+      return mergedDevices.find(
+        (d) =>
+          (pk && String(d.publicKeyHex || '').toLowerCase() === pk) ||
+          (fp && d.fingerprint === fp) ||
+          (ip && d.ip === ip) ||
+          (nm && d.name.toLowerCase() === nm)
+      )
+    }
+
+    const addRoute = (d: Device, r: 'lan' | 'tailscale' | 'cloud') => {
+      const cur = Array.isArray(d.availableRoutes) ? d.availableRoutes : []
+      if (!cur.includes(r)) d.availableRoutes = [...cur, r]
+    }
+
+    // 2. Merge LAN AirDrop Peers (UDP 9447 / LocalLanHost :9446)
+    if (isElectronRuntime && settings.lanDiscoveryEnabled !== false) {
+      for (const lp of lanPeers) {
+        const lpk = String(lp.publicKeyHex || '').toLowerCase()
+        if (lpk && revokedSet.has(lpk)) continue
+        if (lpk && selfPubLower && lpk === selfPubLower) continue
+        if (lp.fingerprint && selfFp && lp.fingerprint === selfFp) continue
+        const wsNorm = normalizeDirectWsUrl(lp.wsUrl)
+        const poolInfo = poolHostByWsUrl.get(wsNorm)
+        const trustedRec = lpk ? trustedByPub.get(lpk) : undefined
+        const existing = findMatchingDevice({
+          publicKeyHex: lpk,
+          fingerprint: lp.fingerprint,
+          ip: lp.host,
+          name: lp.deviceName || lp.hostname,
+        })
+        if (existing) {
+          addRoute(existing, 'lan')
+          existing.isLanDirect = true
+          existing.directWsUrl = lp.wsUrl
+          existing.transportBadge = 'lan'
+          if (lp.rttMs > 0 && (!existing.latencyMs || lp.rttMs < existing.latencyMs)) {
+            existing.latencyMs = lp.rttMs
+          }
+          if (!existing.clientId && poolInfo?.hostClientId) existing.clientId = poolInfo.hostClientId
+          if (trustedRec) {
+            existing.isTrustedPeer = true
+            existing.trustSource = existing.trustSource || '双向永久信任'
+          }
+          continue
+        }
+        mergedDevices.push({
+          id: `lan-${lp.host}:${lp.port}`,
+          clientId: poolInfo?.hostClientId,
+          codeId: '',
+          name: lp.deviceName || lp.hostname || lp.host,
+          os: lp.os || 'macos',
+          category: 'mine',
+          isLivePeer: false,
+          isLanDirect: true,
+          allowSameAccountControl: true,
+          isSameAccount: Boolean(lp.sameAccountMatch),
+          publicKeyHex: lpk || undefined,
+          fingerprint: lp.fingerprint || undefined,
+          workspaceId: lp.workspaceId || undefined,
+          transportBadge: 'lan',
+          availableRoutes: ['lan'],
+          directWsUrl: lp.wsUrl,
+          ...(trustedRec ? { isTrustedPeer: true, trustSource: '隔空双向信任' } : {}),
+          runtime: 'electron',
+          capabilities: {
+            screenCapture: true,
+            inputInjection: true,
+            realFs: true,
+            realTerminal: true,
+            realPortForward: true,
+          },
+          status: 'online',
+          wallpaper: 'linear-gradient(135deg, #06283D 0%, #0B66DD 52%, #0EFFAF 100%)',
+          specs: {
+            cpu: '局域网隔空直连设备',
+            gpu: 'UDP 9447 低延迟直连',
+            memory: trustedRec ? 'Ed25519 双向免密' : '首次连接需对端确认',
+            networkCard: `${lp.host}:${lp.port}`,
+            osVersion: lp.os || 'LAN Peer',
+          },
+          monitors: [{ id: 'm-lan-1', name: '主屏幕 (局域网直连)', resolution: '自动协商', refreshRate: 60, isPrimary: true }],
+          quickApps: [],
+          latencyMs: lp.rttMs || 1,
+          ip: lp.host,
+        })
+      }
+    }
+
+    // 3. Merge Tailscale Mesh Peers
+    if (isElectronRuntime && settings.tailscaleSyncToList !== false && tailscaleStatus?.running) {
+      for (const p of tailscaleStatus.peers) {
+        if (!p.online) continue
+        if (p.ipv4 && p.ipv4 === tailscaleStatus.self?.ipv4) continue
+        if (!p.polarisReachable && !p.wsUrl) continue
+        const pName = p.polarisName || p.hostName
+        const wsNorm = p.wsUrl ? normalizeDirectWsUrl(p.wsUrl) : ''
+        const poolInfo = wsNorm ? poolHostByWsUrl.get(wsNorm) : undefined
+        const existing = findMatchingDevice({ ip: p.ipv4, name: pName })
+        if (existing) {
+          addRoute(existing, 'tailscale')
+          if (!existing.directWsUrl && p.wsUrl) {
+            existing.directWsUrl = p.wsUrl
+            existing.transportBadge = existing.transportBadge || 'tailscale'
+          }
+          if (!existing.clientId && poolInfo?.hostClientId) existing.clientId = poolInfo.hostClientId
+          continue
+        }
+        mergedDevices.push({
+          id: `ts-${p.id}`,
+          clientId: poolInfo?.hostClientId,
+          codeId: '',
+          name: pName,
+          os: (p.os?.toLowerCase().includes('win') ? 'windows' : p.os?.toLowerCase().includes('linux') ? 'linux' : 'macos') as DeviceOS,
+          category: 'mine',
+          isLivePeer: false,
+          allowSameAccountControl: true,
+          transportBadge: 'tailscale',
+          availableRoutes: ['tailscale'],
+          directWsUrl: p.wsUrl,
+          runtime: 'electron',
+          capabilities: {
+            screenCapture: true,
+            inputInjection: true,
+            realFs: true,
+            realTerminal: true,
+            realPortForward: true,
+          },
+          status: 'online',
+          wallpaper: 'linear-gradient(135deg, #0D2F4F 0%, #106EBE 55%, #16A085 100%)',
+          specs: {
+            cpu: 'Tailscale 组网对端',
+            gpu: p.curAddr ? `WireGuard 直连 (${p.curAddr})` : `DERP(${p.relay || 'relay'})`,
+            memory: 'P2P 加密直连',
+            networkCard: p.dnsName || p.ipv4 || 'Tailnet',
+            osVersion: p.os || 'Tailnet Peer',
+          },
+          monitors: [{ id: 'm-ts-1', name: '主屏幕 (Tailscale)', resolution: '自动协商', refreshRate: 60, isPrimary: true }],
+          quickApps: [],
+          latencyMs: p.polarisRttMs || (p.curAddr ? 15 : 42),
+          ip: p.ipv4 || p.dnsName || '100.64.0.1',
+        })
+      }
+    }
+
+    // 4. Ensure all Ed25519 bidirectional trusted / Root-CA devices remain visible even when offline/cross-network
+    const trustedBookDevices: Device[] = []
+    if (isElectronRuntime) {
+      for (const tp of trustedPeers) {
+        const pk = String(tp.publicKeyHex || '').toLowerCase()
+        if (!pk || revokedSet.has(pk) || (selfPubLower && pk === selfPubLower)) continue
+        const existing = findMatchingDevice({ publicKeyHex: pk, name: tp.name })
+        if (existing) {
+          existing.isTrustedPeer = true
+          existing.trustSource = existing.trustSource || '双向永久信任'
+          continue
+        }
+        const epRec = endpointsByPub.get(pk)
+        const cachedWs =
+          Array.isArray(epRec?.endpoints) && epRec.endpoints.length > 0
+            ? String(epRec.endpoints[0]?.wsUrl || '')
+            : undefined
+        const poolInfo = cachedWs ? poolHostByWsUrl.get(normalizeDirectWsUrl(cachedWs)) : undefined
+        trustedBookDevices.push({
+          id: `trusted-${pk.slice(0, 12)}`,
+          clientId: poolInfo?.hostClientId || epRec?.clientId || undefined,
+          codeId: '',
+          name: tp.name || epRec?.name || `信任设备 ${pk.slice(0, 6)}`,
+          os: (tp.os === 'windows' || tp.os === 'linux' ? tp.os : 'macos') as DeviceOS,
+          category: 'mine',
+          isLivePeer: false,
+          isTrustedPeer: true,
+          trustSource: '已双向信任',
+          publicKeyHex: pk,
+          fingerprint: epRec?.fingerprint,
+          workspaceId: epRec?.workspaceId,
+          ...(cachedWs ? { directWsUrl: cachedWs, transportBadge: 'lan' as const } : {}),
+          runtime: 'electron',
+          status: cachedWs ? 'online' : 'offline',
+          wallpaper: 'linear-gradient(135deg, #1E272E 0%, #34495E 60%, #485460 100%)',
+          specs: {
+            cpu: 'Ed25519 双向永久信任设备',
+            gpu: cachedWs ? `记忆端点 ${cachedWs}` : '待上线自动重连',
+            memory: '免密直连地址簿',
+            networkCard: cachedWs || '-',
+            osVersion: tp.os || 'Trusted Peer',
+          },
+          monitors: [{ id: 'm-trust-1', name: '主显示器', resolution: '自动协商', refreshRate: 60, isPrimary: true }],
+          quickApps: [],
+          latencyMs: 0,
+          ip: (epRec?.endpoints?.[0]?.host as string) || '-',
+        })
+      }
+    }
 
     const onlineIds = new Set(livePeers.map((p) => p.clientId))
     const offlineHistoryDevices: Device[] = localAccountId
       ? offlineBoundPeers
-          .filter((p) => p.clientId !== clientId && !onlineIds.has(p.clientId))
+          .filter((p) => p.clientId !== clientId && !onlineIds.has(p.clientId) && !findMatchingDevice({ publicKeyHex: p.publicKeyHex, ip: p.ip, name: p.name }))
           .map((p) => ({
             id: `offline-${p.clientId}`,
             clientId: p.clientId,
@@ -4583,66 +5520,30 @@ export const AppProvider: React.FC<{
           }))
       : []
 
-    const liveIdsOrNames = new Set(
-      remoteLiveDevices.flatMap((d) => [d.name.toLowerCase(), d.ip].filter(Boolean))
-    )
-    const tailscaleSyncDevices: Device[] =
-      isElectronRuntime && settings.tailscaleSyncToList !== false && tailscaleStatus?.running
-        ? tailscaleStatus.peers
-            .filter((p) => {
-              if (!p.online) return false
-              if (p.ipv4 && p.ipv4 === tailscaleStatus.self?.ipv4) return false
-              if (!p.polarisReachable && !p.wsUrl) return false
-              const pName = String(p.polarisName || p.hostName || '').toLowerCase()
-              return !liveIdsOrNames.has(pName) && (!p.ipv4 || !liveIdsOrNames.has(p.ipv4))
-            })
-            .map((p) => ({
-              id: `ts-${p.id}`,
-              codeId: '',
-              name: p.polarisName || p.hostName,
-              os: (p.os?.toLowerCase().includes('win') ? 'windows' : p.os?.toLowerCase().includes('linux') ? 'linux' : 'macos') as DeviceOS,
-              category: 'mine' as const,
-              isLivePeer: false,
-              allowSameAccountControl: true,
-              transportBadge: 'tailscale' as const,
-              directWsUrl: p.wsUrl,
-              runtime: 'electron' as const,
-              capabilities: {
-                screenCapture: true,
-                inputInjection: true,
-                realFs: true,
-                realTerminal: true,
-                realPortForward: true,
-              },
-              status: 'online' as const,
-              wallpaper: 'linear-gradient(135deg, #0D2F4F 0%, #106EBE 55%, #16A085 100%)',
-              specs: {
-                cpu: 'Tailscale 组网对端',
-                gpu: p.curAddr ? `WireGuard 直连 (${p.curAddr})` : `DERP(${p.relay || 'relay'})`,
-                memory: 'P2P 加密直连',
-                networkCard: p.dnsName || p.ipv4 || 'Tailnet',
-                osVersion: p.os || 'Tailnet Peer',
-              },
-              monitors: [{ id: 'm-ts-1', name: '主屏幕 (Tailscale)', resolution: '自动协商', refreshRate: 60, isPrimary: true }],
-              quickApps: [],
-              latencyMs: p.polarisRttMs || (p.curAddr ? 15 : 42),
-              ip: p.ipv4 || p.dnsName || '100.64.0.1',
-            }))
-        : []
-
     return isElectronRuntime
-      ? [...remoteLiveDevices, ...tailscaleSyncDevices, ...staticDevices, ...offlineHistoryDevices]
-      : [...remoteLiveDevices, ...offlineHistoryDevices]
+      ? [...mergedDevices, ...trustedBookDevices, ...staticDevices, ...offlineHistoryDevices]
+      : [...mergedDevices, ...offlineHistoryDevices]
   }, [
     clientId,
+    deviceIdentity?.fingerprint,
+    deviceIdentity?.publicKeyHex,
     isElectronRuntime,
+    knownPeerEndpoints,
+    lanPeers,
     livePeers,
     offlineBoundPeers,
+    peerPoolEntries,
     settings.account?.accountId,
     settings.account?.loggedIn,
+    settings.lanDiscoveryEnabled,
+    settings.signalingUrl,
     settings.tailscaleSyncToList,
     staticDevices,
     tailscaleStatus,
+    trustedPeers,
+    workspaceCa?.configured,
+    workspaceCa?.crl,
+    workspaceCa?.workspaceId,
   ])
 
   useEffect(() => {
@@ -4828,6 +5729,7 @@ export const AppProvider: React.FC<{
           }
           activeHostSessionIdRef.current = req.sessionId
           activeHostPeerIdRef.current = req.fromClientId
+          grantHostSession(req.sessionId, req.fromClientId, client || null, req.fromVerifiedPublicKeyHex)
           if (client) activeHostSignalClientRef.current = client
           if (hostRtcTarget) activeHostRtcRef.current = hostRtcTarget
           upsertControlledSession({
@@ -4838,10 +5740,24 @@ export const AppProvider: React.FC<{
             sameAccount: Boolean(req.sameAccount),
             startedAt: Date.now(),
           })
+          const idSum = deviceIdentityRef.current
+          const localDevSum = devicesRef.current.find((d) => d.isLocal) ?? devicesRef.current[0]
+          const hostIdentity = idSum?.publicKeyHex
+            ? {
+                publicKeyHex: idSum.publicKeyHex,
+                fingerprint: idSum.fingerprint || '',
+                name: localDevSum?.name || 'Polaris Peer',
+                os: localDevSum?.os || 'macos',
+                workspaceId: workspaceCaRef.current?.configured ? workspaceCaRef.current.workspaceId || '' : '',
+                directEndpoints: directEndpointsRef.current || [],
+                trustedByHost: Boolean(opts?.trustPeer),
+              }
+            : undefined
           client?.send({
             type: 'session:accept',
             toClientId: req.fromClientId,
             sessionId: req.sessionId,
+            ...(hostIdentity ? { hostIdentity } : {}),
           })
           pushToast('success', `已同意「${req.fromName}」的远程连接并开始共享屏幕`)
         } catch (err: any) {
@@ -5066,10 +5982,60 @@ export const AppProvider: React.FC<{
           }
         }
       }
-      if (!signalingRef.current) throw new Error('信令客户端未就绪')
-      return signalingRef.current.requestRpc<T>(toClientId, action, payload)
+      const matchedSlot = sessionPoolRef.current.list().find((s) => s.session.remoteClientId === toClientId)
+      const pooledClient = peerPoolRef.current?.getClientForRemotePeer(toClientId)
+      const sigClient =
+        matchedSlot?.runtime.signalClient ||
+        (pooledClient?.connected ? pooledClient : null) ||
+        signalingRef.current
+      if (!sigClient) throw new Error('信令客户端未就绪')
+      return sigClient.requestRpc<T>(toClientId, action, payload)
     },
     []
+  )
+
+  const requestDeviceRpc = useCallback(
+    async <T = any,>(device: Device, action: string, payload: Record<string, any> = {}): Promise<T> => {
+      if (device.isLocal) {
+        throw new Error('本机设备应直接调用原生桌面 IPC')
+      }
+      const matchedSlot = sessionPoolRef.current
+        .list()
+        .find((s) => s.session.deviceId === device.id || (device.clientId && s.session.remoteClientId === device.clientId))
+      if (matchedSlot?.session.remoteClientId) {
+        const ch = action.startsWith('fs:')
+          ? STREAMER_CHANNELS.BINARY
+          : action.startsWith('term:')
+            ? STREAMER_CHANNELS.TEXT
+            : null
+        if (ch && matchedSlot.runtime.rtc.isChannelOpen(ch)) {
+          try {
+            return await matchedSlot.runtime.rtc.requestChannelRpc<T>(ch, action, payload)
+          } catch {
+            // fall through to signaling channel
+          }
+        }
+        return matchedSlot.runtime.signalClient.requestRpc<T>(matchedSlot.session.remoteClientId, action, payload)
+      }
+      if (device.directWsUrl && peerPoolRef.current) {
+        const acquired = await peerPoolRef.current.acquire(device.directWsUrl, {
+          timeoutMs: 6500,
+          preferredCodeId: device.codeId,
+          preferredPublicKeyHex: device.publicKeyHex,
+          selfClientId: clientId,
+        })
+        const targetCid = device.clientId || acquired.peer?.clientId
+        if (!acquired.client.connected || !targetCid) {
+          throw new Error(`无法通过直连地址接入「${device.name}」`)
+        }
+        return acquired.client.requestRpc<T>(targetCid, action, payload)
+      }
+      if (device.clientId && signalingRef.current?.connected) {
+        return signalingRef.current.requestRpc<T>(device.clientId, action, payload)
+      }
+      throw new Error('目标设备暂无可用直连或信令路径')
+    },
+    [clientId]
   )
 
   const openPluginsForDevice = useCallback((deviceId: string, pluginId?: string) => {
@@ -5170,16 +6136,16 @@ export const AppProvider: React.FC<{
       if (target.isLocal && window.easyRemoteNative?.portScan) {
         return window.easyRemoteNative.portScan(opts)
       }
-      if (target.isLivePeer && target.clientId) {
+      if (target.directWsUrl || (target.isLivePeer && target.clientId)) {
         try {
-          return await requestRemoteRpc<{
+          return await requestDeviceRpc<{
             ok: boolean
             platform?: string
             scannedAt?: number
             cached?: boolean
             services: ScannedPortService[]
             error?: string
-          }>(target.clientId, 'port:scan', opts)
+          }>(target, 'port:scan', opts)
         } catch (err: any) {
           return {
             ok: false,
@@ -5194,7 +6160,7 @@ export const AppProvider: React.FC<{
         error: '目标设备当前离线或不支持端口扫描',
       }
     },
-    [devices, requestRemoteRpc]
+    [devices, requestDeviceRpc]
   )
 
   const startLocalLoopbackStream = useCallback(async () => {
@@ -5283,22 +6249,32 @@ export const AppProvider: React.FC<{
   const startSession = useCallback(
     (
       device: Device,
-      options?: { mode?: 'control' | 'view'; launchAppId?: string; launchAppName?: string; isPartnerAssist?: boolean }
+      options?: {
+        mode?: 'control' | 'view'
+        launchAppId?: string
+        launchAppName?: string
+        isPartnerAssist?: boolean
+        signalClient?: SignalingClient
+        directWsUrl?: string
+      }
     ) => {
       if (isSelfDeviceTarget(device)) {
         pushToast('warning', '当前为本机设备，不支持远程控制自己；如需自测画面请切换「只读观看」')
         return
       }
-      if (!device.isLivePeer && device.directWsUrl) {
+      if (!options?.signalClient && device.directWsUrl && (!device.isLivePeer || !device.clientId)) {
         void connectSmartPeer({
           wsUrl: device.directWsUrl,
           name: device.name,
           publicKeyHex: device.publicKeyHex,
+          codeId: device.codeId,
+          mode: options?.mode,
         })
         return
       }
-      if (!device.isLivePeer || !device.clientId || !signalingRef.current?.connected) {
-        pushToast('warning', '目标设备当前离线或未连接同一信令节点，无法建立真实远控会话')
+      const slotClient = options?.signalClient || signalingRef.current
+      if (!device.clientId || !slotClient?.connected) {
+        pushToast('warning', '目标设备当前离线或尚未建立直连，无法发起真实远控会话')
         return
       }
       const mode = options?.mode ?? 'control'
@@ -5368,7 +6344,12 @@ export const AppProvider: React.FC<{
         launchAppName: options?.launchAppName,
         connectedAt: Date.now(),
       }
-      const runtime = createControllerSlotRuntime(sessionId, config)
+      const runtime = createControllerSlotRuntime(
+        sessionId,
+        config,
+        slotClient,
+        options?.directWsUrl || device.directWsUrl
+      )
       runtime.pendingSession = { sessionId, remoteClientId: device.clientId }
       runtime.enterWatchdogTimer = window.setTimeout(() => {
         if (runtime.disposed || !runtime.pendingSession || runtime.pendingSession.sessionId !== sessionId) {
@@ -5400,7 +6381,7 @@ export const AppProvider: React.FC<{
         ev.runtime.keyframeKickTimers = []
         ev.runtime.nativeMediaTransport?.close()
         if (ev.session.remoteClientId) {
-          signalingRef.current?.send({
+          ;(ev.runtime.signalClient || signalingRef.current)?.send({
             type: 'session:close',
             toClientId: ev.session.remoteClientId,
             sessionId: ev.sessionId,
@@ -5437,7 +6418,7 @@ export const AppProvider: React.FC<{
           }
         }
         if (runtime.disposed || !sessionPoolRef.current.get(sessionId)) return
-        signalingRef.current?.send({
+        slotClient.send({
           type: 'session:request',
           sessionId,
           targetClientId: targetCid,
@@ -5447,7 +6428,7 @@ export const AppProvider: React.FC<{
         })
       })()
       if (device.capabilities?.inputInjection) {
-        signalingRef.current
+        slotClient
           .requestRpc<{ ok?: boolean; modes?: NativeDisplayMode[] }>(
             device.clientId,
             'system:list_display_modes'
@@ -5489,7 +6470,14 @@ export const AppProvider: React.FC<{
   )
 
   const connectByAssistCode = useCallback(
-    (codeId: string, assistCode: string, remark?: string) => {
+    (
+      codeId: string,
+      assistCode: string,
+      remark?: string,
+      signalClientOverride?: SignalingClient,
+      directWsUrl?: string
+    ) => {
+      const targetClient = signalClientOverride || signalingRef.current
       const cleanId = codeId.replace(/\s+/g, '')
       const cleanLocalCode = String(localCodeId || '').replace(/\s+/g, '')
       if (cleanLocalCode && cleanId === cleanLocalCode) {
@@ -5500,7 +6488,7 @@ export const AppProvider: React.FC<{
       const localAccountId = settingsRef.current.account?.loggedIn
         ? settingsRef.current.account.accountId
         : ''
-      if (!signalingRef.current?.connected) {
+      if (!targetClient?.connected) {
         pushToast('error', '当前未连接信令服务器，无法发起远程协助')
         return false
       }
@@ -5581,7 +6569,7 @@ export const AppProvider: React.FC<{
         smallWindowTopMost: false,
         connectedAt: Date.now(),
       }
-      const runtime = createControllerSlotRuntime(sessionId, config)
+      const runtime = createControllerSlotRuntime(sessionId, config, targetClient, directWsUrl)
       runtime.pendingSession = { sessionId, remoteClientId: peerMatch.clientId }
       const { evicted } = sessionPoolRef.current.open({
         sessionId,
@@ -5592,7 +6580,7 @@ export const AppProvider: React.FC<{
       for (const ev of evicted) {
         ev.runtime.nativeMediaTransport?.close()
         if (ev.session.remoteClientId) {
-          signalingRef.current?.send({
+          ;(ev.runtime.signalClient || targetClient)?.send({
             type: 'session:close',
             toClientId: ev.session.remoteClientId,
             sessionId: ev.sessionId,
@@ -5627,7 +6615,7 @@ export const AppProvider: React.FC<{
             // proceed cleanly
           }
         }
-        signalingRef.current?.send({
+        targetClient.send({
           type: 'session:request',
           sessionId,
           targetClientId: targetCid,
@@ -5662,56 +6650,51 @@ export const AppProvider: React.FC<{
   )
 
   const connectDirectUri = useCallback(
-    async (raw: string): Promise<boolean> => {
+    async (raw: string, opts?: { mode?: 'control' | 'view' }): Promise<boolean> => {
       const parsed = parseDirectConnectUri(raw)
       if (!parsed.ok || !parsed.wsUrl) {
         pushToast('error', '无法识别的直连地址，请输入 polaris://...、ws://... 或 IP:9446')
         return false
       }
-      const targetWs = parsed.wsUrl
-      const curSignal = String(settingsRef.current.signalingUrl || '').trim()
-      if (curSignal !== targetWs) {
-        livePeersRef.current = []
-        setLivePeers([])
-        const accTok = settingsRef.current.account?.loggedIn ? settingsRef.current.account.token || '' : ''
-        signalingRef.current?.setUrl(targetWs, '', accTok, true)
-        updateSettings({ signalingUrl: targetWs })
-      }
-      pushToast('info', `正在直连 ${parsed.host}:${parsed.port || 9446}...`)
-
-      const deadline = Date.now() + 6500
-      let matchedPeer: RemotePeerSummary | undefined
-      while (Date.now() < deadline) {
-        if (signalingRef.current?.connected && signalingRef.current.getUrl() === targetWs) {
-          const candidates = livePeersRef.current.filter((p) => !isSelfDeviceTarget(p))
-          matchedPeer =
-            (parsed.codeId &&
-              candidates.find((p) => p.codeId.replace(/\s+/g, '') === parsed.codeId?.replace(/\s+/g, ''))) ||
-            (parsed.publicKeyHex &&
-              candidates.find((p) => String(p.publicKeyHex || '').toLowerCase() === parsed.publicKeyHex)) ||
-            candidates.find((p) => p.runtime === 'electron') ||
-            candidates[0]
-          if (matchedPeer) break
-        }
-        await new Promise((r) => window.setTimeout(r, 150))
-      }
-
-      if (!signalingRef.current?.connected) {
-        pushToast('error', `无法连接直连节点 ${targetWs}，请确认对方 Polaris 正在运行且处于同一局域网 / Tailscale / IPv6 网络`)
+      const targetWs = normalizeDirectWsUrl(parsed.wsUrl)
+      if (!peerPoolRef.current) {
+        pushToast('error', '直连传输池尚未就绪，请稍后再试')
         return false
       }
+      pushToast('info', `正在建立独立直连通道 ${parsed.host}:${parsed.port || 9446}...`)
+
+      const acquired = await peerPoolRef.current.acquire(targetWs, {
+        timeoutMs: 6500,
+        preferredCodeId: parsed.codeId,
+        preferredPublicKeyHex: parsed.publicKeyHex,
+        selfClientId: clientId,
+      })
+
+      if (!acquired.client.connected) {
+        pushToast(
+          'error',
+          `无法连接直连节点 ${targetWs}，请确认对方 Polaris 正在运行且处于同一局域网 / Tailscale / IPv6 网络`
+        )
+        return false
+      }
+      const matchedPeer = acquired.peer
       if (!matchedPeer) {
         pushToast('warning', `已接入直连节点 ${targetWs}，但暂未发现可连接的在线主机`)
         return false
       }
+      if (isSelfDeviceTarget(matchedPeer)) {
+        pushToast('warning', '不能直接连接当前本机设备')
+        return false
+      }
 
       if (parsed.assistCode) {
-        return connectByAssistCode(matchedPeer.codeId, parsed.assistCode, parsed.name)
+        return connectByAssistCode(matchedPeer.codeId, parsed.assistCode, parsed.name, acquired.client, acquired.wsUrl)
       }
       const dev: Device = {
         id: `live-${matchedPeer.clientId}`,
         clientId: matchedPeer.clientId,
         isLivePeer: true,
+        directWsUrl: acquired.wsUrl,
         accountId: matchedPeer.accountId,
         allowSameAccountControl: matchedPeer.allowSameAccountControl !== false,
         publicKeyHex: matchedPeer.publicKeyHex,
@@ -5728,13 +6711,18 @@ export const AppProvider: React.FC<{
         specs: matchedPeer.specs as any,
         monitors: matchedPeer.monitors || [],
         quickApps: [],
-        latencyMs: signalingRttMsRef.current || 4,
+        latencyMs: acquired.client.rttMs || 4,
         ip: parsed.host || matchedPeer.ip || '127.0.0.1',
       }
-      startSession(dev, { mode: 'control', isPartnerAssist: true })
+      startSession(dev, {
+        mode: opts?.mode || 'control',
+        isPartnerAssist: true,
+        signalClient: acquired.client,
+        directWsUrl: acquired.wsUrl,
+      })
       return true
     },
-    [connectByAssistCode, isSelfDeviceTarget, pushToast, startSession, updateSettings]
+    [clientId, connectByAssistCode, isSelfDeviceTarget, pushToast, startSession]
   )
 
   const connectSmartPeer = useCallback(
@@ -5744,6 +6732,7 @@ export const AppProvider: React.FC<{
       wsUrl?: string
       name?: string
       codeId?: string
+      mode?: 'control' | 'view'
     }): Promise<boolean> => {
       const cached = target.publicKeyHex
         ? knownPeerEndpoints.find((r) => r.publicKeyHex.toLowerCase() === target.publicKeyHex!.toLowerCase())
@@ -5762,7 +6751,7 @@ export const AppProvider: React.FC<{
         pushToast('info', `正在探测 ${target.name || '对端设备'} 最优直连路径...`)
         const probeRes = await probeFn(candidates, { timeoutMs: 1400 }).catch(() => null)
         if (probeRes?.fastest?.wsUrl) {
-          return connectDirectUri(probeRes.fastest.wsUrl)
+          return connectDirectUri(probeRes.fastest.wsUrl, { mode: target.mode })
         }
         pushToast('error', `未探测到 ${target.name || '对端设备'} 的可达直连节点，请检查 Tailscale / 局域网或改用边缘信令`)
         return false
@@ -5771,7 +6760,7 @@ export const AppProvider: React.FC<{
         typeof candidates[0] === 'string'
           ? candidates[0]
           : String((candidates[0] as any)?.wsUrl || '')
-      return firstWs ? connectDirectUri(firstWs) : false
+      return firstWs ? connectDirectUri(firstWs, { mode: target.mode }) : false
     },
     [connectDirectUri, knownPeerEndpoints, pushToast]
   )
@@ -6097,11 +7086,13 @@ export const AppProvider: React.FC<{
     const slot = sessionPoolRef.current.getActive()
     const sess = slot?.session
     if (!slot || !sess) return
-    if (sess.isRealStream && sess.remoteClientId && signalingRef.current?.connected) {
+    const slotClient = slot.runtime.signalClient || signalingRef.current
+    const slotDirectWs = slot.runtime.directWsUrl
+    if (sess.isRealStream && sess.remoteClientId && slotClient?.connected) {
       const nextSessionId = `sess_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
       teardownControllerSlot(slot.sessionId, { reason: 'manual_reconnect' })
       const nextConfig: RemoteSessionConfig = { ...sess, sessionId: nextSessionId }
-      const nextRuntime = createControllerSlotRuntime(nextSessionId, nextConfig)
+      const nextRuntime = createControllerSlotRuntime(nextSessionId, nextConfig, slotClient, slotDirectWs)
       nextRuntime.pendingSession = {
         sessionId: nextSessionId,
         remoteClientId: sess.remoteClientId,
@@ -6114,7 +7105,7 @@ export const AppProvider: React.FC<{
       })
       transitionSessionFsm(REMOTE_SESSION_STATES.REQUESTING, { sessionId: nextSessionId })
       syncActiveSlotToUi()
-      signalingRef.current.send({
+      slotClient.send({
         type: 'session:request',
         sessionId: nextSessionId,
         targetClientId: sess.remoteClientId,
@@ -6133,44 +7124,40 @@ export const AppProvider: React.FC<{
         customWallpaper !== undefined ? customWallpaper : settingsRef.current.customPrivacyWallpaper || ''
       updateSession({ privacyMode: mode, ...(screensaverPreset ? { screensaverPreset } : {}) })
       if (activeSession?.remoteClientId) {
-        signalingRef.current
-          ?.requestRpc(activeSession.remoteClientId, 'system:privacy_screen', {
-            mode,
-            screensaverPreset: screensaverPreset || activeSession.screensaverPreset,
-            customWallpaper: resolvedWallpaper,
-          })
-          .catch(() => {})
+        requestRemoteRpc(activeSession.remoteClientId, 'system:privacy_screen', {
+          mode,
+          screensaverPreset: screensaverPreset || activeSession.screensaverPreset,
+          customWallpaper: resolvedWallpaper,
+        }).catch(() => {})
       } else if (activeSession?.isLoopback) {
         window.easyRemoteNative
           ?.setPrivacyScreen?.({ mode, screensaverPreset, customWallpaper: resolvedWallpaper })
           .catch(() => {})
       }
     },
-    [activeSession?.isLoopback, activeSession?.remoteClientId, activeSession?.screensaverPreset, updateSession]
+    [activeSession?.isLoopback, activeSession?.remoteClientId, activeSession?.screensaverPreset, requestRemoteRpc, updateSession]
   )
 
   const toggleHostMute = useCallback(
     (muted: boolean) => {
       updateSession({ remoteMute: muted })
       if (activeSession?.remoteClientId) {
-        signalingRef.current
-          ?.requestRpc(activeSession.remoteClientId, 'system:mute', { muted })
-          .catch(() => {})
+        requestRemoteRpc(activeSession.remoteClientId, 'system:mute', { muted }).catch(() => {})
       } else if (activeSession?.isLoopback) {
         window.easyRemoteNative?.setSystemMute?.(muted).catch(() => {})
       }
     },
-    [activeSession?.isLoopback, activeSession?.remoteClientId, updateSession]
+    [activeSession?.isLoopback, activeSession?.remoteClientId, requestRemoteRpc, updateSession]
   )
 
   const createRemoteVirtualDisplay = useCallback(
     async (opts: { width?: number; height?: number; refreshRate?: number } = {}) => {
       if (activeSession?.remoteClientId) {
-        return signalingRef.current!.requestRpc(
-          activeSession.remoteClientId,
-          'system:create_virtual_display',
-          { width: opts.width || 1920, height: opts.height || 1080, refreshRate: opts.refreshRate || 60 }
-        )
+        return requestRemoteRpc(activeSession.remoteClientId, 'system:create_virtual_display', {
+          width: opts.width || 1920,
+          height: opts.height || 1080,
+          refreshRate: opts.refreshRate || 60,
+        })
       }
       if (window.easyRemoteNative?.createVirtualDisplay) {
         return window.easyRemoteNative.createVirtualDisplay({
@@ -6181,24 +7168,22 @@ export const AppProvider: React.FC<{
       }
       return { ok: false, error: '当前环境不支持创建系统虚拟屏' }
     },
-    [activeSession?.remoteClientId]
+    [activeSession?.remoteClientId, requestRemoteRpc]
   )
 
   const removeRemoteVirtualDisplay = useCallback(
     async (displayId?: number) => {
       if (activeSession?.remoteClientId) {
-        return signalingRef.current!.requestRpc(
-          activeSession.remoteClientId,
-          'system:remove_virtual_display',
-          { displayId }
-        )
+        return requestRemoteRpc(activeSession.remoteClientId, 'system:remove_virtual_display', {
+          displayId,
+        })
       }
       if (window.easyRemoteNative?.removeVirtualDisplay) {
         return window.easyRemoteNative.removeVirtualDisplay(displayId)
       }
       return { ok: false }
     },
-    [activeSession?.remoteClientId]
+    [activeSession?.remoteClientId, requestRemoteRpc]
   )
 
   const sendTransferTaskControl = useCallback((action: 'update' | 'upsert', task: TransferTask) => {
@@ -6360,22 +7345,21 @@ export const AppProvider: React.FC<{
               activeVirtualDisplayIdRef.current = null
               const curSlot = sessionPoolRef.current.get(activeSession.sessionId)
               if (curSlot) curSlot.runtime.virtualDisplayId = null
-              await signalingRef.current
-                ?.requestRpc(activeSession.remoteClientId, 'system:remove_virtual_display', { displayId: oldId })
-                .catch(() => {})
+              await requestRemoteRpc(activeSession.remoteClientId, 'system:remove_virtual_display', {
+                displayId: oldId,
+              }).catch(() => {})
             }
-            const vd = await signalingRef.current
-              ?.requestRpc<{ ok?: boolean; displayId?: number; pixelWidth?: number; pixelHeight?: number }>(
-                activeSession.remoteClientId,
-                'system:create_virtual_display',
-                {
-                  width: spec.logicalWidth,
-                  height: spec.logicalHeight,
-                  refreshRate: opts.fps || activeSession.fps || 60,
-                  hiDPI: spec.hiDPI,
-                }
-              )
-              .catch(() => null)
+            const vd = await requestRemoteRpc<{
+              ok?: boolean
+              displayId?: number
+              pixelWidth?: number
+              pixelHeight?: number
+            }>(activeSession.remoteClientId, 'system:create_virtual_display', {
+              width: spec.logicalWidth,
+              height: spec.logicalHeight,
+              refreshRate: opts.fps || activeSession.fps || 60,
+              hiDPI: spec.hiDPI,
+            }).catch(() => null)
             if (vd?.ok && vd.displayId) {
               createdVirtualId = vd.displayId
               activeVirtualDisplayIdRef.current = vd.displayId
@@ -6510,18 +7494,17 @@ export const AppProvider: React.FC<{
       await window.easyRemoteNative.openAccessibilitySettings()
       return
     }
-    if (activeSession?.remoteClientId) {
-      try {
-        await signalingRef.current?.requestRpc(
-          activeSession.remoteClientId,
-          'system:open_accessibility'
-        )
-        pushToast('info', '已在被控端弹出辅助功能权限设置，请在被控端勾选 Electron 后立即生效')
-      } catch (err: any) {
-        pushToast('error', `无法在被控端打开权限设置：${err?.message || '未知错误'}`)
+      if (activeSession?.remoteClientId) {
+        try {
+          await requestRemoteRpc(activeSession.remoteClientId, 'system:open_accessibility')
+          pushToast('info', '已在被控端弹出辅助功能权限设置，请在被控端勾选 Electron 后立即生效')
+        } catch (err: any) {
+          pushToast('error', `无法在被控端打开权限设置：${err?.message || '未知错误'}`)
+        }
       }
-    }
-  }, [activeSession?.isLoopback, activeSession?.remoteClientId, pushToast])
+    },
+    [activeSession?.isLoopback, activeSession?.remoteClientId, pushToast, requestRemoteRpc]
+  )
 
   const requestRemoteOpenScreenRecording = useCallback(async () => {
     if (activeSession?.isLoopback && window.easyRemoteNative) {
@@ -6530,16 +7513,13 @@ export const AppProvider: React.FC<{
     }
     if (activeSession?.remoteClientId) {
       try {
-        await signalingRef.current?.requestRpc(
-          activeSession.remoteClientId,
-          'system:open_screen_recording'
-        )
+        await requestRemoteRpc(activeSession.remoteClientId, 'system:open_screen_recording')
         pushToast('info', '已在被控端打开「录屏与系统录音」系统设置，勾选后重启被控端即可看到完整桌面')
       } catch (err: any) {
         pushToast('error', `无法在被控端打开录屏设置：${err?.message || '未知错误'}`)
       }
     }
-  }, [activeSession?.isLoopback, activeSession?.remoteClientId, pushToast])
+  }, [activeSession?.isLoopback, activeSession?.remoteClientId, pushToast, requestRemoteRpc])
 
   const closeSessionById = useCallback(
     (targetSessionId: string) => {
@@ -6826,10 +7806,16 @@ export const AppProvider: React.FC<{
     flipSecondScreenOrientation,
     connectSecondScreen,
     disconnectSecondScreen,
+    decideSecondScreenPair,
   } = useSecondScreenController({
     clientId,
-    signalingToken: settings.signalingToken,
-    accountToken: settings.account?.loggedIn ? settings.account.token || '' : '',
+    getLanSecondScreenTransport,
+    secondScreenClientRef,
+    signalingToken: isAuthoritySignalingUrl(settings.signalingUrl, settings) ? settings.signalingToken : '',
+    accountToken:
+      settings.account?.loggedIn && isAuthoritySignalingUrl(settings.signalingUrl, settings)
+        ? settings.account.token || ''
+        : '',
     signalingRef,
     settingsRef,
     preferredStunUrlsRef,
@@ -6955,7 +7941,8 @@ export const AppProvider: React.FC<{
         pushToast('warning', '当前为本机设备，不支持在独立窗口远程控制自己')
         return
       }
-      const sigUrl = settings.signalingUrl || signalingRef.current?.getUrl() || 'ws://127.0.0.1:9446'
+      const sigUrl =
+        device.directWsUrl || settings.signalingUrl || signalingRef.current?.getUrl() || 'ws://127.0.0.1:9446'
       if (window.easyRemoteNative?.openDesktopWindow) {
         const res = await window.easyRemoteNative.openDesktopWindow({
           deviceId: device.id,
@@ -6986,7 +7973,8 @@ export const AppProvider: React.FC<{
         pushToast('warning', '当前为本机设备，不支持悬浮小窗自控')
         return
       }
-      const sigUrl = settings.signalingUrl || signalingRef.current?.getUrl() || 'ws://127.0.0.1:9446'
+      const sigUrl =
+        device.directWsUrl || settings.signalingUrl || signalingRef.current?.getUrl() || 'ws://127.0.0.1:9446'
       if (window.easyRemoteNative?.openPipWindow) {
         const res = await window.easyRemoteNative.openPipWindow({
           deviceId: device.id,
@@ -7242,7 +8230,11 @@ export const AppProvider: React.FC<{
           curUrl
         )
         const isConnected = Boolean(signalingRef.current?.connected)
-        const shouldSwitch = Boolean(opts?.autoSwitch) || (!isConnected && (isLanOrLocalUrl || best.sameAccountMatch))
+        // Never move the primary signaling to a discovered peer hub on our own: a beacon (and its sameAccountMatch
+        // claim) is unauthenticated UDP. Only an explicit user action switches; while disconnected on a LAN/local URL
+        // we may fall back to this device's own LAN hub.
+        const shouldSwitch =
+          Boolean(opts?.autoSwitch) || (!isConnected && isLanOrLocalUrl && Boolean(best.isLocalHost))
 
         updateSettings({
           backboneNodes: nextNodes,
@@ -7252,7 +8244,9 @@ export const AppProvider: React.FC<{
         if (!opts?.silent) {
           pushToast(
             'success',
-            `已自动发现并配置局域网${best.sameAccountMatch ? '同账号' : ''}节点：${best.hostname} (${best.host})`
+            shouldSwitch
+              ? `已切换到局域网节点：${best.hostname} (${best.host})`
+              : `已发现局域网节点：${best.hostname} (${best.host})，可在网络设置中手动切换`
           )
         }
         return { ...res, selected: best, nextNodes, switched: shouldSwitch }
@@ -7427,6 +8421,8 @@ export const AppProvider: React.FC<{
         logoutAccount,
         sendControlInput,
         requestRemoteRpc,
+        requestDeviceRpc,
+        peerPoolEntries,
         subscribeRemoteTermOutput,
         subscribeRemoteTermExit,
         chromeDeviceId,
@@ -7466,6 +8462,7 @@ export const AppProvider: React.FC<{
         setSecondScreen,
         connectSecondScreen,
         disconnectSecondScreen,
+        decideSecondScreenPair,
         startWirelessSecondScreen,
         stopWirelessSecondScreen,
         flipSecondScreenOrientation,

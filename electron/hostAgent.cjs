@@ -1233,6 +1233,32 @@ class HostAgent {
     return host.createPairingCode()
   }
 
+  /** Creates / deletes a wireless second-screen session on this device's own LAN hub (loopback, no HTTP CORS). */
+  async lanSecondScreenSession(opts = {}) {
+    const host = await this.ensureLocalLanHost()
+    if (!host.running) {
+      await host.start().catch(() => {})
+    }
+    if (!host.running || host.externalServerDetected) {
+      return { ok: false, error: 'LAN_HUB_UNAVAILABLE' }
+    }
+    if (opts.action === 'delete') {
+      return { ok: true, deleted: host.deleteSecondScreenSession(String(opts.token || '')) }
+    }
+    if (opts.action === 'create') {
+      const session = host.createSecondScreenSession({
+        hostClientId: String(opts.hostClientId || ''),
+        virtualDisplayId: Number(opts.virtualDisplayId || 0),
+        width: Number(opts.width || 1920),
+        height: Number(opts.height || 1080),
+        fps: Number(opts.fps || 60),
+        orientation: opts.orientation === 'portrait' ? 'portrait' : 'landscape',
+      })
+      return { ok: true, port: host.port, session }
+    }
+    return { ok: false, error: 'invalid_action' }
+  }
+
   async lanClaimPairCode(opts = {}) {
     const subs = await this.ensureSubsystems()
     const host = await this.ensureLocalLanHost()
@@ -1689,15 +1715,48 @@ class HostAgent {
             entry.framesSent += 1
           }
         } else if (entry.directWs && entry.directWs.readyState === WebSocket.OPEN) {
-          // Direct binary WS path bypasses Base64 & Electron Renderer IPC; drop stale frame on backpressure
-          if (entry.directWs.bufferedAmount <= 96 * 1024) {
+          // Direct binary WS path bypasses Base64 & Electron Renderer IPC; preserve H.264/HEVC GOP integrity
+          const bufAmt = entry.directWs.bufferedAmount
+          const requestDirectKeyframeAfterDrain = () => {
+            if (
+              entry.directNeedKeyframeAfterDrop &&
+              !entry.directKeyframeRequestedAfterDrop &&
+              entry.directWs?.readyState === WebSocket.OPEN &&
+              entry.directWs.bufferedAmount < 256 * 1024 &&
+              this.mediaStreams.get(streamId) === entry
+            ) {
+              entry.directKeyframeRequestedAfterDrop = true
+              this.requestNativeKeyframe(streamId)
+            }
+          }
+          requestDirectKeyframeAfterDrain()
+          const isVideo = packetType === 1 || packetType === 2
+          let shouldSend = false
+          if (isVideo) {
+            if (packetType === 2 && (bufAmt > 2 * 1024 * 1024 || entry.directNeedKeyframeAfterDrop)) {
+              entry.directNeedKeyframeAfterDrop = true
+              requestDirectKeyframeAfterDrain()
+            } else if (packetType === 1 && bufAmt > 4 * 1024 * 1024) {
+              entry.directNeedKeyframeAfterDrop = true
+              requestDirectKeyframeAfterDrain()
+            } else {
+              if (packetType === 1) {
+                entry.directNeedKeyframeAfterDrop = false
+                entry.directKeyframeRequestedAfterDrop = false
+              }
+              shouldSend = true
+            }
+          } else {
+            shouldSend = bufAmt <= 512 * 1024
+          }
+          if (shouldSend) {
             const hdr = Buffer.allocUnsafe(6)
             hdr[0] = packetType
             hdr[1] = codecId
             hdr.writeUInt32BE(timestampMs >>> 0, 2)
-            entry.directWs.send(Buffer.concat([hdr, payload]), { binary: true })
+            entry.directWs.send(Buffer.concat([hdr, payload]), { binary: true }, requestDirectKeyframeAfterDrain)
+            entry.framesSent += 1
           }
-          entry.framesSent += 1
           if (entry.framesSent === 1 || entry.framesSent % 20 === 0) {
             this.onMediaPacket({
               streamId,

@@ -154,6 +154,7 @@ const IPC_CHANNELS = {
   LAN_SET_DISCOVERABLE: 'native:lanSetDiscoverable',
   LAN_CREATE_PAIR_CODE: 'native:lanCreatePairCode',
   LAN_CLAIM_PAIR_CODE: 'native:lanClaimPairCode',
+  LAN_SECOND_SCREEN_SESSION: 'native:lanSecondScreenSession',
   LAN_UPDATE_METADATA: 'native:lanUpdateMetadata',
   NETWORK_DIAGNOSE: 'native:networkDiagnose',
 }
@@ -182,6 +183,7 @@ const IPC_EVENTS = {
   PLUGIN_SESSION_STOPPED: 'native:pluginSessionStopped',
   PLUGIN_LOG: 'native:pluginLog',
   LAN_PAIR_COMPLETED: 'native:lanPairCompleted',
+  VIRTUAL_DISPLAY_METRICS_CHANGED: 'native:virtualDisplayMetricsChanged',
 }
 
 module.exports = { IPC_CHANNELS, IPC_EVENTS }

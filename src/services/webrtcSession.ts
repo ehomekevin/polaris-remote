@@ -209,6 +209,7 @@ export class WebRTCSessionManager {
   private pendingRemoteIce: Array<{ sessionId?: string; candidate: RTCIceCandidateInit }> = []
   private iceRestartTimer: number | null = null
   private hostDisconnectTimer: number | null = null
+  private controllerDisconnectUiTimer: number | null = null
   private iceRestartAttempts = 0
   private iceRestartInFlight = false
   private isKickedOut = false
@@ -263,6 +264,20 @@ export class WebRTCSessionManager {
 
   getTransportPath(): TransportPath {
     return this.transportPath
+  }
+
+  getSignalingClient(): SignalingClient {
+    return this.signaling
+  }
+
+  isConnected(): boolean {
+    if (this.transportPath === 'relay-tcp') return true
+    if (!this.pc) return false
+    return (
+      this.pc.connectionState === 'connected' ||
+      this.pc.iceConnectionState === 'connected' ||
+      this.pc.iceConnectionState === 'completed'
+    )
   }
 
   setNegotiatedAbilities(abilities: Record<string, boolean>) {
@@ -427,8 +442,10 @@ export class WebRTCSessionManager {
 
     const hasTurn = WebRTCSessionManager.containsTurnServer(mergedExtra)
     const config = getRtcConfig(false, mergedExtra, baseStun)
+    // Keep iceTransportPolicy='all' even in highSpeedTransit/TURN mode so LAN host candidates
+    // and TURN relay candidates race together without deadlocking LAN or asymmetric TURN setups.
     if (forceTurnRelay && hasTurn) {
-      config.iceTransportPolicy = 'relay'
+      config.iceTransportPolicy = 'all'
     }
     return { config, hasTurn }
   }
@@ -567,12 +584,20 @@ export class WebRTCSessionManager {
       }
     }
 
+    const clearControllerDisconnectUiTimer = () => {
+      if (this.controllerDisconnectUiTimer !== null) {
+        window.clearTimeout(this.controllerDisconnectUiTimer)
+        this.controllerDisconnectUiTimer = null
+      }
+    }
+
     pc.oniceconnectionstatechange = () => {
       if (this.pc !== pc) return
       if (pc.iceConnectionState === 'checking') {
         this.onConnectStage?.('negotiating')
       } else if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
         clearIceRestartDebounce()
+        clearControllerDisconnectUiTimer()
         this.iceRestartAttempts = 0
         this.iceRestartInFlight = false
         this.onConnectStage?.('first_frame')
@@ -593,6 +618,7 @@ export class WebRTCSessionManager {
         if (this.iceRestartAttempts < WebRTCSessionManager.MAX_ICE_RESTART_ATTEMPTS) {
           void this.triggerIceRestart(pc, lanOnly, forceTurnRelay)
         } else {
+          clearControllerDisconnectUiTimer()
           this.onConnectionState?.('failed')
         }
       }
@@ -602,6 +628,7 @@ export class WebRTCSessionManager {
       if (this.pc !== pc) return
       if (pc.connectionState === 'connected') {
         clearIceRestartDebounce()
+        clearControllerDisconnectUiTimer()
         this.iceRestartAttempts = 0
         this.iceRestartInFlight = false
         this.onConnectStage?.('first_frame')
@@ -629,7 +656,14 @@ export class WebRTCSessionManager {
             }
           }, 2000)
         }
-        this.onConnectionState?.('disconnected')
+        if (this.controllerDisconnectUiTimer === null) {
+          this.controllerDisconnectUiTimer = window.setTimeout(() => {
+            this.controllerDisconnectUiTimer = null
+            if (this.pc === pc && pc.connectionState === 'disconnected') {
+              this.onConnectionState?.('disconnected')
+            }
+          }, 1500)
+        }
         return
       }
       if (
@@ -641,6 +675,7 @@ export class WebRTCSessionManager {
         void this.triggerIceRestart(pc, lanOnly, forceTurnRelay)
         return
       }
+      clearControllerDisconnectUiTimer()
       this.onConnectionState?.(pc.connectionState)
     }
 
@@ -956,13 +991,12 @@ export class WebRTCSessionManager {
       if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
         clearHostDisconnectTimer()
       } else if (pc.iceConnectionState === 'disconnected') {
-        scheduleHostDisconnectCheck('host_ice_disconnected', 6000)
-      } else if (
-        (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed') &&
-        this.transportPath !== 'relay-tcp'
-      ) {
+        scheduleHostDisconnectCheck('host_ice_disconnected', 18000)
+      } else if (pc.iceConnectionState === 'failed' && this.transportPath !== 'relay-tcp') {
+        scheduleHostDisconnectCheck('host_ice_failed', 18000)
+      } else if (pc.iceConnectionState === 'closed' && this.transportPath !== 'relay-tcp') {
         clearHostDisconnectTimer()
-        this.onHostPeerDisconnected?.(sessionId, fromClientId, `host_ice_${pc.iceConnectionState}`)
+        this.onHostPeerDisconnected?.(sessionId, fromClientId, 'host_ice_closed')
       }
     }
 
@@ -971,13 +1005,12 @@ export class WebRTCSessionManager {
       if (pc.connectionState === 'connected') {
         clearHostDisconnectTimer()
       } else if (pc.connectionState === 'disconnected') {
-        scheduleHostDisconnectCheck('host_connection_disconnected', 6000)
-      } else if (
-        (pc.connectionState === 'failed' || pc.connectionState === 'closed') &&
-        this.transportPath !== 'relay-tcp'
-      ) {
+        scheduleHostDisconnectCheck('host_connection_disconnected', 18000)
+      } else if (pc.connectionState === 'failed' && this.transportPath !== 'relay-tcp') {
+        scheduleHostDisconnectCheck('host_connection_failed', 18000)
+      } else if (pc.connectionState === 'closed' && this.transportPath !== 'relay-tcp') {
         clearHostDisconnectTimer()
-        this.onHostPeerDisconnected?.(sessionId, fromClientId, `host_connection_${pc.connectionState}`)
+        this.onHostPeerDisconnected?.(sessionId, fromClientId, 'host_connection_closed')
       }
     }
 
@@ -1257,6 +1290,7 @@ export class WebRTCSessionManager {
       if (this.localStream) {
         for (const track of this.localStream.getVideoTracks()) {
           try {
+            track.onended = null
             track.enabled = false
             track.stop()
             this.localStream.removeTrack(track)
@@ -1767,7 +1801,7 @@ export class WebRTCSessionManager {
             ) {
               this.onHostPeerDisconnected?.(expectedSessionId, expectedRemoteId, 'host_channel_closed')
             }
-          }, 3000)
+          }, 15000)
         }
       }
     }
@@ -1963,6 +1997,10 @@ export class WebRTCSessionManager {
       window.clearTimeout(this.hostDisconnectTimer)
       this.hostDisconnectTimer = null
     }
+    if (this.controllerDisconnectUiTimer !== null) {
+      window.clearTimeout(this.controllerDisconnectUiTimer)
+      this.controllerDisconnectUiTimer = null
+    }
     if (this.relayFallbackTimer !== null) {
       window.clearTimeout(this.relayFallbackTimer)
       this.relayFallbackTimer = null
@@ -1979,6 +2017,10 @@ export class WebRTCSessionManager {
     if (this.hostDisconnectTimer !== null) {
       window.clearTimeout(this.hostDisconnectTimer)
       this.hostDisconnectTimer = null
+    }
+    if (this.controllerDisconnectUiTimer !== null) {
+      window.clearTimeout(this.controllerDisconnectUiTimer)
+      this.controllerDisconnectUiTimer = null
     }
     this.iceRestartAttempts = 0
     this.iceRestartInFlight = false
@@ -2017,7 +2059,10 @@ export class WebRTCSessionManager {
       this.loopbackSenderPc = null
     }
     if (this.localStream) {
-      this.localStream.getTracks().forEach((t) => t.stop())
+      this.localStream.getTracks().forEach((t) => {
+        t.onended = null
+        t.stop()
+      })
       this.localStream = null
     }
     this.pendingRemoteIce = []

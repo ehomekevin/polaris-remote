@@ -257,6 +257,10 @@ function registerIpcHandlers(deps) {
     getHostAgent().lanClaimPairCode(opts || {})
   )
 
+  ipcMain.handle(IPC_CHANNELS.LAN_SECOND_SCREEN_SESSION, async (_ev, opts) =>
+    getHostAgent().lanSecondScreenSession(opts || {})
+  )
+
   ipcMain.handle(IPC_CHANNELS.LAN_UPDATE_METADATA, async (_ev, patch) =>
     getHostAgent().lanUpdateMetadata(patch || {})
   )
@@ -673,6 +677,36 @@ function registerIpcHandlers(deps) {
     getHostAgent().setSystemMute(Boolean(muted))
   )
 
+  const virtualDisplayMetricTimers = new Map()
+  if (process.platform === 'darwin') {
+    screen.on('display-metrics-changed', (_ev, display) => {
+      const did = Number(display?.id || 0)
+      if (!did || !activeVirtualDisplayIds.has(did)) return
+      const prevTimer = virtualDisplayMetricTimers.get(did)
+      if (prevTimer) clearTimeout(prevTimer)
+      const timer = setTimeout(() => {
+        virtualDisplayMetricTimers.delete(did)
+        if (!activeVirtualDisplayIds.has(did)) return
+        const latest = screen.getAllDisplays().find((d) => Number(d.id) === did) || display
+        if (!latest?.bounds) return
+        const logicalWidth = Math.max(2, Math.round(latest.bounds.width))
+        const logicalHeight = Math.max(2, Math.round(latest.bounds.height))
+        const scaleFactor = Math.max(1, Number(latest.scaleFactor || 1))
+        const pixelWidth = Math.max(2, Math.round(logicalWidth * scaleFactor) & ~1)
+        const pixelHeight = Math.max(2, Math.round(logicalHeight * scaleFactor) & ~1)
+        broadcastToRenderers(IPC_EVENTS.VIRTUAL_DISPLAY_METRICS_CHANGED, {
+          displayId: did,
+          logicalWidth,
+          logicalHeight,
+          pixelWidth,
+          pixelHeight,
+          scaleFactor,
+        })
+      }, 140)
+      virtualDisplayMetricTimers.set(did, timer)
+    })
+  }
+
   ipcMain.handle(IPC_CHANNELS.CREATE_VIRTUAL_DISPLAY, async (_ev, opts) => {
     const hostAgent = getHostAgent()
     const res = await hostAgent.sendHelperCommand({ type: 'create_virtual_display', ...(opts || {}) })
@@ -723,7 +757,11 @@ function registerIpcHandlers(deps) {
       const lw = Number(act?.logicalWidth || 0)
       const lh = Number(act?.logicalHeight || 0)
       const sameOrient = lw > 0 && lh > 0 && (lw >= lh) === (w >= h)
-      return Boolean(act?.ok && act.ready && sameOrient && Math.abs(lw - w) <= 140 && Math.abs(lh - h) <= 140)
+      const canVerifyHiDPI = w * 2 <= 6016 && h * 2 <= 6016
+      const hiDPIMatch = !canVerifyHiDPI || Boolean(act?.actualHiDPI) === Boolean(hiDPI)
+      return Boolean(
+        act?.ok && act.ready && sameOrient && hiDPIMatch && Math.abs(lw - w) <= 140 && Math.abs(lh - h) <= 140
+      )
     }
 
     let act = null

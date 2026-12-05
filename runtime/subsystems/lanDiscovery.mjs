@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import dgram from 'node:dgram'
 import os from 'node:os'
 
@@ -49,6 +50,16 @@ export function getLocalIpv4Info(ifaces = os.networkInterfaces()) {
 }
 
 /**
+ * Salted account hash used by UDP discovery (must match LocalLanHost / server beacon responders).
+ */
+export function hashAccountForDiscovery(salt, accountId) {
+  return crypto
+    .createHash('sha256')
+    .update(`polaris-discovery-v1|${String(salt || '')}|${String(accountId || '')}`)
+    .digest('hex')
+}
+
+/**
  * Broadcasts UDP discovery packets on the LAN and collects EasyRemote signaling server beacons.
  */
 export async function discoverLanSignalingServers({
@@ -58,6 +69,7 @@ export async function discoverLanSignalingServers({
   localPort = 9446,
 } = {}) {
   const cleanAccount = String(accountId || '').trim()
+  const accountSalt = crypto.randomBytes(12).toString('hex')
   const { localIps, broadcastTargets } = getLocalIpv4Info()
   const found = new Map()
   const startedAt = Date.now()
@@ -145,11 +157,10 @@ export async function discoverLanSignalingServers({
       if (msg?.type !== 'easyremote:beacon') return
       const port = Number(msg.port || localPort)
       const lanIps = Array.isArray(msg.lanIps) ? msg.lanIps : []
-      const fromLocal =
-        rinfo.address === '127.0.0.1' ||
-        localIps.has(rinfo.address) ||
-        lanIps.some((ip) => localIps.has(ip))
-      const host = fromLocal ? lanIps[0] || Array.from(localIps)[0] || '127.0.0.1' : rinfo.address
+      // "Is this our own host?" is decided only by the packet source address: a beacon's self-reported lanIps are
+      // unauthenticated and could claim one of our IPs to masquerade as the local hub.
+      const fromLocal = rinfo.address === '127.0.0.1' || localIps.has(rinfo.address)
+      const host = rinfo.address
       const onlineAccounts = Array.isArray(msg.onlineAccounts) ? msg.onlineAccounts : []
       const sameAccountMatch = Boolean(
         msg.sameAccountMatch || (cleanAccount && onlineAccounts.includes(cleanAccount))
@@ -183,10 +194,11 @@ export async function discoverLanSignalingServers({
         // ignore
       }
       const sendBurst = () => {
+        // Never broadcast the accountId itself: send a salted hash so responders can only answer "same account?".
         const pkt = Buffer.from(
           JSON.stringify({
             type: 'easyremote:discover',
-            accountId: cleanAccount,
+            ...(cleanAccount ? { accountSalt, accountHash: hashAccountForDiscovery(accountSalt, cleanAccount) } : {}),
             ts: Date.now(),
           })
         )
@@ -201,10 +213,8 @@ export async function discoverLanSignalingServers({
 
   await Promise.all([localHealthPromise, udpPromise])
 
+  // Own host first. sameAccountMatch is an unauthenticated beacon claim and must not influence ranking.
   const servers = Array.from(found.values()).sort((a, b) => {
-    if (Boolean(a.sameAccountMatch) !== Boolean(b.sameAccountMatch)) {
-      return a.sameAccountMatch ? -1 : 1
-    }
     if (Boolean(a.isLocalHost) !== Boolean(b.isLocalHost)) {
       return a.isLocalHost ? -1 : 1
     }
