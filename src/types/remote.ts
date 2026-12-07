@@ -391,13 +391,10 @@ export interface SecondScreenPairRequest {
   receiverIp: string
   deviceLabel: string
   expiresAt: number
-  /** P7: 2 for a receiver that proved a P-256 key (six-digit code from the handshake); absent for legacy. */
-  v?: number
+  v: 2
   runtime?: 'web' | 'tv'
   fingerprint?: string
   keyProtection?: 'webcrypto' | 'keystore' | 'software'
-  /** Pre-P7 receiver: the stream will not be encrypted. */
-  legacy?: boolean
 }
 
 export type SettingCategory = 'general' | 'keyboard' | 'shortcut' | 'security' | 'network' | 'about'

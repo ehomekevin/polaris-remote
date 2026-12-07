@@ -1756,7 +1756,6 @@ class HostAgent {
         onPairingCompleted: (info) => this.onLanPairCompleted(info),
         receiverTrust,
         // Compatibility switch for pre-P7 receivers (default on in P7, removed in P8).
-        legacySecondScreen: () => subs.configStore.loadConfig().legacySecondScreen !== false,
         // D4b TV remote (/tv-remote-ws): a paired TV asks to control this computer; decided here from its
         // controlGrant, no prompt.
         tvRemote: {
@@ -1778,7 +1777,6 @@ class HostAgent {
       ok: true,
       paired: subs.peerTrust.listTrustedPeers().filter((p) => p.alg === 'p256'),
       connected: host.listSecondScreenReceivers(),
-      legacySecondScreen: host.isLegacySecondScreenAllowed(),
       hostKeyFingerprint: host.receiverKeyFingerprint(),
     }
   }
@@ -1811,14 +1809,6 @@ class HostAgent {
     })
     this.securityAudit('second-screen-tv-invite', { address, ok: res.ok, reason: res.reason || '' })
     return res
-  }
-
-  async lanSetLegacySecondScreen(enabled) {
-    const subs = await this.ensureSubsystems()
-    const val = Boolean(enabled)
-    subs.configStore.saveConfig({ legacySecondScreen: val })
-    this.securityAudit('second-screen-legacy-switch', { enabled: val })
-    return this.lanSecondScreenReceivers()
   }
 
   // ---- D4b: a paired TV controls this computer's main screen ----

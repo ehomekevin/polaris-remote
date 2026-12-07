@@ -70,21 +70,6 @@ export const SecondScreenReceiversPanel: React.FC = () => {
     }
   }
 
-  const onToggleLegacy = async () => {
-    if (!native.lanSetLegacySecondScreen || !state) return
-    setBusy(true)
-    try {
-      const next = !state.legacySecondScreen
-      const res = await native.lanSetLegacySecondScreen(next).catch(() => null)
-      if (res?.ok) {
-        setState(res)
-        pushToast('info', next ? '已允许旧版接收端（未加密）接入' : '已拒绝旧版接收端，需升级后重新配对')
-      }
-    } finally {
-      setBusy(false)
-    }
-  }
-
   const paired = state?.paired || []
 
   const onSearchTvs = async () => {
@@ -234,7 +219,7 @@ export const SecondScreenReceiversPanel: React.FC = () => {
         </ul>
       )}
 
-      {state && (native.lanSetLegacySecondScreen || state.hostKeyFingerprint) ? (
+      {state?.hostKeyFingerprint ? (
         <>
           <button
             type="button"
@@ -243,31 +228,10 @@ export const SecondScreenReceiversPanel: React.FC = () => {
             className="mt-2 flex items-center gap-1.5 text-[12px] font-semibold text-[var(--er-text-2)] hover:text-[var(--er-text)]"
           >
             <ChevronRight className={`h-3.5 w-3.5 transition-transform ${advancedOpen ? 'rotate-90' : ''}`} />
-            安全与兼容
-            {!advancedOpen && state.legacySecondScreen ? (
-              <span className="ml-1.5 text-[11px] font-normal text-[var(--er-warn)]">已允许旧版接收端</span>
-            ) : null}
+            配对安全
           </button>
           {advancedOpen && (
             <div className="mt-2.5 rounded-[14px] shadow-[0_0_0_0.5px_var(--er-border)]">
-              {native.lanSetLegacySecondScreen ? (
-                <div className="flex items-center justify-between gap-4 px-3.5 py-2.5">
-                  <div className="min-w-0">
-                    <div className="text-[13px] font-semibold text-[var(--er-text)]">允许旧版接收端</div>
-                    <div className="mt-0.5 text-[11.5px] text-[var(--er-text-3)]">
-                      兼容未升级的电视应用。画面不加密，批准不会被记住；下一个大版本将移除。
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void onToggleLegacy()}
-                    className={`er-switch shrink-0 ${state.legacySecondScreen ? 'on' : ''}`}
-                    aria-label="允许旧版接收端（未加密）"
-                    aria-pressed={state.legacySecondScreen}
-                  />
-                </div>
-              ) : null}
               {state.hostKeyFingerprint ? (
                 <div className="flex items-center justify-between gap-4 border-t border-[var(--er-border)] px-3.5 py-2.5 first:border-t-0">
                   <div className="min-w-0">

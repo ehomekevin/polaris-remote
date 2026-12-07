@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createRelayPoolService } from '../server/modules/relayPoolService.mjs'
 import {
   isAllowedCandidateLine,
@@ -13,6 +14,8 @@ import {
 import { parseCustomRelayImportJson, toRtcIceServers } from '../shared/customRelayParser.mjs'
 import { parsePort, parseTurnUrl, withTurnTlsUrls } from '../shared/turnUrls.mjs'
 import { selectMediaPath } from '../shared/pathSelector.mjs'
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 async function testRelayPoolAndCfCache() {
   let cfFetchCalls = 0
@@ -266,7 +269,7 @@ async function testDecoupledCommercialExtensionHook() {
   }
 
   // Private directory present in local workspace -> commercial mode loads dynamically with authService
-  if (fs.existsSync(path.join(process.cwd(), 'private', 'commercial', 'index.mjs'))) {
+  if (fs.existsSync(path.join(ROOT, 'private'))) {
     const authDeps = {
       peersByClientId: new Map(),
       authToken: 'test',
@@ -276,7 +279,7 @@ async function testDecoupledCommercialExtensionHook() {
       onPeersUpdated: () => {},
     }
     const commercial = await loadCommercialExtension({
-      rootDir: process.cwd(),
+      rootDir: ROOT,
       authDeps,
     })
     assert.equal(commercial.enabled, true)
@@ -285,13 +288,15 @@ async function testDecoupledCommercialExtensionHook() {
 
     // Explicit community edition must ignore private/commercial even when present locally
     const forcedCommunity = await loadCommercialExtension({
-      rootDir: process.cwd(),
+      rootDir: ROOT,
       edition: 'community',
       authDeps,
     })
     assert.equal(forcedCommunity.enabled, false)
     assert.equal(forcedCommunity.edition, 'community')
     assert.equal(forcedCommunity.authEnabled, false)
+  } else {
+    console.log('[SKIP] Relay 4b. Commercial extension loading (private/commercial/index.mjs): private/ is not present (open-source snapshot)')
   }
 
   console.log('[PASS] Relay 4. Decoupled commercial extension fallback (community vs private)')

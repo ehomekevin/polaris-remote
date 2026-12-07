@@ -305,6 +305,8 @@ async function testPluginCenterAndUniversalControl(tempHome) {
         )
         assert.equal(winOut.ok, true)
         assert.ok(Array.isArray(winOut.windows))
+      } else {
+        console.log('[SKIP] 15a. Media engine --list-windows (native/bin/easyremote-media-engine): binary is not built')
       }
     }
   } finally {
@@ -2851,10 +2853,9 @@ async function testAirDropLanHostAndUnifiedMesh(tempHome) {
       assert.ok(hostClient.messages.some((m) => m.type === WS_TYPES.REGISTERED && m.peer?.clientId === 'er_lan_host_1'))
       assert.ok(ctrlClient.messages.some((m) => m.type === WS_TYPES.REGISTERED && m.peer?.clientId === 'er_lan_ctrl_2'))
 
-      const latestCtrlPeers = [...ctrlClient.messages].reverse().find((m) => m.type === WS_TYPES.PEERS_LIST)
-      assert.ok(latestCtrlPeers, 'Expected controller to receive peers:list')
-      // An endpoint (P5) describes only its own device; the visitor itself is never listed.
-      assert.deepEqual(latestCtrlPeers.peers.map((p) => p.clientId), ['er_lan_host_1'])
+      for (const client of [hostClient, ctrlClient]) {
+        assert.ok(!client.messages.some((m) => m.type === WS_TYPES.PEERS_LIST), 'endpoint registration sends no peer list')
+      }
       const ctrlRegistered = ctrlClient.messages.find((m) => m.type === WS_TYPES.REGISTERED)
       assert.equal(ctrlRegistered?.endpoint, 1)
       assert.equal(ctrlRegistered?.host?.clientId, 'er_lan_host_1')
@@ -3177,10 +3178,9 @@ async function testHubAuthorizationHardening(tempHome) {
     await sleep(120)
     assert.equal(lanHost.wsPeers.get('hub_host_1').meta.verifiedPublicKeyHex, victimId.publicKeyHex)
     assert.equal(bystander.messages.find((m) => m.type === 'register:auth_result')?.ok, true)
-    const peersSeen = [...attacker.messages].reverse().find((m) => m.type === WS_TYPES.PEERS_LIST)
-    assert.deepEqual(peersSeen.peers.map((p) => p.clientId), ['hub_host_1'], 'visitors are never listed')
-    assert.equal(peersSeen.peers[0].verifiedPublicKeyHex, victimId.publicKeyHex)
-    assert.equal(attacker.messages.find((m) => m.type === WS_TYPES.REGISTERED)?.host?.clientId, 'hub_host_1')
+    const endpointHost = attacker.messages.find((m) => m.type === WS_TYPES.REGISTERED)?.host
+    assert.equal(endpointHost?.clientId, 'hub_host_1')
+    assert.equal(endpointHost.verifiedPublicKeyHex, victimId.publicKeyHex)
 
     // A signature bound to another connection's nonce is rejected.
     send(attacker, signRegister(victimId, nonceOf(bystander), 'hub_attacker_1'))
@@ -3234,6 +3234,7 @@ async function testHubAuthorizationHardening(tempHome) {
     send(host, { type: WS_TYPES.SESSION_ACCEPT, toClientId: 'hub_attacker_1', sessionId: 'hub_sess_1' })
     await sleep(60)
     const upd = [...bystander.messages].reverse().find((m) => m.type === 'host:update')
+    assert.ok(!bystander.messages.some((m) => m.type === WS_TYPES.PEERS_LIST), 'descriptor updates send no peer list')
     assert.equal(upd?.host?.status, 'controlled')
     assert.equal(upd?.host?.controlledByClientId, 'hub_attacker_1')
 
@@ -3357,6 +3358,10 @@ async function testCredentialScopeDiscoveryAndPairingProof() {
   // P0-6: secrets only reach the authority hub
   // SignalingClient secret-free register by default: behavior test 22.
   const appSrc = fs.readFileSync(path.join(ROOT, 'src', 'context', 'AppContext.tsx'), 'utf8')
+  const migration = appSrc.slice(appSrc.indexOf('const peerLanHubCheckedRef'), appSrc.indexOf('const refreshPeerTrustState'))
+  assert.match(migration, /activeBackboneNodeId: cloud \? cloud.id : 'node-lan'/)
+  assert.doesNotMatch(migration, /pushToast\(/, 'startup migration must not show the retired LAN notice')
+
   assert.match(appSrc, /const tokenForUrl = authority \? settings\.signalingToken \|\| '' : ''/)
   // P4 (D1b): the assist code only reaches this device's own hub over IPC; no socket client is told to send it
   // unless it is the authority hub.
@@ -3391,6 +3396,11 @@ async function testCredentialScopeDiscoveryAndPairingProof() {
   const realFetch = globalThis.fetch
   try {
     const created = lanHost.createPairingCode({ ttlMs: 60_000 })
+    const legacyClaim = await fetch(`http://localhost:${lanHost.port}/api/v1/lan/pair/claim`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: created.code, devicePublicKeyHex: devPub }),
+    })
+    assert.equal(legacyClaim.status, 400, 'even a valid code cannot authorize a plaintext device claim')
     let capturedBody = ''
     globalThis.fetch = async (url, init) => {
       capturedBody = String(init?.body || '')
@@ -3471,12 +3481,12 @@ async function testSecondScreenAuthAndTopology(tempHome) {
   const last = (client, type) => [...client.messages].reverse().find((m) => m.type === type)
 
   // ---------- LocalLanHost hosts the second screen ----------
-  // Without receiver trust injected (P7 wiring off): the pre-P7 contract. The P7 device endpoint is test 19d.
+  // A LAN endpoint without receiver trust must still reject both legacy socket roles.
   const lanHost = new LocalLanHost({ deviceName: 'SS-Host', osName: 'macos', allowLanDiscovery: false })
   await lanHost.start({ preferredPort: 0, discoveryPort: 0 })
   const httpBase = `http://127.0.0.1:${lanHost.port}`
   const lanWs = `ws://127.0.0.1:${lanHost.port}`
-  let host, rA, rB, rC, hostStreamBad, hostStreamGood
+  let host, receiver, stream
   try {
     assert.equal(lanHost.getStatus().secondScreenHub, true)
     assert.equal((await fetch(`${httpBase}${API_PATHS.SECOND_SCREEN_HTML}`)).status, 200)
@@ -3492,7 +3502,8 @@ async function testSecondScreenAuthAndTopology(tempHome) {
     assert.equal(created.ok, true)
     assert.match(created.session.token, /^ss_[0-9a-f]{32}$/)
     assert.notEqual(created.session.token, 'ss_chosen_by_caller')
-    assert.match(created.session.hostKey, /^[0-9a-f]{32}$/)
+    assert.equal('hostKey' in created.session, false)
+    assert.equal(new URL(created.session.lanUrl).searchParams.has('token'), false)
     assert.equal(created.session.lanUrl.includes('auth='), false)
     const withOrigin = await fetch(`${httpBase}${API_PATHS.SECOND_SCREEN_SESSION}`, {
       method: 'POST',
@@ -3506,87 +3517,21 @@ async function testSecondScreenAuthAndTopology(tempHome) {
     send(host, { type: WS_TYPES.REGISTER, clientId: 'ss_host_1', codeId: '123456789', name: 'host', os: 'macos', runtime: 'electron' })
     await sleep(60)
 
-    // Token-less join -> pending pair request shown to the local host, not attached to any session.
-    rA = await openWs(`${lanWs}${API_PATHS.SECOND_SCREEN_WS}`)
-    send(rA, { type: WS_TYPES.SECOND_SCREEN_JOIN, screen: { deviceLabel: 'Living Room TV' } })
+    receiver = await openWs(`${lanWs}${API_PATHS.SECOND_SCREEN_WS}`)
+    for (const token of ['', ssToken]) {
+      receiver.messages.length = 0
+      send(receiver, { type: WS_TYPES.SECOND_SCREEN_JOIN, token })
+      await sleep(80)
+      const reply = last(receiver, WS_TYPES.SECOND_SCREEN_JOINED)
+      assert.equal(reply?.error, 'UPGRADE_REQUIRED')
+      assert.equal(reply.pairCode, undefined)
+      assert.equal(last(host, WS_TYPES.SECOND_SCREEN_PAIR_REQUEST), undefined)
+    }
+    stream = await openWs(`${lanWs}${API_PATHS.SECOND_SCREEN_HOST_WS}?ssToken=${ssToken}`)
     await sleep(80)
-    const pendingA = last(rA, WS_TYPES.SECOND_SCREEN_JOINED)
-    assert.equal(pendingA.ok, false)
-    assert.equal(pendingA.waiting, true)
-    assert.match(String(pendingA.pairCode), /^\d{6}$/)
-    const pairReq = last(host, WS_TYPES.SECOND_SCREEN_PAIR_REQUEST)
-    assert.ok(pairReq?.pairId, 'host must be asked to approve the receiver')
-    assert.equal(pairReq.pairCode, pendingA.pairCode)
-    assert.equal(pairReq.deviceLabel, 'Living Room TV')
-
-    // A receiver socket cannot approve anyone; the host can.
-    rB = await openWs(`${lanWs}${API_PATHS.SECOND_SCREEN_WS}`)
-    send(rB, { type: WS_TYPES.SECOND_SCREEN_PAIR_DECISION, pairId: pairReq.pairId, approve: true })
-    await sleep(60)
-    assert.equal(rA.messages.some((m) => m.type === WS_TYPES.SECOND_SCREEN_JOINED && m.ok), false)
-    send(host, { type: WS_TYPES.SECOND_SCREEN_PAIR_DECISION, pairId: pairReq.pairId, approve: true, token: ssToken })
-    await sleep(80)
-    const joinedA = last(rA, WS_TYPES.SECOND_SCREEN_JOINED)
-    assert.equal(joinedA.ok, true, 'approved receiver is attached')
-    assert.equal(joinedA.session.token, ssToken)
-    assert.ok(host.messages.some((m) => m.type === WS_TYPES.SECOND_SCREEN_CLIENT_JOINED))
-
-    // Receiver B joins with the token. Receivers cannot impersonate the host.
-    send(rB, { type: WS_TYPES.SECOND_SCREEN_JOIN, token: ssToken })
-    await sleep(60)
-    assert.equal(last(rB, WS_TYPES.SECOND_SCREEN_JOINED)?.ok, true)
-    const bBefore = rB.messages.length
-    send(rA, { type: WS_TYPES.SECOND_SCREEN_FRAME, token: ssToken, packetType: 3, base64: 'AAAA' })
-    send(rA, { type: WS_TYPES.SECOND_SCREEN_TOAST, token: ssToken, message: 'phish' })
-    send(rA, { type: WS_TYPES.SECOND_SCREEN_RECONFIGURED, token: ssToken, width: 10, height: 10 })
-    await sleep(80)
-    assert.equal(
-      rB.messages.slice(bBefore).some((m) => [WS_TYPES.SECOND_SCREEN_FRAME, WS_TYPES.SECOND_SCREEN_TOAST, WS_TYPES.SECOND_SCREEN_RECONFIGURED].includes(m.type)),
-      false,
-      'receiver-sent host messages must be dropped'
-    )
-
-    // Input only from joined receivers.
-    rC = await openWs(`${lanWs}${API_PATHS.SECOND_SCREEN_WS}`)
-    send(rC, { type: WS_TYPES.SECOND_SCREEN_INPUT, token: ssToken, payload: { type: 'mouse_move', nx: 0.1, ny: 0.1 } })
-    await sleep(60)
-    assert.equal(host.messages.some((m) => m.type === WS_TYPES.SECOND_SCREEN_INPUT), false, 'unjoined socket input is dropped')
-    send(rA, { type: WS_TYPES.SECOND_SCREEN_INPUT, token: ssToken, payload: { type: 'mouse_move', nx: 0.2, ny: 0.2 } })
-    await sleep(60)
-    assert.ok(host.messages.some((m) => m.type === WS_TYPES.SECOND_SCREEN_INPUT && m.payload?.nx === 0.2))
-
-    // RTC signaling flows both ways.
-    send(host, { type: WS_TYPES.SECOND_SCREEN_RTC, token: ssToken, receiverId: joinedA.receiverId, signal: { sdp: { type: 'offer' } } })
-    send(rA, { type: WS_TYPES.SECOND_SCREEN_RTC, token: ssToken, signal: { sdp: { type: 'answer' } } })
-    await sleep(80)
-    assert.ok(rA.messages.some((m) => m.type === WS_TYPES.SECOND_SCREEN_RTC && m.signal?.sdp?.type === 'offer'))
-    assert.ok(host.messages.some((m) => m.type === WS_TYPES.SECOND_SCREEN_RTC && m.signal?.sdp?.type === 'answer'))
-
-    // Host frames reach receivers.
-    send(host, { type: WS_TYPES.SECOND_SCREEN_TOAST, token: ssToken, message: 'hello' })
-    await sleep(60)
-    assert.ok(rB.messages.some((m) => m.type === WS_TYPES.SECOND_SCREEN_TOAST && m.message === 'hello'))
-
-    // Native host stream needs the hostKey (receivers know the token, not the key).
-    hostStreamBad = await openWs(`${lanWs}${API_PATHS.SECOND_SCREEN_HOST_WS}?ssToken=${ssToken}`)
-    hostStreamGood = await openWs(`${lanWs}${API_PATHS.SECOND_SCREEN_HOST_WS}?ssToken=${ssToken}&ssKey=${created.session.hostKey}`)
-    await sleep(80)
-    assert.notEqual(hostStreamBad.ws.readyState, WebSocket.OPEN, 'host stream without hostKey is closed')
-    assert.equal(hostStreamGood.ws.readyState, WebSocket.OPEN)
-
-    // Host restarts its session (e.g. resolution change): attached receivers follow to the same host's next session,
-    // but never to a session of another host.
-    lanHost.deleteSecondScreenSession(ssToken)
-    await sleep(40)
-    const other = lanHost.createSecondScreenSession({ hostClientId: 'someone_else' })
-    await sleep(40)
-    assert.equal(rB.messages.some((m) => m.type === WS_TYPES.SECOND_SCREEN_JOINED && m.ok && m.session?.token === other.token), false)
-    const next = lanHost.createSecondScreenSession({ hostClientId: 'ss_host_1' })
-    await sleep(60)
-    assert.ok(rB.messages.some((m) => m.type === WS_TYPES.SECOND_SCREEN_CLOSED), 'receiver is told the old session closed')
-    assert.equal(last(rB, WS_TYPES.SECOND_SCREEN_JOINED)?.session?.token, next.token, 'receiver re-attaches to the same host')
+    assert.notEqual(stream.ws.readyState, WebSocket.OPEN)
   } finally {
-    closeAll(host, rA, rB, rC, hostStreamBad, hostStreamGood)
+    closeAll(host, receiver, stream)
     lanHost.dispose()
   }
 
@@ -3594,11 +3539,16 @@ async function testSecondScreenAuthAndTopology(tempHome) {
   const port = 24446 + Math.floor(Math.random() * 800)
   const srvHome = path.join(tempHome, 'ss-auth-server')
   fs.mkdirSync(srvHome, { recursive: true })
-  const proc = await startIsolatedServer(srvHome, port, { EASYREMOTE_AUTH_TOKEN: 'ss-secret' })
+  const hubCredential = crypto.randomUUID()
+  const proc = await startIsolatedServer(srvHome, port, { EASYREMOTE_AUTH_TOKEN: hubCredential })
+  let sessionLogs = ''
+  for (const pipe of [proc.stdout, proc.stderr]) pipe.on('data', (chunk) => { sessionLogs += chunk })
+  const page = await fetch(`http://localhost:${port}${API_PATHS.SECOND_SCREEN_HTML}`)
+  assert.equal(page.headers.get('referrer-policy'), 'no-referrer')
   let srvHost, srvForger, srvRecv, srvRecvOk
   try {
     const created = await (
-      await fetch(`http://127.0.0.1:${port}${API_PATHS.SECOND_SCREEN_SESSION}?token=ss-secret`, {
+      await fetch(`http://127.0.0.1:${port}${API_PATHS.SECOND_SCREEN_SESSION}?token=${hubCredential}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ hostClientId: 'srv_ss_host' }),
@@ -3606,6 +3556,15 @@ async function testSecondScreenAuthAndTopology(tempHome) {
     ).json()
     assert.equal(created.ok, true)
     assert.equal(created.session.lanUrl.includes('auth='), false, 'server must not embed its auth token in the receiver link')
+    assert.ok(created.session.hostKey, 'cloud session still issues a distinct host stream credential')
+    assert.equal(new URL(created.session.lanUrl).searchParams.get('token'), created.session.token)
+    const hostUrl = new URL(API_PATHS.SECOND_SCREEN_HOST_WS, `ws://localhost:${port}`)
+    hostUrl.searchParams.set('ssToken', created.session.token)
+    const openHostStream = () => new WebSocket(hostUrl, { headers: { Authorization: `Bearer ${hubCredential}` } })
+    const noKey = openHostStream()
+    const denied = new Promise((resolve, reject) => noKey.once('close', resolve).once('error', reject))
+    hostUrl.searchParams.set('ssKey', created.session.hostKey)
+    assert.equal(await denied, 4004)
     srvRecv = await openWs(`ws://127.0.0.1:${port}${API_PATHS.SECOND_SCREEN_WS}`)
     send(srvRecv, { type: WS_TYPES.SECOND_SCREEN_JOIN })
     await sleep(80)
@@ -3619,13 +3578,13 @@ async function testSecondScreenAuthAndTopology(tempHome) {
     send(srvRecv, { type: WS_TYPES.SECOND_SCREEN_HELLO, ...v2Hello })
     await sleep(80)
     assert.equal(last(srvRecv, WS_TYPES.SECOND_SCREEN_JOINED).error, 'V2_UNSUPPORTED')
-    const srvHealth = await (await fetch(`http://127.0.0.1:${port}/health?token=ss-secret`)).json()
+    const srvHealth = await (await fetch(`http://127.0.0.1:${port}/health?token=${hubCredential}`)).json()
     assert.equal(srvHealth.capabilities.secondScreenLegacy, 1, 'compatibility switch defaults on in P7')
 
     srvRecvOk = await openWs(`ws://127.0.0.1:${port}${API_PATHS.SECOND_SCREEN_WS}`)
     send(srvRecvOk, { type: WS_TYPES.SECOND_SCREEN_JOIN, token: created.session.token })
-    srvForger = await openWs(`ws://127.0.0.1:${port}/?token=ss-secret`)
-    srvHost = await openWs(`ws://127.0.0.1:${port}/?token=ss-secret`)
+    srvForger = await openWs(`ws://127.0.0.1:${port}/?token=${hubCredential}`)
+    srvHost = await openWs(`ws://127.0.0.1:${port}/?token=${hubCredential}`)
     await sleep(40)
     send(srvForger, { type: WS_TYPES.REGISTER, clientId: 'srv_forger', codeId: '111111111', name: 'f', os: 'macos', runtime: 'web' })
     send(srvHost, { type: WS_TYPES.REGISTER, clientId: 'srv_ss_host', codeId: '222222222', name: 'h', os: 'macos', runtime: 'electron' })
@@ -3635,6 +3594,37 @@ async function testSecondScreenAuthAndTopology(tempHome) {
     await sleep(80)
     assert.equal(srvRecvOk.messages.some((m) => m.message === 'forged'), false, 'non-host peer cannot push to receivers')
     assert.ok(srvRecvOk.messages.some((m) => m.message === 'genuine'))
+    const withKey = openHostStream()
+    try {
+      await new Promise((resolve, reject) => withKey.once('open', resolve).once('error', reject))
+      const frame = Buffer.from([3, 42, 17])
+      withKey.send(frame)
+      await sleep(100)
+      assert.ok(srvRecvOk.messages.some((m) => m.binary && m.buf.equals(frame)), 'authorized host stream delivers the frame')
+      assert.ok(!srvRecv.messages.some((m) => m.binary), 'unjoined receiver cannot see frames')
+      send(srvHost, { type: WS_TYPES.SECOND_SCREEN_ERROR, token: created.session.token,
+        message: `capture failed ${created.session.token} ${created.session.hostKey}` })
+      await sleep(80)
+      const failure = last(srvRecvOk, WS_TYPES.SECOND_SCREEN_ERROR)
+      assert.match(failure.message, /capture failed/)
+      assert.match(sessionLogs, /first binary frame session=/)
+      for (const secret of [created.session.token, created.session.hostKey]) {
+        assert.ok(!sessionLogs.includes(secret))
+        assert.ok(!JSON.stringify(failure).includes(secret))
+      }
+    } finally {
+      withKey.close()
+    }
+    const joined = last(srvRecvOk, WS_TYPES.SECOND_SCREEN_JOINED)
+    assert.equal(joined.ok, true)
+    send(srvHost, { type: WS_TYPES.SECOND_SCREEN_RTC, token: created.session.token, receiverId: joined.receiverId, signal: { sdp: { type: 'offer' } } })
+    send(srvRecvOk, { type: WS_TYPES.SECOND_SCREEN_RTC, token: created.session.token, signal: { sdp: { type: 'answer' } } })
+    send(srvRecvOk, { type: WS_TYPES.SECOND_SCREEN_TOAST, token: created.session.token, message: 'wrong-role' })
+    await sleep(80)
+    assert.equal(last(srvRecvOk, WS_TYPES.SECOND_SCREEN_RTC)?.signal?.sdp?.type, 'offer')
+    assert.equal(last(srvHost, WS_TYPES.SECOND_SCREEN_RTC)?.signal?.sdp?.type, 'answer')
+    assert.ok(!srvRecvOk.messages.some((m) => m.message === 'wrong-role'))
+
   } finally {
     closeAll(srvHost, srvForger, srvRecv, srvRecvOk)
     proc.kill()
@@ -3666,7 +3656,12 @@ async function testSecondScreenAuthAndTopology(tempHome) {
   }
 
   // Edge relays: the installable manifest never echoes credentials either.
+  // The commercial worker lives under private/, which scripts/sync-public-repo.mjs omits from the public repo.
   for (const rel of ['deploy/cloudflare-edge/src/index.ts', 'private/commercial/cloudflare-edge-index.ts']) {
+    if (rel.startsWith('private/') && !fs.existsSync(path.join(ROOT, 'private'))) {
+      console.log(`[SKIP] 19a. Edge relay manifest credential echo (${rel}): private/ is not present (open-source snapshot)`)
+      continue
+    }
     assert.doesNotMatch(fs.readFileSync(path.join(ROOT, rel), 'utf8'), /second-screen\?auth=/, rel)
   }
 
@@ -3744,7 +3739,6 @@ async function startV2HubHarness() {
   hostKey.deviceLink = rh.signDeviceLink(device, hostKey.publicKeyHex)
   const trusted = new Map()
   const audits = []
-  const flags = { legacy: true }
   const hostMsgs = []
   const hostWs = { OPEN: 1, readyState: 1, send: (raw) => hostMsgs.push(JSON.parse(raw)) }
   const peers = new Map([['host_1', { ws: hostWs }]])
@@ -3780,10 +3774,8 @@ async function startV2HubHarness() {
     sendJson,
     sendHttpJson: () => {},
     readBodyJson: async () => ({}),
-    allowPairing: true,
     getHostPeers: () => [peers.get('host_1')],
     receiverTrust,
-    legacyMode: () => flags.legacy,
   })
   let seq = 0
   wss.on('connection', (ws) => {
@@ -3804,11 +3796,19 @@ async function startV2HubHarness() {
     wss.close()
     server.close()
   }
-  return { hub, url, hostKey, trusted, audits, flags, hostMsgs, hostWs, hostState, decide, lastHost, close }
+  return { hub, url, hostKey, trusted, audits, hostMsgs, hostWs, hostState, decide, lastHost, close }
 }
 
 /** D4b: a paired TV controls this computer's main screen (LAN closure). */
 async function testTvControlMode(tempHome) {
+  const activity = fs.readFileSync(path.join(ROOT, 'tv-android/src/com/polaris/tv/MainActivity.java'), 'utf8')
+  assert.doesNotMatch(activity, /boundHandshakeWait/)
+  assert.match(activity, /handshakeDeadline\.begin\(gen\)[\s\S]*?handshakeDeadline\.expire\(gen\)[\s\S]*?client\.connectAsync\(\)/)
+  assert.match(activity, /rec = rl\.open\(data\)[\s\S]*?handshakeDeadline\.finish\(connGen\)/)
+  assert.doesNotMatch(activity, /"second_screen:join"|fallBackToLegacy/, 'TV cannot join a desktop without the receiver handshake')
+  assert.match(activity, /if \(!sealed\) \{[\s\S]*?if \(records != null\) return;/)
+  assert.match(activity, /if \(rl == null\) return;[^]*?rec = rl\.open\(data\)/)
+
   const rc = await import('../shared/receiverControl.mjs')
   const rh = await import('../shared/receiverHandshake.mjs')
   const pt = await import('../shared/peerTrust.mjs')
@@ -4173,7 +4173,7 @@ async function testSecondScreenReceiverTrustV2() {
   const rh = await import('../shared/receiverHandshake.mjs')
   const pt = await import('../shared/peerTrust.mjs')
   const harness = await startV2HubHarness()
-  const { hub, url, hostKey, trusted, audits, flags, hostMsgs, hostWs, hostState, decide, lastHost } = harness
+  const { hub, url, hostKey, trusted, audits, hostMsgs, hostWs, hostState, decide, lastHost } = harness
   const opened = []
   try {
     // 1. Unknown key: challenge -> auth -> pair_pending; the host sees the same six digits the receiver computed.
@@ -4349,27 +4349,6 @@ async function testSecondScreenReceiverTrustV2() {
     assert.ok(tv4.last(WS_TYPES.SECOND_SCREEN_PAIR_PENDING), 'a revoked key pairs again')
     assert.equal(lastHost(WS_TYPES.SECOND_SCREEN_PAIR_REQUEST).pairCode, tv4.code)
 
-    // 12. Compatibility switch on: a legacy join still works (plaintext), flagged and audited, approval not stored.
-    const legacyR = await openWs(url)
-    opened.push(legacyR)
-    legacyR.ws.send(JSON.stringify({ type: WS_TYPES.SECOND_SCREEN_JOIN, token: s2.token, screen: { deviceLabel: 'Old TV' } }))
-    await sleep(80)
-    assert.equal([...legacyR.messages].reverse().find((m) => m.type === WS_TYPES.SECOND_SCREEN_JOINED)?.ok, true)
-    assert.equal(lastHost(WS_TYPES.SECOND_SCREEN_CLIENT_JOINED).legacy, true)
-    assert.equal(lastHost(WS_TYPES.SECOND_SCREEN_CLIENT_JOINED).encrypted, false)
-    assert.ok(audits.some((a) => a.event === 'second-screen-legacy-join' && a.deviceLabel === 'Old TV'))
-    const legacyPair = await openWs(url)
-    opened.push(legacyPair)
-    legacyPair.ws.send(JSON.stringify({ type: WS_TYPES.SECOND_SCREEN_JOIN, screen: { deviceLabel: 'Old TV 2' } }))
-    await sleep(80)
-    assert.equal(lastHost(WS_TYPES.SECOND_SCREEN_PAIR_REQUEST).legacy, true)
-    const trustedBefore = trusted.size
-    decide(lastHost(WS_TYPES.SECOND_SCREEN_PAIR_REQUEST).pairId, true)
-    await sleep(60)
-    assert.equal(trusted.size, trustedBefore, 'legacy approval is not remembered')
-
-    // 13. Compatibility switch off: any join without the v2 handshake is refused.
-    flags.legacy = false
     const refused = await openWs(url)
     opened.push(refused)
     refused.ws.send(JSON.stringify({ type: WS_TYPES.SECOND_SCREEN_JOIN, token: s2.token }))
@@ -4383,7 +4362,6 @@ async function testSecondScreenReceiverTrustV2() {
     opened.push(v2Still)
     await sleep(100)
     assert.ok(v2Still.last(WS_TYPES.SECOND_SCREEN_PAIR_PENDING))
-    flags.legacy = true
   } finally {
     for (const o of opened) {
       try {
@@ -4408,7 +4386,7 @@ async function testSecondScreenReceiverTrustV2() {
   const hello = rh.createReceiverHello({ key: rh.generateP256Identity() }).hello
   plain.handleWsMessage(fake, { type: WS_TYPES.SECOND_SCREEN_HELLO, ...hello }, { attachedSecondScreenToken: null }, '1.2.3.4', {})
   assert.equal(fake.out[0].error, 'V2_UNSUPPORTED')
-  console.log('[PASS] 19b. Second screen v2 receivers: P-256 handshake, six-digit pairing, sealed records, known keys, replay, pacing before sealing, revocation kick, legacy switch on/off')
+  console.log('[PASS] 19b. Second screen v2 receivers: P-256 handshake, six-digit pairing, sealed records, known keys, replay, pacing before sealing, revocation kick, legacy joins refused')
 }
 
 /** P7 browser receiver page scripts (server/secondScreenTrust.js + the pure-JS shim) in Node: WebCrypto and shim. */
@@ -4661,14 +4639,12 @@ async function testSecondScreenDeviceEndpoint(tempHome) {
     audit: (event, d) => audits.push({ event, ...d }),
     onChanged: (info) => changed.push(info),
   })
-  let legacy = true
   const lanHost = new LocalLanHost({
     deviceName: 'P7-Host',
     osName: 'macos',
     allowLanDiscovery: true,
     peerTrust: pt,
     receiverTrust,
-    legacySecondScreen: () => legacy,
   })
   await lanHost.start({ preferredPort: 0, discoveryPort: 0 })
   const lanWs = `ws://127.0.0.1:${lanHost.port}`
@@ -4684,7 +4660,7 @@ async function testSecondScreenDeviceEndpoint(tempHome) {
     await sleep(80)
     assert.notEqual(hostWs.ws.readyState, WebSocket.OPEN, 'no loopback host-stream socket on a device endpoint')
     assert.equal(lanHost.getStatus().secondScreenReceiverTrust, true)
-    assert.equal(lanHost.getStatus().legacySecondScreen, true)
+    assert.equal('legacySecondScreen' in lanHost.getStatus(), false)
 
     // Beacon: receiverTrust 2 and the receiver-facing key fingerprint.
     const beacon = await new Promise((resolve) => {
@@ -4752,8 +4728,7 @@ async function testSecondScreenDeviceEndpoint(tempHome) {
     await sleep(150)
     assert.ok(tvAgain.last(WS_TYPES.SECOND_SCREEN_PAIR_PENDING), 'after revocation the receiver must pair again')
 
-    // Compatibility switch read live: off -> a legacy join gets UPGRADE_REQUIRED.
-    legacy = false
+    // A tokenless legacy join cannot create a pairing request.
     const old = await openWs(`${lanWs}${API_PATHS.SECOND_SCREEN_WS}`)
     opened.push(old)
     old.ws.send(JSON.stringify({ type: WS_TYPES.SECOND_SCREEN_JOIN, screen: { deviceLabel: 'Old TV' } }))
@@ -4769,10 +4744,13 @@ async function testSecondScreenDeviceEndpoint(tempHome) {
     lanHost.dispose()
   }
 
+  const app = fs.readFileSync(path.join(ROOT, 'src/context/AppContext.tsx'), 'utf8')
+  assert.ok(app.includes("if (msg.v !== 2 || typeof msg.pairCode !== 'string' || !/^\\d{6}$/.test(msg.pairCode)) return"),
+    'only an authenticated pairing request with a six-digit comparison code may be displayed')
+
   // Main-process and renderer wiring.
   const agent = fs.readFileSync(path.join(ROOT, 'electron/hostAgent.cjs'), 'utf8')
   assert.match(agent, /subs\.localLanMod\.createReceiverTrustDeps\(/)
-  assert.match(agent, /legacySecondScreen: \(\) => subs\.configStore\.loadConfig\(\)\.legacySecondScreen !== false/)
   assert.match(agent, /this\.localLanHostRef\?\.attachLocalSecondScreenHostStream\(String\(directToken\)\)/)
   assert.match(agent, /kickSecondScreenReceiver\(prev\.publicKeyHex\)/)
   const ctl = fs.readFileSync(path.join(ROOT, 'src/context/useSecondScreenController.ts'), 'utf8')
@@ -4780,7 +4758,7 @@ async function testSecondScreenDeviceEndpoint(tempHome) {
   assert.doesNotMatch(ctl, /ws:\/\/127\.0\.0\.1:\$\{transport\.port\}\/second-screen-host-ws/)
   const preload = fs.readFileSync(path.join(ROOT, 'electron/preload.cjs'), 'utf8')
   assert.match(preload, /lanSecondScreenReceivers: \(\) => ipcRenderer\.invoke\('native:lanSecondScreenReceivers'\)/)
-  console.log('[PASS] 19d. LAN device endpoint (P7): no hostKey / token links, in-process host stream, beacon receiverTrust, pairing into the trust store, revocation kick, live legacy switch')
+  console.log('[PASS] 19d. LAN device endpoint (P7): no hostKey / token links, in-process host stream, beacon receiverTrust, pairing into the trust store, revocation kick, legacy joins refused')
 }
 
 async function testCredentialsOutOfUrl(tempHome) {

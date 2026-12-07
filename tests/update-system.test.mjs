@@ -231,6 +231,8 @@ async function testServerManifestEndpointsAndClientRangeResume() {
       const regJson = await regRes.json()
       assert.equal(regRes.status, 200)
       userAccountToken = regJson.account.token
+    } else {
+      console.log('[SKIP] Update 2a. Commercial account token registration: account auth is not enabled (authEnabled=false)')
     }
 
     // Initial GET -> 404 no-manifest

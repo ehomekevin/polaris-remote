@@ -240,7 +240,6 @@ contextBridge.exposeInMainWorld('easyRemoteNative', {
   lanClaimPairCode: (opts) => ipcRenderer.invoke('native:lanClaimPairCode', opts),
   lanSecondScreenSession: (opts) => ipcRenderer.invoke('native:lanSecondScreenSession', opts),
   lanSecondScreenReceivers: () => ipcRenderer.invoke('native:lanSecondScreenReceivers'),
-  lanSetLegacySecondScreen: (enabled) => ipcRenderer.invoke('native:lanSetLegacySecondScreen', enabled),
   lanSearchTvs: () => ipcRenderer.invoke('native:lanSearchTvs'),
   lanInviteTv: (address) => ipcRenderer.invoke('native:lanInviteTv', address),
   lanSetReceiverControl: (publicKeyHex, mode) => ipcRenderer.invoke('native:lanSetReceiverControl', publicKeyHex, mode),

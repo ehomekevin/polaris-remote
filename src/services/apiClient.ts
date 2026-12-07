@@ -1,3 +1,4 @@
+import { withSecondScreenRoute } from '../../shared/secondScreenRoute.mjs'
 import { API_PATHS, AUTH_HEADERS } from '../../shared/protocol.mjs'
 import { DEFAULT_LOCAL_HTTP_URL } from '../../shared/endpoints.mjs'
 
@@ -141,19 +142,20 @@ export function createSecondScreenSession(
     height: number
     fps: number
     orientation?: string
-  }
+  },
+  route?: string
 ) {
   return apiRequest<{ ok: boolean; session?: Record<string, any>; message?: string }>(
     ctx,
-    API_PATHS.SECOND_SCREEN_SESSION,
+    withSecondScreenRoute(API_PATHS.SECOND_SCREEN_SESSION, route),
     { method: 'POST', body }
   )
 }
 
-export function deleteSecondScreenSession(ctx: ApiClientContext, token: string) {
+export function deleteSecondScreenSession(ctx: ApiClientContext, token: string, route?: string) {
   return apiRequest<{ ok: boolean }>(
     ctx,
-    `${API_PATHS.SECOND_SCREEN_SESSION}?token=${encodeURIComponent(token)}`,
+    withSecondScreenRoute(`${API_PATHS.SECOND_SCREEN_SESSION}?token=${encodeURIComponent(token)}`, route),
     { method: 'DELETE' }
   )
 }

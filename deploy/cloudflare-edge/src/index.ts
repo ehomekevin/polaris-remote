@@ -2,6 +2,7 @@ import { DurableObject } from 'cloudflare:workers'
 import { getDefaultIceServers } from '../../../shared/endpoints.mjs'
 import { withTurnTlsUrls } from '../../../shared/turnUrls.mjs'
 import { API_PATHS, ERROR_CODES, WS_TYPES } from '../../../shared/protocol.mjs'
+import { WS_AUTH_PROTOCOL, parseWsAuthProtocols } from '../../../shared/wsAuth.mjs'
 import { maskPhone, parseAccountIdentifier } from '../../../shared/accountIdentity.mjs'
 import { sanitizeWorkspaceId } from '../../../shared/tailscale.mjs'
 import { SECOND_SCREEN_HTML, SECOND_SCREEN_SOFT_CRYPTO_JS, SECOND_SCREEN_TRUST_JS } from './secondScreenHtml'
@@ -371,13 +372,28 @@ export class EasyRemoteSignalHub extends DurableObject<Env> {
     return offlineDevices
   }
 
+  /**
+   * Hub token from `Authorization: Bearer` (Node clients) or a Sec-WebSocket-Protocol entry (browser sockets, see
+   * shared/wsAuth.mjs). Never from the URL: request lines land in proxy and server logs.
+   */
   private checkAuth(req: Request): boolean {
     const token = this.env.EASYREMOTE_AUTH_TOKEN
     if (!token) return true
-    const url = new URL(req.url)
-    const qToken = url.searchParams.get('token')
     const auth = req.headers.get('Authorization') || ''
-    return qToken === token || auth === `Bearer ${token}`
+    if (auth === `Bearer ${token}`) return true
+    return parseWsAuthProtocols(req.headers.get('Sec-WebSocket-Protocol')).hubToken === token
+  }
+
+  /** 101 response; selects only the plain auth protocol when offered, never a credential-bearing entry. */
+  private upgradeResponse(req: Request, client: WebSocket): Response {
+    const offered = String(req.headers.get('Sec-WebSocket-Protocol') || '')
+      .split(',')
+      .some((p) => p.trim() === WS_AUTH_PROTOCOL)
+    return new Response(null, {
+      status: 101,
+      webSocket: client,
+      headers: offered ? { 'Sec-WebSocket-Protocol': WS_AUTH_PROTOCOL } : undefined,
+    })
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -393,6 +409,7 @@ export class EasyRemoteSignalHub extends DurableObject<Env> {
         headers: {
           ...corsHeaders(),
           'Content-Type': 'text/html; charset=utf-8',
+          'Referrer-Policy': 'no-referrer',
         },
       })
     }
@@ -425,6 +442,19 @@ export class EasyRemoteSignalHub extends DurableObject<Env> {
           },
         }
       )
+    }
+
+    if (url.pathname === '/second-screen-ws' && request.headers.get('Upgrade') === 'websocket') {
+      const token = url.searchParams.get('ssToken') || ''
+      if (!this.secondScreenSessions.has(token)) {
+        return Response.json({ ok: false, error: 'Invalid second screen session' }, { status: 403 })
+      }
+      const [client, receiver] = Object.values(new WebSocketPair())
+      const att: PeerAttachment = { role: 'second_screen', secondScreenToken: token }
+      this.ctx.acceptWebSocket(receiver, ['second_screen'])
+      receiver.serializeAttachment(att)
+      this.sessions.set(receiver, att)
+      return this.upgradeResponse(request, client)
     }
 
     if (!this.checkAuth(request)) {
@@ -467,18 +497,13 @@ export class EasyRemoteSignalHub extends DurableObject<Env> {
             server.send(chunk)
           }
         }
-        return new Response(null, { status: 101, webSocket: client })
+        return this.upgradeResponse(request, client)
       }
 
       const pair = new WebSocketPair()
       const [client, server] = Object.values(pair)
-      const isSecondScreen = url.pathname === '/second-screen-ws'
-      const ssToken = url.searchParams.get('ssToken') || undefined
-      const att: PeerAttachment = {
-        role: isSecondScreen ? 'second_screen' : 'peer',
-        secondScreenToken: ssToken,
-      }
-      this.ctx.acceptWebSocket(server, [isSecondScreen ? `ss:${ssToken || ''}` : 'peer'])
+      const att: PeerAttachment = { role: 'peer' }
+      this.ctx.acceptWebSocket(server, ['peer'])
       server.serializeAttachment(att)
       this.sessions.set(server, att)
       server.send(
@@ -489,7 +514,7 @@ export class EasyRemoteSignalHub extends DurableObject<Env> {
           lanIps: [],
         })
       )
-      return new Response(null, { status: 101, webSocket: client })
+      return this.upgradeResponse(request, client)
     }
 
     if (url.pathname === '/health') {
@@ -531,7 +556,7 @@ export class EasyRemoteSignalHub extends DurableObject<Env> {
 
     if (url.pathname === '/api/v1/second-screen/session' && request.method === 'POST') {
       const body = (await request.json().catch(() => ({}))) as Record<string, any>
-      const token = body.token || `ss_${crypto.randomUUID().slice(0, 8)}`
+      const token = `ss_${crypto.randomUUID()}`
       const entry = {
         token,
         hostClientId: String(body.hostClientId || ''),
@@ -712,103 +737,53 @@ export class EasyRemoteSignalHub extends DurableObject<Env> {
       return
     }
 
-    if (msg.type === 'ping') {
+    if (msg?.type === 'ping') {
       ws.send(JSON.stringify({ type: 'pong', ts: msg.ts, serverTime: Date.now() }))
       return
     }
 
-    if (msg.type === 'second_screen:join' && msg.token) {
-      const att: PeerAttachment = {
-        role: 'second_screen',
-        secondScreenToken: String(msg.token),
-        receiverId: String(msg.receiverId || crypto.randomUUID().slice(0, 8)),
-      }
-      ws.serializeAttachment(att)
-      this.sessions.set(ws, att)
-      const sess = this.secondScreenSessions.get(String(msg.token))
-      ws.send(
-        JSON.stringify({
-          type: 'second_screen:joined',
-          ok: Boolean(sess),
-          session: sess || null,
-        })
-      )
-      if (sess?.hostClientId) {
-        this.findPeerSocket(sess.hostClientId)?.send(
-          JSON.stringify({ type: 'second_screen:client_joined', token: msg.token, receiverId: att.receiverId })
-        )
-      }
-      return
-    }
-
-    if (msg.type === 'second_screen:rtc_active' && msg.token) {
-      const sess = this.secondScreenSessions.get(String(msg.token))
-      if (sess?.hostClientId) {
-        this.findPeerSocket(sess.hostClientId)?.send(
-          JSON.stringify({ type: 'second_screen:rtc_active', token: sess.token, active: Boolean(msg.active) })
-        )
-      }
-      return
-    }
-
-    if (msg.type === 'second_screen:rtc' && msg.token && msg.signal) {
-      const sess = this.secondScreenSessions.get(String(msg.token))
-      if (!sess) return
-      const senderAtt = (ws.deserializeAttachment() as PeerAttachment | null) || this.sessions.get(ws)
-      if (senderAtt?.role === 'second_screen') {
-        if (sess.hostClientId) {
-          this.findPeerSocket(sess.hostClientId)?.send(
-            JSON.stringify({
-              type: 'second_screen:rtc',
-              token: sess.token,
-              receiverId: senderAtt.receiverId || msg.receiverId || '',
-              signal: msg.signal,
-            })
-          )
+    if (!preAtt || !msg || typeof msg.type !== 'string') return
+    if (preAtt.role === 'second_screen') {
+      const token = preAtt.secondScreenToken
+      const session = token && this.secondScreenSessions.get(token)
+      if (!session || msg.token !== token) return
+      const host = this.findPeerSocket(session.hostClientId)
+      if (msg.type === 'second_screen:join') {
+        if (!host) {
+          ws.send(JSON.stringify({ type: 'second_screen:joined', ok: false, error: 'HOST_OFFLINE' }))
+          return
         }
-      } else {
-        const targetId = msg.receiverId ? String(msg.receiverId) : ''
-        const payload = JSON.stringify({
-          type: 'second_screen:rtc',
-          token: sess.token,
-          signal: msg.signal,
-        })
-        for (const anyWs of this.ctx.getWebSockets()) {
-          const a = (anyWs.deserializeAttachment() as PeerAttachment | null) || this.sessions.get(anyWs)
-          if (
-            a?.role === 'second_screen' &&
-            a.secondScreenToken === String(msg.token) &&
-            anyWs !== ws &&
-            (!targetId || a.receiverId === targetId)
-          ) {
-            anyWs.send(payload)
-            if (targetId) break
-          }
+        if (!preAtt.receiverId) {
+          preAtt.receiverId = crypto.randomUUID()
+          ws.serializeAttachment(preAtt)
+          host?.send(JSON.stringify({ type: 'second_screen:client_joined', token, receiverId: preAtt.receiverId }))
         }
+        ws.send(JSON.stringify({ type: 'second_screen:joined', ok: true, session, receiverId: preAtt.receiverId }))
+        return
+      }
+      if (!preAtt.receiverId) return
+      const identity = { type: msg.type, token, receiverId: preAtt.receiverId }
+      if (msg.type === 'second_screen:rtc' && msg.signal) {
+        host?.send(JSON.stringify({ ...identity, signal: msg.signal }))
+      } else if (msg.type === 'second_screen:rtc_active') {
+        host?.send(JSON.stringify({ ...identity, active: Boolean(msg.active) }))
+      } else if (msg.type === 'second_screen:resize') {
+        host?.send(JSON.stringify({ ...identity, screen: msg.screen }))
+      } else if (msg.type === 'second_screen:request_keyframe') {
+        host?.send(JSON.stringify(identity))
       }
       return
     }
-
-    if (msg.type === 'second_screen:frame' && msg.token) {
-      const frameStr = JSON.stringify(msg)
-      for (const clientWs of this.ctx.getWebSockets(`ss:${msg.token}`)) {
-        clientWs.send(frameStr)
-      }
-      for (const anyWs of this.ctx.getWebSockets()) {
-        const a = anyWs.deserializeAttachment() as PeerAttachment | null
-        if (a?.role === 'second_screen' && a.secondScreenToken === msg.token && anyWs !== ws) {
-          anyWs.send(frameStr)
-        }
-      }
-      return
-    }
-
-    if (msg.type === 'second_screen:input' && msg.token) {
-      const sess = this.secondScreenSessions.get(String(msg.token))
-      if (sess?.hostClientId) {
-        this.findPeerSocket(sess.hostClientId)?.send(
-          JSON.stringify({ ...msg, virtualDisplayId: sess.virtualDisplayId })
-        )
+    if (preAtt.role !== 'peer') return
+    if (msg.type.startsWith('second_screen:')) {
+      const session = this.secondScreenSessions.get(msg.token)
+      if (!preAtt.clientId || preAtt.clientId !== session?.hostClientId) return
+      if (msg.type !== 'second_screen:frame' && msg.type !== 'second_screen:rtc') return
+      for (const receiver of this.ctx.getWebSockets('second_screen')) {
+        const target = receiver.deserializeAttachment() as PeerAttachment | null
+        if (target?.role !== 'second_screen' || !target.receiverId || target.secondScreenToken !== msg.token) continue
+        if (msg.receiverId && msg.receiverId !== target.receiverId) continue
+        receiver.send(JSON.stringify(msg))
       }
       return
     }
@@ -1201,6 +1176,7 @@ export default {
         headers: {
           ...corsHeaders(),
           'Content-Type': 'text/html; charset=utf-8',
+          'Referrer-Policy': 'no-referrer',
         },
       })
     }

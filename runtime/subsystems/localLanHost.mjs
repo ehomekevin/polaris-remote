@@ -176,7 +176,6 @@ export class LocalLanHost {
     reconnectGraceMs = LAN_RECONNECT_GRACE_MS,
     // P7: receiver device keys (createReceiverTrustDeps) and the compatibility switch for pre-P7 receivers.
     receiverTrust = null,
-    legacySecondScreen = true,
     // D4b: TV remote ({ request, ended }); the host agent decides and runs the main-screen stream. Its own endpoint
     // (/tv-remote-ws), never mixed with second screen.
     tvRemote = null,
@@ -193,7 +192,6 @@ export class LocalLanHost {
     this.configStore = configStore
     this.onPairingCompleted = onPairingCompleted
     this.receiverTrust = receiverTrust
-    this.legacySecondScreen = legacySecondScreen
     this.tvRemote = tvRemote
 
     this.server = null
@@ -229,10 +227,8 @@ export class LocalLanHost {
       sendJson: (ws, payload) => this.sendTo(ws, payload),
       sendHttpJson: (res, status, data) => sendJson(res, status, data, { cors: false }),
       readBodyJson: (req) => readJsonBody(req),
-      allowPairing: true,
       getHostPeers: () => this.getLocalHostPeers(),
       receiverTrust: this.receiverTrust,
-      legacyMode: () => this.isLegacySecondScreenAllowed(),
       // The TV does one thing at a time: second screen here ends its TV remote session here.
       onTrustedReceiver: (pub) => this.tvRemoteHub?.dropByKey(pub, { reason: 'switched-to-second-screen' }),
     })
@@ -692,17 +688,14 @@ export class LocalLanHost {
     }
   }
 
-  /**
-   * Pushes this device's descriptor to every connected visitor (`host:update`) and, for one release, the same
-   * single-entry `peers:list` older controllers read. The self peer gets only the single-entry list.
-   */
+  /** Notify connected visitors when this device's descriptor changes. */
   broadcastPeers() {
     const host = this.hostDescriptor()
-    const list = { type: 'peers:list', peers: host ? [host] : [], offlineDevices: [] }
+    if (!host) return
     for (const { ws } of this.wsPeers.values()) {
-      if (ws.readyState !== WebSocket.OPEN) continue
-      if (!this.isSelfSocket(ws) && host) this.sendObject(ws, { type: 'host:update', host })
-      this.sendObject(ws, list)
+      if (ws.readyState === WebSocket.OPEN && !this.isSelfSocket(ws)) {
+        this.sendObject(ws, { type: 'host:update', host })
+      }
     }
   }
 
@@ -778,8 +771,6 @@ export class LocalLanHost {
     if (conn.isSelfIpc) {
       // The device itself (re)attached: every visitor learns its new descriptor.
       this.broadcastPeers()
-    } else {
-      this.sendTo(conn.ws, { type: 'peers:list', peers: host ? [host] : [], offlineDevices: [] })
     }
   }
 
@@ -803,11 +794,6 @@ export class LocalLanHost {
     if (own && own.ws === conn.ws) {
       own.meta.verifiedPublicKeyHex = pub
     }
-  }
-
-  isLegacySecondScreenAllowed() {
-    const v = this.legacySecondScreen
-    return typeof v === 'function' ? Boolean(v()) : v !== false
   }
 
   /** P7: the native host stream runs in this process (no loopback socket, no hostKey). */
@@ -860,13 +846,10 @@ export class LocalLanHost {
 
   /**
    * Dedicated second-screen sockets: receivers (`/second-screen-ws`) may only speak the second-screen protocol and
-   * never register as peers. A device endpoint with receiver trust (P7) has no host-stream socket at all: the native
-   * host stream is attached in-process. Without it (tests, older wiring) the host stream must be local and present
-   * the session's hostKey.
+   * never register as peers. The host attaches in-process, including when receiver trust is unavailable.
    */
   handleSecondScreenSocket(ws, wsUrl, remoteIp) {
-    const isHostStream = wsUrl.pathname === API_PATHS.SECOND_SCREEN_HOST_WS
-    if (isHostStream && this.receiverTrust) {
+    if (wsUrl.pathname === API_PATHS.SECOND_SCREEN_HOST_WS) {
       try {
         ws.close(4004, 'Host stream is in-process')
       } catch {
@@ -877,23 +860,7 @@ export class LocalLanHost {
     const ssState = {
       attachedSecondScreenToken: null,
       attachedHostSecondScreenToken: null,
-      wsReceiverId: isHostStream ? null : `r_${crypto.randomBytes(3).toString('hex')}`,
-    }
-    if (isHostStream) {
-      const ssTok = wsUrl.searchParams.get('ssToken') || ''
-      const sess = isLoopbackAddress(remoteIp)
-        ? this.secondScreenHub.attachHostStream(ssTok, wsUrl.searchParams.get('ssKey') || '')
-        : null
-      if (!sess) {
-        try {
-          ws.close(4004, 'Second screen session not found')
-        } catch {
-          // ignore
-        }
-        return
-      }
-      ssState.attachedHostSecondScreenToken = ssTok
-      sess.hostStreamWs = ws
+      wsReceiverId: `r_${crypto.randomBytes(3).toString('hex')}`,
     }
     ws.on('message', (buf, isBinary) => {
       try {
@@ -1168,23 +1135,17 @@ export class LocalLanHost {
                   return
                 }
                 const nonce = String(body.nonce || '')
-                const proofV2 = Number(body.v) === PAIR_PROOF_VERSION
+                if (body.v !== PAIR_PROOF_VERSION || !/^[a-f0-9]{32}$/.test(nonce)) {
+                  this.recordPairClaimFailure()
+                  sendJson(res, 400, { ok: false, error: 'invalid_pair_proof' }, { cors: false })
+                  return
+                }
                 let cleanCode = ''
-                if (proofV2) {
-                  if (!/^[a-f0-9]{32}$/.test(nonce)) {
-                    sendJson(res, 400, { ok: false, error: 'invalid_pair_nonce' }, { cors: false })
-                    return
+                for (const key of this.activePairCodes.keys()) {
+                  if (macEquals(body.mac, computeClaimMac(key, devPub, nonce))) {
+                    cleanCode = key
+                    break
                   }
-                  for (const key of this.activePairCodes.keys()) {
-                    if (macEquals(body.mac, computeClaimMac(key, devPub, nonce))) {
-                      cleanCode = key
-                      break
-                    }
-                  }
-                } else {
-                  // Legacy plaintext claim from pre-v2 clients (deprecated; rate limited like v2).
-                  const legacy = normalizePairCode(body.code)
-                  if (legacy && this.activePairCodes.has(legacy)) cleanCode = legacy
                 }
                 if (!cleanCode) {
                   this.recordPairClaimFailure()
@@ -1234,16 +1195,12 @@ export class LocalLanHost {
                   hostFingerprint: this.fingerprint,
                   workspaceId: this.workspaceId,
                   inviteBundle,
-                  ...(proofV2
-                    ? {
-                        mac2: computeConfirmMac(cleanCode, {
-                          hostPublicKeyHex: this.publicKeyHex,
-                          devicePublicKeyHex: devPub,
-                          nonce,
-                          inviteBundle,
-                        }),
-                      }
-                    : {}),
+                  mac2: computeConfirmMac(cleanCode, {
+                    hostPublicKeyHex: this.publicKeyHex,
+                    devicePublicKeyHex: devPub,
+                    nonce,
+                    inviteBundle,
+                  }),
                   },
                   { cors: false }
                 )
@@ -1473,7 +1430,6 @@ export class LocalLanHost {
       running: this.running,
       secondScreenHub: !this.externalServerDetected,
       secondScreenReceiverTrust: Boolean(this.receiverTrust),
-      legacySecondScreen: this.isLegacySecondScreenAllowed(),
       externalServerDetected: this.externalServerDetected,
       port: this.port || 9446,
       discoveryPort: this.discoveryPort,

@@ -403,6 +403,7 @@ broadcastPeers = () => {
 const tunnelRelay = createTunnelRelay({ relayStats })
 
 const secondScreenHub = createSecondScreenHub({
+  cloudHub: true,
   secondScreenHtmlPath: SECOND_SCREEN_HTML_PATH,
   authToken: AUTH_TOKEN,
   port: PORT,

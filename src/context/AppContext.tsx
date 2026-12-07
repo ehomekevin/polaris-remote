@@ -4516,20 +4516,20 @@ export const AppProvider: React.FC<{
           }))
           return
         }
+        if (msg.v !== 2 || typeof msg.pairCode !== 'string' || !/^\d{6}$/.test(msg.pairCode)) return
         const req = {
           pairId,
-          pairCode: String(msg.pairCode || ''),
+          pairCode: msg.pairCode,
           receiverIp: String(msg.receiverIp || ''),
           deviceLabel: String(msg.deviceLabel || ''),
           expiresAt: Number(msg.expiresAt || Date.now() + 120_000),
-          v: msg.v === 2 ? 2 : undefined,
+          v: 2,
           runtime: msg.runtime === 'tv' || msg.runtime === 'web' ? msg.runtime : undefined,
           fingerprint: msg.fingerprint ? String(msg.fingerprint) : undefined,
           keyProtection:
             msg.keyProtection === 'webcrypto' || msg.keyProtection === 'keystore' || msg.keyProtection === 'software'
               ? msg.keyProtection
               : undefined,
-          legacy: msg.v === 2 ? false : true,
         } as SecondScreenPairRequest
         setSecondScreen((prev) => ({
           ...prev,
@@ -6345,7 +6345,7 @@ export const AppProvider: React.FC<{
   }, [])
 
   // P5 (D1): another machine's LAN endpoint is no longer a hub (it would show only that one device). A main
-  // signaling left pointing at one moves back to the cloud node, or this device's own hub, once, with a notice.
+  // signaling left pointing at one moves back to the cloud node, or this device's own hub, once.
   // A self-hosted server on the LAN is a real hub and is left alone: only a polaris-local-lan /health counts.
   const peerLanHubCheckedRef = useRef('')
   useEffect(() => {
@@ -6385,13 +6385,9 @@ export const AppProvider: React.FC<{
           signalingUrl: cloud ? cloud.url : ownUrl,
           activeBackboneNodeId: cloud ? cloud.id : 'node-lan',
         })
-        pushToast(
-          'warning',
-          `局域网设备不再充当多台设备共用的信令中转，主信令已从 ${host} 切回${cloud ? '云端节点' : '本机'}；局域网设备会逐台直连`
-        )
       })
       .catch(() => {})
-  }, [configLoaded, isElectronRuntime, standaloneDesktop, lanHostStatus?.running, lanHostStatus?.port, lanHostIpsKey, settings.signalingUrl, pushToast, updateSettings])
+  }, [configLoaded, isElectronRuntime, standaloneDesktop, lanHostStatus?.running, lanHostStatus?.port, lanHostIpsKey, settings.signalingUrl, updateSettings])
 
 
   const refreshPeerTrustState = useCallback(async () => {

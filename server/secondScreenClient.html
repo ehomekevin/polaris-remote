@@ -1849,11 +1849,19 @@
       }, 2500);
     }
 
-    function connect() {
-      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    function receiverSocketUrl(location, sessionToken) {
       const q = new URLSearchParams();
-      if (token && !secureMode) q.set('ssToken', token);
-      const wsUrl = `${proto}//${location.host}/second-screen-ws?${q.toString()}`;
+      if (sessionToken) q.set('ssToken', sessionToken);
+      const room = new URLSearchParams(location.search);
+      for (const key of ['hub', 'workspaceId']) {
+        if (room.has(key)) q.set(key, room.get(key));
+      }
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${proto}//${location.host}/second-screen-ws?${q}`;
+    }
+
+    function connect() {
+      const wsUrl = receiverSocketUrl(location, secureMode ? '' : token);
       if (secureMode) {
         const screenInfo = collectScreenInfo();
         lastSentScreen = screenInfo;

@@ -317,10 +317,6 @@ function registerIpcHandlers(deps) {
 
   ipcMain.handle(IPC_CHANNELS.LAN_SECOND_SCREEN_RECEIVERS, async () => getHostAgent().lanSecondScreenReceivers())
 
-  ipcMain.handle(IPC_CHANNELS.LAN_SET_LEGACY_SECOND_SCREEN, async (_ev, enabled) =>
-    getHostAgent().lanSetLegacySecondScreen(Boolean(enabled))
-  )
-
   ipcMain.handle(IPC_CHANNELS.LAN_SEARCH_TVS, async () => getHostAgent().lanSearchTvs())
 
   ipcMain.handle(IPC_CHANNELS.LAN_INVITE_TV, async (_ev, address) => getHostAgent().lanInviteTv(String(address || '')))

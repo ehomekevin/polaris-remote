@@ -1,3 +1,4 @@
+import { secondScreenRoute, withSecondScreenRoute } from '../../shared/secondScreenRoute.mjs'
 import { useCallback, useEffect, useRef } from 'react'
 import type React from 'react'
 import { DEFAULT_LOCAL_HTTP_URL, DEFAULT_LOCAL_SIGNALING_URL, getDefaultStunIceServers } from '../../shared/endpoints.mjs'
@@ -361,7 +362,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
    * Transport the current session lives on. 'lan' = this device's own LocalLanHost (receivers connect to it directly,
    * sessions are created over IPC); 'signaling' = the main signaling server (HTTP API + main socket).
    */
-  const ssTransportRef = useRef<{ mode: 'lan' | 'signaling'; port: number; hostKey: string; httpBase: string } | null>(null)
+  const ssTransportRef = useRef<{ mode: 'lan' | 'signaling'; port: number; hostKey: string; httpBase: string; route?: string } | null>(null)
   const getLanTransportRef = useRef(getLanSecondScreenTransport)
   getLanTransportRef.current = getLanSecondScreenTransport
   const ssClient = (): SignalingClient | null => {
@@ -376,7 +377,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
 
   /** Deletes a session on whichever transport created it. */
   const deleteSessionOnTransport = async (
-    t: { mode: 'lan' | 'signaling'; httpBase: string } | null,
+    t: { mode: 'lan' | 'signaling'; httpBase: string; route?: string } | null,
     token: string
   ) => {
     if (!token) return
@@ -385,7 +386,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
       return
     }
     const base = t?.httpBase || signalingRef.current?.getHttpBaseUrl() || DEFAULT_LOCAL_HTTP_URL
-    await deleteSecondScreenSession({ baseUrl: base, signalingToken, accountToken }, token).catch(() => null)
+    await deleteSecondScreenSession({ baseUrl: base, signalingToken, accountToken }, token, t?.route).catch(() => null)
   }
 
   const transitionSecondScreen = useCallback(
@@ -880,7 +881,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
         const wsBase = httpBase.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:')
         const tokAuth = signalingToken ? `&token=${encodeURIComponent(signalingToken)}` : ''
         const accAuth = accountToken ? `&accountToken=${encodeURIComponent(accountToken)}` : ''
-        directWsUrl = `${wsBase}/second-screen-host-ws?ssToken=${encodeURIComponent(token)}${keyQ}${tokAuth}${accAuth}`
+        directWsUrl = withSecondScreenRoute(`${wsBase}/second-screen-host-ws?ssToken=${encodeURIComponent(token)}${keyQ}${tokAuth}${accAuth}`, transport?.route)
       }
 
       if (window.easyRemoteNative?.startNativeMediaStream) {
@@ -1510,15 +1511,16 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
         }
         if (!token) {
           const httpBase = signalingRef.current?.getHttpBaseUrl() || DEFAULT_LOCAL_HTTP_URL
-          const resp = await createSecondScreenSession({ baseUrl: httpBase, signalingToken, accountToken }, sessionBody)
+          const route = secondScreenRoute(signalingRef.current?.getUrl())
+          const resp = await createSecondScreenSession({ baseUrl: httpBase, signalingToken, accountToken }, sessionBody, route)
           const session = resp.data?.session
           if (!session?.token) {
             // Never invent a predictable fallback token: without a hub session there is nothing receivers can join.
             throw new Error(resp.data?.message || '信令服务器未能创建副屏会话')
           }
           token = String(session.token)
-          lanUrl = String(session.lanUrl || `${httpBase}/second-screen?token=${token}`)
-          ssTransportRef.current = { mode: 'signaling', port: 0, hostKey: String(session.hostKey || ''), httpBase }
+          lanUrl = withSecondScreenRoute(String(session.lanUrl || `${httpBase}/second-screen?token=${encodeURIComponent(token)}`), route)
+          ssTransportRef.current = { mode: 'signaling', port: 0, hostKey: String(session.hostKey || ''), httpBase, route }
         }
 
         const nextState: SecondScreenState = {

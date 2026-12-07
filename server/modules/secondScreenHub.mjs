@@ -49,8 +49,8 @@ function safeEqualString(a, b) {
  * P-256 device key (shared/receiverHandshake.mjs) and, after M3, the socket carries only Y1 L3 records sealed per
  * receiver. A known key goes straight to a session (or the authenticated-waiting set until the host starts one); an
  * unknown key shows a six-digit code that the host user confirms, and approval writes a second-screen trust record.
- * Without `receiverTrust` (the public/self-hosted server) a hello is answered with V2_UNSUPPORTED and behaviour is
- * unchanged. `legacyMode` keeps the pre-P7 token / hub-pairing-code join (plaintext, approval not remembered); off,
+ * Without `receiverTrust` a hello is answered with V2_UNSUPPORTED. Cloud token access must be enabled explicitly.
+ * On the cloud hub, `legacyMode` controls token joins; when disabled,
  * such joins get UPGRADE_REQUIRED.
  */
 export function createSecondScreenHub({
@@ -64,13 +64,11 @@ export function createSecondScreenHub({
   sendJson,
   sendHttpJson,
   readBodyJson,
-  // Host-approved pairing for token-less receivers (TV / PWA). Only the per-device LocalLanHost enables it; the
-  // public/self-hosted server always requires the session token.
-  allowPairing = false,
   getHostPeers = () => [],
   hubVersion = readAppVersion(),
   // P7: { hostKey(), hostName(), isTrusted(pub), remember(info), touch(pub), fingerprint(pub), audit(event, details) }
   receiverTrust = null,
+  cloudHub = false,
   legacyMode = true,
   // D4b: told when a paired receiver key authenticates here (the TV does one thing at a time: it leaves TV remote).
   onTrustedReceiver = null,
@@ -189,7 +187,7 @@ export function createSecondScreenHub({
     if (pathname === API_PATHS.SECOND_SCREEN_HTML && req.method === 'GET') {
       try {
         const html = fs.readFileSync(secondScreenHtmlPath, 'utf8')
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Referrer-Policy': 'no-referrer' })
         res.end(html)
       } catch {
         res.writeHead(500)
@@ -241,12 +239,12 @@ export function createSecondScreenHub({
     const token = `ss_${crypto.randomBytes(16).toString('hex')}`
     // P7: on a device endpoint (receiverTrust injected) the host stream is in-process (attachLocalHostStream), so
     // there is no hostKey, and the receiver link carries no token: receivers authenticate with their device key.
-    const deviceEndpoint = Boolean(receiverTrust)
-    const hostKey = deviceEndpoint ? '' : crypto.randomBytes(16).toString('hex')
+    const hostCredentials = cloudHub ? { hostKey: crypto.randomBytes(16).toString('hex') } : {}
     const lanIps = getLanIps()
     const entry = {
       token,
-      hostKey,
+      diagnosticId: crypto.randomUUID(),
+      ...hostCredentials,
       hostClientId: String(body.hostClientId || ''),
       virtualDisplayId: Number(body.virtualDisplayId || 0),
       width: Number(body.width || 1920),
@@ -264,23 +262,23 @@ export function createSecondScreenHub({
       createdAt: Date.now(),
     }
     secondScreenSessions.set(token, entry)
-    console.log(`[SecondScreen] created token=${token.slice(0, 10)}… displayId=${entry.virtualDisplayId} ${entry.width}x${entry.height}@${entry.fps}`)
+    console.log(`[SecondScreen] created session=${entry.diagnosticId}`)
     const primaryLanIp = lanIps[0] || '127.0.0.1'
     // The receiver link carries only the session token, never the hub's auth token.
     const session = {
       token,
-      ...(deviceEndpoint ? {} : { hostKey }),
+      ...hostCredentials,
       hostClientId: entry.hostClientId,
       virtualDisplayId: entry.virtualDisplayId,
       width: entry.width,
       height: entry.height,
       fps: entry.fps,
-      lanUrl: deviceEndpoint
+      lanUrl: !cloudHub
         ? `http://${primaryLanIp}:${resolvePort()}${API_PATHS.SECOND_SCREEN_HTML}`
         : `http://${primaryLanIp}:${resolvePort()}${API_PATHS.SECOND_SCREEN_HTML}?token=${token}`,
-      receiverTrust: deviceEndpoint ? 2 : 0,
+      receiverTrust: receiverTrust ? 2 : 0,
     }
-    attachApprovedPendingReceivers(entry)
+    if (cloudHub) attachApprovedPendingReceivers(entry)
     attachAuthedWaiting(entry)
     return session
   }
@@ -292,7 +290,7 @@ export function createSecondScreenHub({
     for (const rWs of sess.receivers) {
       sendToReceiver(rWs, { type: WS_TYPES.SECOND_SCREEN_CLOSED, token: sess.token })
       if (rWs.__erSsV2) parkAuthedReceiver(rWs)
-      else carryOverReceiver(rWs, sess)
+      else if (cloudHub) carryOverReceiver(rWs, sess)
     }
     return true
   }
@@ -340,7 +338,7 @@ export function createSecondScreenHub({
   /** Host-stream sockets must present the per-session hostKey (receivers know the token but not the key). */
   function attachHostStream(ssTok, ssKey) {
     const sess = ssTok ? secondScreenSessions.get(ssTok) : null
-    if (!sess || !safeEqualString(ssKey, sess.hostKey)) return null
+    if (!cloudHub || !sess?.hostKey || !safeEqualString(ssKey, sess.hostKey)) return null
     return sess
   }
 
@@ -507,9 +505,8 @@ export function createSecondScreenHub({
         orientation: sess.orientation,
       },
     })
-    const scr = screen || sess.receiverScreen || {}
     console.log(
-      `[SecondScreen] client joined token=${sess.token.slice(0, 10)}… device=${scr.deviceLabel || 'unknown'} css=${scr.cssWidth || 0}x${scr.cssHeight || 0} phys=${scr.physWidth || 0}x${scr.physHeight || 0} dpr=${scr.dpr || 1} hasCachedFrame=${Boolean(sess.lastBinaryFrame || sess.lastFrame)}`
+      `[SecondScreen] client joined session=${sess.diagnosticId}`
     )
     if (sess.isVideoStream) {
       // Request a brand-new live IDR so the receiver joins on an exact live GOP instead of a stale cached frame
@@ -519,7 +516,7 @@ export function createSecondScreenHub({
     } else if (sess.lastFrame) {
       sendToReceiver(ws, JSON.parse(sess.lastFrame))
     } else if (sess.lastError) {
-      sendToReceiver(ws, { type: WS_TYPES.SECOND_SCREEN_ERROR, token: sess.token, message: sess.lastError })
+      sendToReceiver(ws, { type: WS_TYPES.SECOND_SCREEN_ERROR, message: sess.lastError })
     }
     const v2 = ws.__erSsV2
     if (!v2) audit('second-screen-legacy-join', { receiverIp: remoteIp, deviceLabel: String(screen?.deviceLabel || '').slice(0, 64) })
@@ -801,54 +798,6 @@ export function createSecondScreenHub({
     handleWsMessage(ws, msg, state, ws.__erSsIp || '', { clientId: '', isLoopback: false, sealed: true })
   }
 
-  /** Token-less join on a pairing-enabled hub: queue it and ask the local host user to approve. */
-  function queuePairRequest(ws, msg, state, remoteIp) {
-    prunePendingPairs()
-    const existing = ws.__erSsPairId ? pendingPairs.get(ws.__erSsPairId) : null
-    let entry = existing
-    if (!entry) {
-      const sameIp = Array.from(pendingPairs.values()).find((e) => e.receiverIp === remoteIp && !e.approvedUntil)
-      if (sameIp) dropPendingPair(sameIp.pairId)
-      if (pendingPairs.size >= PAIR_MAX_PENDING) {
-        sendJson(ws, { type: WS_TYPES.SECOND_SCREEN_JOINED, ok: false, waiting: false, error: 'PAIR_QUEUE_FULL', hubVersion })
-        return
-      }
-      entry = {
-        pairId: `pair_${crypto.randomBytes(8).toString('hex')}`,
-        pairCode: String(crypto.randomInt(0, 1_000_000)).padStart(6, '0'),
-        ws,
-        state,
-        receiverIp: remoteIp,
-        screen: msg.screen && typeof msg.screen === 'object' ? msg.screen : null,
-        expiresAt: Date.now() + PAIR_TTL_MS,
-        approvedUntil: 0,
-      }
-      pendingPairs.set(entry.pairId, entry)
-      ws.__erSsPairId = entry.pairId
-    } else if (msg.screen && typeof msg.screen === 'object') {
-      entry.screen = msg.screen
-    }
-    sendJson(ws, {
-      type: WS_TYPES.SECOND_SCREEN_JOINED,
-      ok: false,
-      waiting: true,
-      pairCode: entry.pairCode,
-      approved: Boolean(entry.approvedUntil),
-      hubVersion,
-    })
-    if (!existing) {
-      notifyHosts({
-        type: WS_TYPES.SECOND_SCREEN_PAIR_REQUEST,
-        pairId: entry.pairId,
-        pairCode: entry.pairCode,
-        receiverIp: remoteIp,
-        deviceLabel: String(entry.screen?.deviceLabel || '').slice(0, 64),
-        expiresAt: entry.expiresAt,
-        legacy: true,
-      })
-    }
-  }
-
   function handleBinaryMessage(ws, raw, state) {
     const v2 = ws.__erSsV2
     if (v2) {
@@ -912,7 +861,7 @@ export function createSecondScreenHub({
       }
       if (!sess.framesReceived) {
         console.log(
-          `[SecondScreen] first binary frame token=${sess.token} type=${packetType} bytes=${raw.length} receivers=${sess.receivers.size}`
+          `[SecondScreen] first binary frame session=${sess.diagnosticId}`
         )
       }
       sess.framesReceived = (sess.framesReceived || 0) + 1
@@ -945,7 +894,7 @@ export function createSecondScreenHub({
     if (msg.type === WS_TYPES.SECOND_SCREEN_AUTH) return true
 
     if (msg.type === WS_TYPES.SECOND_SCREEN_JOIN) {
-      if (!legacyAllowed()) {
+      if (!cloudHub || !legacyAllowed()) {
         // Compatibility switch off: only receivers that completed the v2 handshake get a session.
         sendJson(ws, { type: WS_TYPES.SECOND_SCREEN_JOINED, ok: false, waiting: false, error: 'UPGRADE_REQUIRED', hubVersion })
         return true
@@ -963,9 +912,6 @@ export function createSecondScreenHub({
           }
           dropPendingPair(pending.pairId, { notify: false })
           sess = next
-        } else if (allowPairing) {
-          queuePairRequest(ws, msg, state, remoteIp)
-          return true
         }
       }
       if (!sess) {
@@ -984,36 +930,14 @@ export function createSecondScreenHub({
       prunePendingPairs()
       const entry = pendingPairs.get(String(msg.pairId || ''))
       if (!entry) return true
-      if (entry.v2) {
-        if (msg.approve) {
-          approveV2Pair(entry, msg.token)
-        } else {
-          dropPendingPair(entry.pairId)
-          audit('second-screen-receiver-rejected', { receiverIp: entry.receiverIp, fingerprint: fingerprintOf(entry.ws.__erSsV2?.publicKeyHex) })
-          sendToReceiver(entry.ws, { type: WS_TYPES.SECOND_SCREEN_PAIR_RESULT, ok: false, reason: 'rejected' })
-          closeSocket(entry.ws, 4403, 'Pairing rejected')
-        }
-        return true
-      }
-      if (!msg.approve) {
-        dropPendingPair(entry.pairId)
-        sendJson(entry.ws, { type: WS_TYPES.SECOND_SCREEN_ERROR, message: '主机拒绝了此设备的副屏接入请求' })
-        try {
-          entry.ws.close(4403, 'Pairing rejected')
-        } catch {
-          // ignore
-        }
-        return true
-      }
-      const target = msg.token ? secondScreenSessions.get(String(msg.token)) : newestSession()
-      if (target) {
-        dropPendingPair(entry.pairId)
-        attachReceiver(entry.ws, entry.state, target, entry.screen, entry.receiverIp)
+      if (!entry.v2) return true
+      if (msg.approve) {
+        approveV2Pair(entry, msg.token)
       } else {
-        // Approved before the host started a session: attach as soon as one is created.
-        entry.approvedUntil = Date.now() + PAIR_APPROVED_GRACE_MS
-        sendJson(entry.ws, { type: WS_TYPES.SECOND_SCREEN_JOINED, ok: false, waiting: true, approved: true, pairCode: entry.pairCode, hubVersion })
-        notifyHosts({ type: WS_TYPES.SECOND_SCREEN_PAIR_REQUEST, pairId: entry.pairId, cancelled: true })
+        dropPendingPair(entry.pairId)
+        audit('second-screen-receiver-rejected', { receiverIp: entry.receiverIp, fingerprint: fingerprintOf(entry.ws.__erSsV2?.publicKeyHex) })
+        sendToReceiver(entry.ws, { type: WS_TYPES.SECOND_SCREEN_PAIR_RESULT, ok: false, reason: 'rejected' })
+        closeSocket(entry.ws, 4403, 'Pairing rejected')
       }
       return true
     }
@@ -1037,7 +961,7 @@ export function createSecondScreenHub({
       }
       const scr = msg.screen || {}
       console.log(
-        `[SecondScreen] client resized token=${sess.token} css=${scr.cssWidth || 0}x${scr.cssHeight || 0} phys=${scr.physWidth || 0}x${scr.physHeight || 0} dpr=${scr.dpr || 1} orientation=${scr.orientation || ''} scaleMode=${scr.scaleMode || ''}`
+        `[SecondScreen] client resized session=${sess.diagnosticId}`
       )
       const hostPeer = peersByClientId.get(sess.hostClientId)
       if (hostPeer) {
@@ -1065,7 +989,7 @@ export function createSecondScreenHub({
       } else if (sess.lastFrame) {
         sendToReceiver(ws, JSON.parse(sess.lastFrame))
       } else if (sess.lastError) {
-        sendToReceiver(ws, { type: WS_TYPES.SECOND_SCREEN_ERROR, token: sess.token, message: sess.lastError })
+        sendToReceiver(ws, { type: WS_TYPES.SECOND_SCREEN_ERROR, message: sess.lastError })
       }
       requestHostKeyframe(sess, true)
       return true
@@ -1083,7 +1007,7 @@ export function createSecondScreenHub({
       sess.lastBinaryFrame = null
       sess.lastError = null
       console.log(
-        `[SecondScreen] reconfigured token=${sess.token} displayId=${sess.virtualDisplayId} ${sess.width}x${sess.height}@${sess.fps} (${sess.orientation})`
+        `[SecondScreen] reconfigured session=${sess.diagnosticId}`
       )
       for (const rWs of sess.receivers) {
         rWs.__erVideoNeedKeyframe = true
@@ -1120,12 +1044,15 @@ export function createSecondScreenHub({
     if (msg.type === WS_TYPES.SECOND_SCREEN_ERROR && msg.token) {
       const sess = secondScreenSessions.get(msg.token)
       if (!sess) return true
-      sess.lastError = String(msg.message || '宿主机屏幕采集失败')
-      console.log(`[SecondScreen] error token=${sess.token} msg=${sess.lastError}`)
+      let message = String(msg.message || '宿主机屏幕采集失败')
+      for (const credential of [sess.token, sess.hostKey]) {
+        if (credential) message = message.replaceAll(credential, '[redacted]')
+      }
+      sess.lastError = message
+      console.log(`[SecondScreen] error session=${sess.diagnosticId}`)
       for (const rWs of sess.receivers) {
         sendToReceiver(rWs, {
           type: WS_TYPES.SECOND_SCREEN_ERROR,
-          token: sess.token,
           message: sess.lastError,
         })
       }
@@ -1139,7 +1066,7 @@ export function createSecondScreenHub({
       const serialized = JSON.stringify(msg)
       if (!sess.framesReceived) {
         console.log(
-          `[SecondScreen] first frame received token=${sess.token} bytes=${serialized.length} receivers=${sess.receivers.size}`
+          `[SecondScreen] first frame received session=${sess.diagnosticId}`
         )
       }
       sess.framesReceived = (sess.framesReceived || 0) + 1

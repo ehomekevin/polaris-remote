@@ -44,8 +44,43 @@ jobs:
       - name: Typecheck and build UI bundle
         run: npm run build
 
+      - name: Verify private commercial files (private repo only)
+        if: github.repository == 'ehomekevin/easyremote'
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const required = [
+              "private/commercial/cloudflare-edge-index.ts",
+              "private/commercial/index.mjs",
+            ];
+            const missing = required.filter((p) => !fs.existsSync(p));
+            if (missing.length > 0) {
+              console.error(`Missing required private commercial file(s) in private checkout: ${missing.join(", ")}`);
+              process.exit(1);
+            }
+            console.log(`Verified required private commercial files: ${required.join(", ")}`);
+          '
+
       - name: Run contract & regression suite
         run: npm run test:contracts
+
+      - name: Run contract & regression suite (open-source snapshot)
+        run: |
+          node --input-type=module -e '
+            import { execFileSync } from "node:child_process";
+            import fs from "node:fs";
+            import { isExcludedPublicPath } from "./scripts/sync-public-repo.mjs";
+            const files = execFileSync("git", ["ls-files", "-z"], { encoding: "utf8" }).split("\0").filter(Boolean);
+            const excluded = files.filter(isExcludedPublicPath);
+            if (excluded.length === 0) {
+              console.log("No sync-excluded tracked files present (open-source checkout); skipping duplicate run.");
+              process.exit(2);
+            }
+            for (const f of excluded) fs.rmSync(f, { force: true });
+            for (const d of ["private", "dist-app"]) fs.rmSync(d, { recursive: true, force: true });
+            console.log(`Removed ${excluded.length} sync-excluded tracked file(s) to simulate open-source snapshot.`);
+          ' || { rc=$?; [ "$rc" -eq 2 ] && exit 0 || exit "$rc"; }
+          npm run test:contracts
 
   cloudflare-edge-typecheck:
     name: Cloudflare Edge Worker Typecheck
@@ -66,3 +101,7 @@ jobs:
       - name: Run Worker typecheck
         working-directory: deploy/cloudflare-edge
         run: npm run typecheck
+
+      - name: Verify isolated Durable Object room routing
+        working-directory: deploy/cloudflare-edge
+        run: npm run test:room-routing

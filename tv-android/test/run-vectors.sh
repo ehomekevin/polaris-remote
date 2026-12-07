@@ -44,3 +44,6 @@ javac -source 11 -target 11 -Xlint:-options -d "$WORK/classes" \
   "$ROOT_DIR/src/com/polaris/tv/InputMapper.java" \
   "$ROOT_DIR/test/ReceiverVectorsTest.java"
 java -cp "$WORK/classes" ReceiverVectorsTest "$WORK/vectors.properties"
+javac -source 11 -target 11 -Xlint:-options -d "$WORK/classes" \
+  "$ROOT_DIR/src/com/polaris/tv/HandshakeDeadline.java" "$ROOT_DIR/test/HandshakeDeadlineTest.java"
+java -ea -cp "$WORK/classes" com.polaris.tv.HandshakeDeadlineTest

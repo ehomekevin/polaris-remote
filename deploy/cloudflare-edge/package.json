@@ -9,11 +9,14 @@
     "predeploy": "npm run sync:html",
     "deploy": "wrangler deploy",
     "pretypecheck": "npm run sync:html",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:room-routing": "node scripts/test-room-routing.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261129.1",
     "typescript": "^5.8.3",
-    "wrangler": "4.160.0"
+    "wrangler": "4.160.0",
+    "esbuild": "0.28.2",
+    "miniflare": "5.20261110.0-beta"
   }
 }

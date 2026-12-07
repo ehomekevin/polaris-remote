@@ -118,7 +118,6 @@ export interface SecondScreenReceiversState {
   ok: boolean
   paired: TrustedPeerRecord[]
   connected: SecondScreenConnectedReceiver[]
-  legacySecondScreen: boolean
   hostKeyFingerprint: string
 }
 
@@ -1131,7 +1130,6 @@ export interface EasyRemoteNativeBridge {
   }>
   /** P7: paired second-screen receivers (P-256 trust records) and the ones connected now. */
   lanSecondScreenReceivers?: () => Promise<SecondScreenReceiversState>
-  lanSetLegacySecondScreen?: (enabled: boolean) => Promise<SecondScreenReceiversState>
   lanSearchTvs?: () => Promise<{ ok: boolean; error?: string; tvs: NearbyTv[] }>
   lanInviteTv?: (address: string) => Promise<{ ok: boolean; reason?: string }>
   /** D4b: allow ('control' | 'view') or stop (null) one paired TV from controlling this computer. */

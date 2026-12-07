@@ -78,7 +78,11 @@ public final class WsClient {
             out.flush();
 
             String statusLine = readHeaderLine(in);
-            if (statusLine == null || !statusLine.contains("101")) {
+            if (statusLine == null) throw new EOFException();
+            if (!statusLine.matches("HTTP/1\\.[01] 101(?: .*|$)")) {
+                if (statusLine.matches("HTTP/1\\.[01] (?:4(?!08|29)[0-9]{2}|[23][0-9]{2})(?: .*|$)")) {
+                    throw new java.net.ProtocolException("WebSocket upgrade refused");
+                }
                 throw new IOException("WebSocket handshake rejected: " + statusLine);
             }
             while (true) {
@@ -112,7 +116,7 @@ public final class WsClient {
                     }
                 }
                 if (len < 0 || len > 16 * 1024 * 1024) {
-                    throw new IOException("Invalid WebSocket frame length: " + len);
+                    throw new java.net.ProtocolException("Invalid WebSocket frame length: " + len);
                 }
                 byte[] maskKey = null;
                 if (masked) {

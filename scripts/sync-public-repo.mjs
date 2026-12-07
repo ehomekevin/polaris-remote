@@ -105,7 +105,7 @@ function runCmd(cmd, args, { cwd = REPO_ROOT, env = {}, capture = false, allowFa
   return res
 }
 
-function isExcludedPublicPath(relPath) {
+export function isExcludedPublicPath(relPath) {
   const clean = relPath.replace(/\\/g, '/')
   if (PRIVATE_PREFIXES.some((prefix) => clean === prefix.slice(0, -1) || clean.startsWith(prefix))) {
     return true

@@ -190,7 +190,6 @@ const IPC_CHANNELS = {
   LAN_CLAIM_PAIR_CODE: 'native:lanClaimPairCode',
   LAN_SECOND_SCREEN_SESSION: 'native:lanSecondScreenSession',
   LAN_SECOND_SCREEN_RECEIVERS: 'native:lanSecondScreenReceivers',
-  LAN_SET_LEGACY_SECOND_SCREEN: 'native:lanSetLegacySecondScreen',
   LAN_SEARCH_TVS: 'native:lanSearchTvs',
   LAN_INVITE_TV: 'native:lanInviteTv',
   LAN_SET_RECEIVER_CONTROL: 'native:lanSetReceiverControl',

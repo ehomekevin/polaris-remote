@@ -55,8 +55,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private static final String KEY_LAST_SERVER = "last_server";
     private static final String KEY_HOST_PINS = "host_pins_v1";
 
-    /** P7: how long to wait for a challenge from a host whose capability is unknown before using the legacy path. */
-    private static final long V2_PROBE_TIMEOUT_MS = 5000L;
+    /** How long a host may take to answer the receiver handshake. */
+    private static final long HANDSHAKE_TIMEOUT_MS = 5000L;
     private static final int PROMPT_NONE = 0;
     private static final int PROMPT_NEW_HOST = 1;
     private static final int PROMPT_RETRY = 2;
@@ -106,12 +106,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private String identityError = "";
     private final Object sendLock = new Object();
     /** Bumped on every new socket so late callbacks and timers from an older one are ignored. */
+    private final HandshakeDeadline handshakeDeadline = new HandshakeDeadline();
     private volatile int connGen = 0;
     private volatile ReceiverHandshake pendingHs;
     private volatile RecordLayer records;
-    private volatile boolean v2Socket = false;
-    private volatile boolean legacySession = false;
-    private volatile boolean v2ProbeOnly = false;
     private volatile String sessionHostPub = "";
     private volatile String sessionHostName = "";
     private volatile String sessionAddr = "";
@@ -223,7 +221,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (promptAction != PROMPT_NONE) return "prompt";
         if (hasRenderedFrame) return "streaming";
         if (pairingShown) return "pairing";
-        if (records != null || (legacySession && !activeToken.isEmpty())) return "waiting";
+        if (records != null) return "waiting";
         if (wsClient != null) return "connecting";
         return "idle";
     }
@@ -295,7 +293,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         autoReconnect = true;
         activeServerWs = wsBase;
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString(KEY_LAST_SERVER, wsBase).apply();
-        ioExecutor.execute(() -> connectWebSocket(wsBase, true, false));
+        ioExecutor.execute(() -> connectWebSocket(wsBase));
     }
 
     @Override
@@ -568,20 +566,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 return;
             }
             activeServerWs = target;
-            HostPins.Pin pinnedHere = hostPins.byAddr(target);
             if (beacon != null && !beacon.receiverTrust) {
-                // An older desktop: plaintext path, unless this address belongs to a host we paired with (no downgrade).
-                if (pinnedHere != null) {
-                    refuseDowngrade(pinnedHere);
-                    return;
-                }
-                connectWebSocket(target, false, false);
-            } else {
-                // New desktop (beacon says so), a pinned address, or unknown (manual / last server): try the handshake;
-                // an unknown host that never answers it falls back to the legacy path.
-                boolean probeOnly = beacon == null && pinnedHere == null;
-                connectWebSocket(target, true, probeOnly);
+                stopForRetry("电脑未通告加密副屏");
+                return;
             }
+            connectWebSocket(target);
         });
     }
 
@@ -669,11 +658,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         return found;
     }
 
-    private void refuseDowngrade(HostPins.Pin pin) {
+    private void stopForRetry(String reason) {
         autoReconnect = false;
         promptAction = PROMPT_RETRY;
-        setWaitingStatus("已拒绝未加密连接",
-                "「" + displayHostName(pin) + "」已与本机配对，但这次没有提供加密副屏。请升级电脑上的 Polaris 后按 OK 重试");
+        ++connGen;
+        WsClient c = wsClient;
+        if (c != null) c.close();
+        dropSession();
+        hasRenderedFrame = false;
+        releaseMediaCodec();
+        if (remoteChannel) {
+            mainHandler.post(() -> leaveMode(reason + "，请重新选择电脑重试"));
+        } else {
+            setWaitingStatus(reason, "核对电脑版本和配对记录后按 OK 重试");
+        }
     }
 
     private static String displayHostName(HostPins.Pin pin) {
@@ -697,9 +695,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private void resetConnectionState() {
         pendingHs = null;
         records = null;
-        v2Socket = false;
-        legacySession = false;
-        v2ProbeOnly = false;
         sessionHostPub = "";
         sessionHostName = "";
         closeHandled = false;
@@ -707,43 +702,31 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         pairingShown = false;
     }
 
-    /**
-     * Opens the receiver socket. v2: P7 handshake (hello → challenge → auth, then only sealed records). probeOnly: the
-     * host's capability is unknown, so a host that does not answer the hello gets the legacy path instead.
-     */
-    private void connectWebSocket(String wsBase, boolean v2, boolean probeOnly) {
+    /** Each connection starts with a device-key handshake. */
+    private void connectWebSocket(String wsBase) {
         if (destroyed) return;
+        final int gen = ++connGen;
         WsClient old = wsClient;
         if (old != null) old.close();
         resetConnectionState();
-        final int gen = ++connGen;
         sessionAddr = wsBase;
 
-        if (v2 && !ensureIdentity()) {
-            if (probeOnly) {
-                v2 = false;
-            } else {
-                autoReconnect = false;
-                promptAction = PROMPT_RETRY;
-                setWaitingStatus("本机密钥库不可用，无法安全配对", identityError + " · 按 OK 重试");
-                return;
-            }
+        if (!ensureIdentity()) {
+            autoReconnect = false;
+            promptAction = PROMPT_RETRY;
+            setWaitingStatus("本机密钥库不可用，无法安全配对", identityError + " · 按 OK 重试");
+            return;
         }
         final boolean remote = uiMode == UI_REMOTE;
-        if (remote && !v2) return; // the remote channel is P7 only
         remoteChannel = remote;
-        final boolean useV2 = v2;
-        v2Socket = useV2;
-        v2ProbeOnly = useV2 && probeOnly && !remote;
 
-        setWaitingStatus("正在连接 " + wsBase + "...", useV2 ? "正在验证电脑身份" : "等待副屏会话响应（旧版协议 · 未加密）");
+        setWaitingStatus("正在连接 " + wsBase + "...", "正在验证电脑身份");
         String url = wsBase + (remote ? "/tv-remote-ws" : "/second-screen-ws");
         WsClient client = new WsClient(url, new WsClient.Listener() {
             @Override
             public void onOpen() {
                 if (gen != connGen) return;
-                if (useV2) sendHello(gen);
-                else sendJoinOrResize("second_screen:join");
+                sendHello();
             }
 
             @Override
@@ -767,10 +750,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             @Override
             public void onError(Exception err) {
                 if (gen != connGen) return;
-                onDisconnected("连接失败: " + (err.getMessage() != null ? err.getMessage() : "network"));
+                if (err instanceof java.net.ProtocolException) stopForRetry("电脑拒绝了 WebSocket 协议");
+                else onDisconnected("连接失败: " + (err.getMessage() != null ? err.getMessage() : "network"));
             }
         });
         wsClient = client;
+        handshakeDeadline.begin(gen);
+        mainHandler.postDelayed(() -> {
+            if (!destroyed && connGen == gen && handshakeDeadline.expire(gen)) {
+                stopForRetry("加密握手超时，请确认电脑在线且支持设备密钥握手");
+            }
+        }, HANDSHAKE_TIMEOUT_MS);
         client.connectAsync();
     }
 
@@ -794,7 +784,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     /** M1. The commit hides nonceR until the host has signed its challenge. */
-    private void sendHello(int gen) {
+    private void sendHello() {
         WsClient c = wsClient;
         if (c == null) return;
         try {
@@ -815,32 +805,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             c.sendText(msg.toString());
         } catch (Exception e) {
             Log.e(TAG, "sendHello error", e);
-            onDisconnected("握手失败: " + e.getMessage());
+            stopForRetry("无法创建设备握手");
             return;
         }
-        if (v2ProbeOnly) {
-            mainHandler.postDelayed(() -> {
-                if (gen == connGen && pendingHs != null && records == null && !destroyed) {
-                    Log.i(TAG, "no challenge from " + sessionAddr + "; using the legacy path");
-                    fallBackToLegacy("电脑未响应加密握手");
-                }
-            }, V2_PROBE_TIMEOUT_MS);
-        }
-    }
-
-    /** The host does not speak P7: plaintext path, marked as such, unless we paired with this address before. */
-    private void fallBackToLegacy(String why) {
-        String addr = sessionAddr;
-        HostPins.Pin pinned = hostPins.byAddr(addr);
-        if (pinned != null) {
-            WsClient c = wsClient;
-            connGen++;
-            if (c != null) c.close();
-            refuseDowngrade(pinned);
-            return;
-        }
-        Log.i(TAG, "legacy fallback: " + why);
-        connectWebSocket(addr, false, false);
     }
 
     /** M2 → M3, then everything on this socket is sealed records. */
@@ -881,17 +848,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 pinned != null ? pinned.hostPub : "");
         pendingHs = null;
         if (!r.ok) {
-            Log.w(TAG, "host challenge refused: " + r.reason);
-            WsClient c = wsClient;
-            connGen++;
-            if (c != null) c.close();
-            onDisconnected("电脑身份校验失败（" + r.reason + "）");
+            stopForRetry("电脑身份校验失败（" + r.reason + "）");
             return;
         }
         try {
             records = RecordLayer.forReceiver(r.k, r.tunnelId);
         } catch (Exception e) {
-            onDisconnected("密钥派生失败: " + e.getMessage());
+            stopForRetry("无法建立加密通道");
             return;
         }
         sessionHostPub = r.hostPub;
@@ -911,7 +874,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             WsClient c = wsClient;
             if (c != null) c.sendText(auth.toString());
         } catch (Exception e) {
-            Log.e(TAG, "auth send error", e);
+            stopForRetry("无法发送设备身份证明");
+            return;
         }
         if (remoteChannel) {
             // Purpose binding: the first sealed record on this channel is the start.
@@ -938,22 +902,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     private void handleSocketBinary(byte[] data) {
         RecordLayer rl = records;
-        if (!v2Socket) {
-            handleBinaryFrame(data);
-            return;
-        }
         if (rl == null) return; // nothing binary may arrive before the handshake
         RecordLayer.Record rec;
         try {
             rec = rl.open(data);
         } catch (Exception e) {
-            Log.w(TAG, "record refused: " + e.getMessage());
-            WsClient c = wsClient;
-            connGen++;
-            if (c != null) c.close();
-            onDisconnected("加密数据校验失败，正在重连");
+            stopForRetry("加密记录校验失败");
             return;
         }
+        handshakeDeadline.finish(connGen);
         if (rec.type == RecordLayer.TYPE_CONTROL) {
             handleTextMessage(rec.text(), true);
         } else if (rec.type == RecordLayer.TYPE_BINARY) {
@@ -966,6 +923,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
      * this TV as free and an invite can reconnect it. sessionAddr stays for "press OK to retry".
      */
     private void dropSession() {
+        handshakeDeadline.finish(connGen);
         if (control != null && control.isActive()) mainHandler.post(() -> control.stop());
         records = null;
         pendingHs = null;
@@ -996,29 +954,24 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             setWaitingStatus("配对已超时", "按 OK 重新发起配对");
             return;
         }
-        if (code == 4401) {
-            onDisconnected("电脑未能验证本机身份");
+        if (HandshakeDeadline.requiresManualRetry(code)) {
+            stopForRetry(code == 4401 ? "电脑未能验证本机身份" : "电脑拒绝了当前协议或授权");
             return;
         }
         onDisconnected("连接已断开 (" + (reason == null || reason.isEmpty() ? String.valueOf(code) : reason) + ")");
     }
 
-    /** Control messages: sealed on a P7 socket, plain text on the legacy path. */
+    /** Control messages use the negotiated record layer. */
     private void sendControl(JSONObject msg) {
         WsClient c = wsClient;
-        if (c == null) return;
-        if (v2Socket) {
-            RecordLayer rl = records;
-            if (rl == null) return;
-            synchronized (sendLock) {
-                try {
-                    c.sendBinary(rl.sealText(msg.toString()));
-                } catch (Exception e) {
-                    Log.w(TAG, "seal error", e);
-                }
+        RecordLayer rl = records;
+        if (c == null || rl == null) return;
+        synchronized (sendLock) {
+            try {
+                c.sendBinary(rl.sealText(msg.toString()));
+            } catch (Exception e) {
+                Log.w(TAG, "seal error", e);
             }
-        } else {
-            c.sendText(msg.toString());
         }
     }
 
@@ -1115,7 +1068,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         activeServerWs = b.wsBase;
         setWaitingStatus("正在连接「" + displayHostName(hostPins.byFingerprint(b.receiverKeyFp)) + "」…", "控制电脑 · 返回键回到首页");
         ioExecutor.execute(() -> {
-            if (!destroyed && uiMode == UI_REMOTE) connectWebSocket(b.wsBase, true, false);
+            if (!destroyed && uiMode == UI_REMOTE) connectWebSocket(b.wsBase);
         });
     }
 
@@ -1367,18 +1320,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         return super.dispatchKeyEvent(e);
     }
 
-    private void sendJoinOrResize(String msgType) {
+    private void sendResize() {
         if (wsClient == null || remoteChannel) return;
-        // A P7 receiver joins through the handshake; it only ever sends resize afterwards.
-        if (v2Socket && !"second_screen:resize".equals(msgType)) return;
         try {
             JSONObject msg = new JSONObject();
-            msg.put("type", msgType);
+            msg.put("type", "second_screen:resize");
             msg.put("token", activeToken);
             msg.put("screen", buildScreenJson());
             sendControl(msg);
         } catch (Exception e) {
-            Log.e(TAG, "sendJoinOrResize error", e);
+            Log.e(TAG, "sendResize error", e);
         }
     }
 
@@ -1386,7 +1337,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         try {
             JSONObject msg = new JSONObject(text);
             String type = msg.optString("type");
-            if (v2Socket && !sealed) {
+            if (!sealed) {
                 // Before M3 only the challenge and refusals come in clear; after it, plain text is ignored.
                 if (records != null) return;
                 if (remoteChannel) {
@@ -1402,9 +1353,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 if ("second_screen:challenge".equals(type)) {
                     handleChallenge(msg);
                 } else if ("second_screen:joined".equals(type) && "V2_UNSUPPORTED".equals(msg.optString("error"))) {
-                    fallBackToLegacy("电脑不支持加密副屏");
+                    stopForRetry("电脑不支持加密副屏");
                 } else if ("second_screen:error".equals(type)) {
-                    setWaitingStatus("电脑拒绝了握手", msg.optString("message", ""));
+                    stopForRetry("电脑拒绝了握手");
                 }
                 return;
             }
@@ -1464,30 +1415,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     if (sess != null) {
                         activeToken = sess.optString("token", "");
                     }
-                    legacySession = !v2Socket;
-                    setWaitingStatus("已接入 Polaris 4K 副屏", v2Socket ? "已加密 · 正在拉取首帧..." : "旧版连接 · 未加密 · 正在拉取首帧...");
+                    setWaitingStatus("已接入 Polaris 4K 副屏", "已加密 · 正在拉取首帧...");
                     requestKeyframe();
                     mainHandler.post(this::updateHudText);
-                } else if (!v2Socket && "UPGRADE_REQUIRED".equals(msg.optString("error"))) {
-                    closeHandled = true;
-                    dropSession();
-                    autoReconnect = false;
-                    promptAction = PROMPT_RETRY;
-                    setWaitingStatus("电脑要求加密副屏", "这台电脑已关闭旧版接收端，请升级后按 OK 重试");
                 } else {
                     activeToken = "";
-                    String legacyCode = msg.optString("pairCode", "");
-                    if (!v2Socket && !legacyCode.isEmpty()) {
-                        setWaitingStatus("配对码  " + spaced(legacyCode) + "（旧版 · 未加密）", "请在电脑上核对此配对码并点击允许");
-                    } else {
-                        setWaitingStatus("等待 Mac 端开启「无线副屏」...", "开启后电视将自动上屏");
-                    }
-                    // A P7 receiver stays parked on the host and is attached when a session starts.
-                    if (!v2Socket) {
-                        mainHandler.postDelayed(() -> {
-                            if (!destroyed && wsClient != null && !v2Socket) sendJoinOrResize("second_screen:join");
-                        }, 2000);
-                    }
+                    setWaitingStatus("等待 Mac 端开启「无线副屏」...", "开启后电视将自动上屏");
                 }
             } else if ("second_screen:reconfigured".equals(type)) {
                 if (surfaceMode == MODE_CODEC) {
@@ -1510,11 +1443,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     return;
                 }
                 setWaitingStatus("Mac 已关闭无线副屏", "再次开启副屏后将自动重连...");
-                if (!v2Socket) {
-                    mainHandler.postDelayed(() -> {
-                        if (!destroyed && wsClient != null && !v2Socket) sendJoinOrResize("second_screen:join");
-                    }, 2000);
-                }
             } else if ("second_screen:error".equals(type)) {
                 setWaitingStatus("宿主机采集异常", msg.optString("message", "请检查 Mac 屏幕录制权限"));
             } else if ("second_screen:frame".equals(type)) {
@@ -1856,10 +1784,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private void sendBinaryAck() {
         WsClient c = wsClient;
         if (c == null || remoteChannel) return;
-        if (!v2Socket) {
-            c.sendBinary(new byte[]{(byte) 0xAC});
-            return;
-        }
         RecordLayer rl = records;
         if (rl == null) return;
         // Seal and enqueue under one lock: the host accepts only the next counter.
@@ -1931,7 +1855,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (host.isEmpty()) host = "发现中";
         int w = renderWidth > 0 ? renderWidth : physWidth;
         int h = renderHeight > 0 ? renderHeight : physHeight;
-        String security = records != null ? " · 已加密" : (legacySession ? " · 旧版连接 · 未加密" : "");
+        String security = records != null ? " · 已加密" : "";
         String hostLabel = sessionHostName.isEmpty() ? host : sessionHostName;
         hudBar.setText("Polaris TV · " + w + "×" + h + " · " + currentFps + " FPS · " + activeCodecLabel + security + " · " + hostLabel);
     }
@@ -1966,8 +1890,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     private void reconnectSoon(long delayMs) {
         if (destroyed) return;
+        final int gen = connGen;
         mainHandler.postDelayed(() -> {
-            if (!destroyed && uiMode == UI_SECOND) startDiscoveryAndConnect();
+            if (!destroyed && autoReconnect && gen == connGen && uiMode == UI_SECOND) startDiscoveryAndConnect();
         }, delayMs);
     }
 
@@ -2012,7 +1937,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
         if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
             scalePresetIndex = (scalePresetIndex + 1) % 3;
-            sendJoinOrResize("second_screen:resize");
+            sendResize();
             hudBar.setVisibility(View.VISIBLE);
             updateHudText();
             mainHandler.removeCallbacks(hideHudTask);

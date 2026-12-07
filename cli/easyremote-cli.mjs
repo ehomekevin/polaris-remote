@@ -158,6 +158,7 @@ async function createRemoteBridge(wsUrl) {
   const exitListeners = new Set()
   const eventListeners = new Set()
   let latestPeers = []
+  let endpointHost = false
 
   await new Promise((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error(`连接信令超时: ${wsUrl}`)), 6000)
@@ -194,7 +195,17 @@ async function createRemoteBridge(wsUrl) {
       } catch {
         return
       }
+      // A device endpoint (P5+) describes only its own device in `registered.host` / `host:update`; its single-entry
+      // `peers:list` is a compatibility copy that P8 removes. A hub (cloud or self-hosted) sends `peers:list`.
+      if ((msg.type === 'registered' || msg.type === 'host:update') && msg.host?.clientId) {
+        endpointHost = true
+        latestPeers = [msg.host]
+        clearTimeout(timeout)
+        resolve()
+        return
+      }
       if (msg.type === 'peers:list' && Array.isArray(msg.peers)) {
+        if (endpointHost) return
         latestPeers = msg.peers
         clearTimeout(timeout)
         resolve()
