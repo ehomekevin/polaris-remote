@@ -51,32 +51,53 @@ function tryWindowsDpapiProtect(plainText) {
     ].join(' ')
     const out = execFileSync('powershell.exe', ['-NoProfile', '-Command', script], {
       encoding: 'utf8',
-      timeout: 2500,
+      timeout: 8000,
+      windowsHide: true,
     }).trim()
-    return out ? `dpapi:${out}` : ''
+    if (!out) return ''
+    dpapiPlainCache.set(out, String(plainText))
+    return `dpapi:${out}`
   } catch {
     return ''
   }
 }
 
+// DPAPI runs in a PowerShell child (~0.3-1 s cold, longer under antivirus scanning or a busy login). An empty result
+// makes callers treat the secret as lost; loadOrCreateDeviceIdentity then mints and saves a new device key, which
+// silently breaks every trust relationship. So: remember results for the process lifetime (the ciphertext names the
+// plaintext, and the device key is read on every system-info call), give the cold start a generous timeout, and retry
+// once before giving up.
+const DPAPI_UNPROTECT_TIMEOUTS_MS = [8000, 15000]
+const dpapiPlainCache = new Map()
+
 function tryWindowsDpapiUnprotect(dpapiPayload) {
   if (process.platform !== 'win32' || !String(dpapiPayload).startsWith('dpapi:')) return ''
-  try {
-    const rawB64 = String(dpapiPayload).slice('dpapi:'.length).trim()
-    if (!/^[A-Za-z0-9+/=]+$/.test(rawB64)) return ''
-    const script = [
-      'Add-Type -AssemblyName System.Security;',
-      `$p=[Convert]::FromBase64String('${rawB64}');`,
-      '$b=[System.Security.Cryptography.ProtectedData]::Unprotect($p,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser);',
-      '[System.Text.Encoding]::UTF8.GetString($b)',
-    ].join(' ')
-    return execFileSync('powershell.exe', ['-NoProfile', '-Command', script], {
-      encoding: 'utf8',
-      timeout: 2500,
-    }).replace(/\r?\n$/, '')
-  } catch {
-    return ''
+  const rawB64 = String(dpapiPayload).slice('dpapi:'.length).trim()
+  if (!/^[A-Za-z0-9+/=]+$/.test(rawB64)) return ''
+  const cached = dpapiPlainCache.get(rawB64)
+  if (cached !== undefined) return cached
+  const script = [
+    'Add-Type -AssemblyName System.Security;',
+    `$p=[Convert]::FromBase64String('${rawB64}');`,
+    '$b=[System.Security.Cryptography.ProtectedData]::Unprotect($p,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser);',
+    '[System.Text.Encoding]::UTF8.GetString($b)',
+  ].join(' ')
+  for (const timeout of DPAPI_UNPROTECT_TIMEOUTS_MS) {
+    try {
+      const plain = execFileSync('powershell.exe', ['-NoProfile', '-Command', script], {
+        encoding: 'utf8',
+        timeout,
+        windowsHide: true,
+      }).replace(/\r?\n$/, '')
+      if (plain) {
+        dpapiPlainCache.set(rawB64, plain)
+        return plain
+      }
+    } catch {
+      // retry once with the longer timeout
+    }
   }
+  return ''
 }
 
 export function getCredentialBackendInfo() {

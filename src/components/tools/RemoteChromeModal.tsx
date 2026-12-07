@@ -6,7 +6,7 @@ export const RemoteChromeModal: React.FC = () => {
   const {
     chromeDeviceId,
     closeChrome,
-    devices,
+    findDevice,
     requestRemoteRpc,
     subscribeRemoteChromeFrame,
     subscribeRemoteChromeState,
@@ -18,7 +18,7 @@ export const RemoteChromeModal: React.FC = () => {
     pushToast,
   } = useApp()
 
-  const device = devices.find((d) => d.id === chromeDeviceId)
+  const device = findDevice(chromeDeviceId)
   const useRealLocal = Boolean(device?.isLocal && window.easyRemoteNative?.isElectron)
   const useRealRemote = Boolean(
     device?.isLivePeer && device?.clientId && device?.capabilities?.realTerminal
@@ -54,6 +54,7 @@ export const RemoteChromeModal: React.FC = () => {
             return window.easyRemoteNative.chromeResize(payload.targetId, payload.width, payload.height)
           case 'chrome:input':
             return window.easyRemoteNative.chromeInput(payload.targetId, payload.event || payload)
+          case 'chrome:ack_frame':
           case 'chrome:frame_ack':
             return (
               window.easyRemoteNative.chromeAckFrame?.(payload.targetId, payload as any) ?? {

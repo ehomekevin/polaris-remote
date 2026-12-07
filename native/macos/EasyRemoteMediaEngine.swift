@@ -1046,6 +1046,9 @@ struct EasyRemoteMediaEngineMain {
   }
 
   static func main() async {
+    // Window capture (SCContentFilter(desktopIndependentWindow:)) asserts CGS_REQUIRE_INIT in a plain CLI unless
+    // CoreGraphics has opened its window-server connection; the display path did that by accident via CGMainDisplayID.
+    _ = CGMainDisplayID()
     let opts = parseOptions()
     if opts.listWindowsOnly {
       await runListWindows()

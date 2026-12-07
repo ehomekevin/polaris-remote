@@ -14,30 +14,77 @@ export interface HostRpcDeps {
   activeHostShowsCursorRef?: React.MutableRefObject<boolean>
   screenRecordingGrantedRef: React.MutableRefObject<boolean>
   activeHostPeerIdRef: React.MutableRefObject<string | null>
+  /** Y1: the hosted session id, whose end-to-end key encrypts the WS media tunnel when the controller asks. */
+  activeHostSessionIdRef?: React.MutableRefObject<string | null>
   isAuthorizedSnapshotPeer?: (fromClientId: string) => boolean
   onNativeVideoActive?: (active: boolean) => void
   onPrivacyScreenChanged?: (mode: string) => void
   onSystemMuteChanged?: (muted: boolean) => void
-  onVirtualDisplayCreated?: (displayId: number) => void
+  /** mirrored: the rest of the desktop now mirrors this display (the controller asked with mirrorHost). */
+  onVirtualDisplayCreated?: (displayId: number, info?: { mirrored?: boolean }) => void
   onVirtualDisplayRemoved?: (displayId: number) => void
-  buildTunnelWsUrl: (
-    baseSignalUrl: string,
-    tunnelId: string,
-    role: 'controller' | 'host',
-    token?: string,
-    accountToken?: string
-  ) => string
+  /** Releases the virtual displays this session's controller created (before it creates a new one). */
+  releaseSessionVirtualDisplays?: () => void
+  /** Whether the controller of the current session created this virtual display (and so may reshape it). */
+  isSessionVirtualDisplay?: (displayId: number) => boolean
+  /** A session's virtual display changed mode; mirrored: it is the desktop, so the capture must follow its size. */
+  onVirtualDisplayModeSwitched?: (displayId: number, info: { mirrored: boolean }) => void
+  /** Tunnel URL for a socket this device opens: carries its own credentials only for the authority hub. */
+  buildTunnelWsUrl: (baseSignalUrl: string, tunnelId: string, role: 'controller' | 'host') => string
+  /** Drop whatever credentials a peer-supplied URL carries and attach this device's own, authority hub only. */
+  attachOwnTunnelCredentials: (url: string) => string
+  /** NAS control: tell the person at this machine that a remote peer is using its LAN (scan, wake, tunnel). */
+  onLanActivity?: (action: 'scan' | 'wol' | 'mount', fromClientId: string, detail?: string) => void
 }
+
+/**
+ * The controller's other shapes for its virtual display (logical points), registered when it is created so a later
+ * switch_virtual_display_mode to one of them is a plain mode change. Malformed entries are dropped, at most 16 kept.
+ */
+export function virtualDisplayExtraModes(raw: unknown): Array<{ width: number; height: number }> | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const modes: Array<{ width: number; height: number }> = []
+  for (const m of raw) {
+    const width = Math.round(Number((m as any)?.width))
+    const height = Math.round(Number((m as any)?.height))
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width < 200 || height < 200) continue
+    if (width > 8192 || height > 8192) continue
+    modes.push({ width, height })
+    if (modes.length >= 16) break
+  }
+  return modes.length ? modes : undefined
+}
+
+/** How an RPC reached this host: the session's P2P data channel, or a signaling hub / LAN endpoint. */
+export type HostRpcVia = 'dc' | 'signal'
 
 /**
  * Executes an incoming host-side RPC action routed from a remote controller.
  */
+/**
+ * The size the 'main-remote' engine encodes for a display of pixelWidth × pixelHeight: `scale` times its pixels
+ * (1 when following the host), the long edge at most 3840, even sides.
+ */
+export function nativeMediaSizeFor(pixelWidth: number, pixelHeight: number, scale = 1) {
+  const w = Math.max(2, pixelWidth * scale)
+  const h = Math.max(2, pixelHeight * scale)
+  const fit = Math.min(1, 3840 / Math.max(w, h))
+  return {
+    width: Math.max(320, Math.round((w * fit) / 2) * 2),
+    height: Math.max(240, Math.round((h * fit) / 2) * 2),
+  }
+}
+
 export function createHostRpcHandler(deps: HostRpcDeps) {
+  // What the running 'main-remote' engine captures and at which scale of that display's pixels, so a mode switch
+  // of that display resizes the stream in place instead of the controller restarting it.
+  const mainRemote = { displayId: 0, scale: 1 }
   return async function executeHostRpc(
     action: string,
     payload: Record<string, any>,
     fromClientId: string,
-    reply: (ok: boolean, dataOrErr: any) => void
+    reply: (ok: boolean, dataOrErr: any) => void,
+    via: HostRpcVia = 'signal'
   ) {
     const bridge = window.easyRemoteNative
     if (!bridge) {
@@ -177,6 +224,7 @@ export function createHostRpcHandler(deps: HostRpcDeps) {
           reply(true, await bridge.chromeInput(payload?.targetId, payload?.event || payload || {}))
           break
         case RPC_ACTIONS.CHROME_ACK_FRAME:
+        case 'chrome:frame_ack': // name older controllers send
           reply(
             true,
             (await bridge.chromeAckFrame?.(payload?.targetId, {
@@ -279,17 +327,100 @@ export function createHostRpcHandler(deps: HostRpcDeps) {
             }
           )
           break
+        case RPC_ACTIONS.NAS_SUBNETS:
+          reply(true, (await bridge.nasStatus?.()) || { ok: false, code: 'NAS_UNSUPPORTED', error: '被控端版本不支持 NAS 控制' })
+          break
+        case RPC_ACTIONS.NAS_SCAN_START: {
+          const res = (await bridge.nasScanStart?.(
+            { subnetId: typeof payload?.subnetId === 'string' ? payload.subnetId : undefined },
+            { clientId: fromClientId }
+          )) || { ok: false, code: 'NAS_UNSUPPORTED', error: '被控端版本不支持 NAS 控制' }
+          if (res.ok && !res.reused) deps.onLanActivity?.('scan', fromClientId)
+          reply(true, res)
+          break
+        }
+        case RPC_ACTIONS.NAS_SCAN_STATUS:
+          reply(
+            true,
+            (await bridge.nasScanStatus?.({ scanId: String(payload?.scanId || '') }, { clientId: fromClientId })) || { ok: false }
+          )
+          break
+        case RPC_ACTIONS.NAS_SCAN_CANCEL:
+          reply(true, (await bridge.nasScanCancel?.()) || { ok: true })
+          break
+        case RPC_ACTIONS.NAS_DEEP_START: {
+          const res = (await bridge.nasDeepStart?.(
+            { ip: String(payload?.ip || ''), brand: String(payload?.brand || 'generic') },
+            { clientId: fromClientId }
+          )) || { ok: false, code: 'NAS_UNSUPPORTED', error: '被控端版本不支持查找管理页' }
+          if (res.ok && !res.reused) deps.onLanActivity?.('scan', fromClientId)
+          reply(true, res)
+          break
+        }
+        case RPC_ACTIONS.NAS_DEEP_STATUS:
+          reply(
+            true,
+            (await bridge.nasDeepStatus?.({ jobId: String(payload?.jobId || '') }, { clientId: fromClientId })) || { ok: false }
+          )
+          break
+        case RPC_ACTIONS.NAS_DEEP_CANCEL:
+          reply(true, (await bridge.nasDeepCancel?.()) || { ok: true })
+          break
+        case RPC_ACTIONS.NAS_WAKE: {
+          const res = (await bridge.nasWake?.(
+            {
+              mac: String(payload?.mac || ''),
+              subnetId: typeof payload?.subnetId === 'string' ? payload.subnetId : undefined,
+            },
+            { clientId: fromClientId }
+          )) || { ok: false, code: 'NAS_UNSUPPORTED', error: '被控端版本不支持 NAS 控制' }
+          if (res.ok) deps.onLanActivity?.('wol', fromClientId)
+          reply(true, res)
+          break
+        }
+        case RPC_ACTIONS.NAS_LIST_SHARES:
+        case RPC_ACTIONS.NAS_MOUNT: {
+          const opts = {
+            ip: String(payload?.ip || ''),
+            share: String(payload?.share || ''),
+            username: String(payload?.username || ''),
+            password: String(payload?.password || ''),
+          }
+          // A remote request never carries `local`; `via` tells the main process whether a password came over P2P.
+          const peer = { clientId: fromClientId, via }
+          const fn = action === RPC_ACTIONS.NAS_MOUNT ? bridge.nasMount : bridge.nasListShares
+          const res = (await fn?.(opts, peer)) || { ok: false, code: 'NAS_UNSUPPORTED', error: '被控端版本不支持访问 NAS 文件' }
+          if (res.ok && action === RPC_ACTIONS.NAS_MOUNT && !res.reused) deps.onLanActivity?.('mount', fromClientId, opts.share)
+          reply(true, res)
+          break
+        }
+        case RPC_ACTIONS.NAS_UNMOUNT:
+          reply(
+            true,
+            (await bridge.nasUnmount?.({ mountId: String(payload?.mountId || '') }, { clientId: fromClientId })) || {
+              ok: false,
+              code: 'NAS_UNSUPPORTED',
+              error: '被控端版本不支持访问 NAS 文件',
+            }
+          )
+          break
+        case RPC_ACTIONS.NAS_MOUNTS:
+          reply(
+            true,
+            (await bridge.nasMounts?.({}, { clientId: fromClientId })) || {
+              ok: false,
+              code: 'NAS_UNSUPPORTED',
+              error: '被控端版本不支持访问 NAS 文件',
+            }
+          )
+          break
         case RPC_ACTIONS.PORT_OPEN: {
           if (payload?.connId) deps.portOwnerMapRef.current.set(payload.connId, fromClientId)
           const signalUrl = deps.settingsRef.current.signalingUrl
-          const signalToken = deps.settingsRef.current.signalingToken
-          const accountToken = deps.settingsRef.current.account?.loggedIn
-            ? deps.settingsRef.current.account?.token || ''
-            : ''
           let hostTunnelWsUrl = ''
           if (payload?.binary && payload?.tunnelId) {
             try {
-              hostTunnelWsUrl = deps.buildTunnelWsUrl(signalUrl, payload.tunnelId, 'host', signalToken, accountToken)
+              hostTunnelWsUrl = deps.buildTunnelWsUrl(signalUrl, payload.tunnelId, 'host')
             } catch {
               hostTunnelWsUrl = ''
             }
@@ -298,7 +429,13 @@ export function createHostRpcHandler(deps: HostRpcDeps) {
             payload?.connId,
             payload?.host || '127.0.0.1',
             payload?.port,
-            { tunnelWsUrl: hostTunnelWsUrl, signalUrl }
+            {
+              tunnelWsUrl: hostTunnelWsUrl,
+              signalUrl,
+              peer: { clientId: fromClientId },
+              // Y1 L3: a bound controller asks for an encrypted tunnel; the main process gives it one or refuses.
+              ...(payload?.e2eSessionId ? { e2eSessionId: String(payload.e2eSessionId), tunnelId: String(payload.tunnelId || '') } : {}),
+            }
           )
           if (!openRes?.ok && payload?.connId) {
             deps.portOwnerMapRef.current.delete(payload.connId)
@@ -348,15 +485,25 @@ export function createHostRpcHandler(deps: HostRpcDeps) {
           break
         }
         case RPC_ACTIONS.CREATE_VIRTUAL_DISPLAY: {
+          // Only the controller of the active session may add a display: nothing reshapes this Mac's screens while
+          // no controller is connected (a same-account device on the hub has no session of its own).
+          if (!fromClientId || deps.activeHostPeerIdRef.current !== fromClientId) {
+            reply(false, 'host_session_closed')
+            break
+          }
+          // At most one per controller: the release is queued ahead of this create (displayReconfigGate is FIFO).
+          deps.releaseSessionVirtualDisplays?.()
           const vdRes = await bridge.createVirtualDisplay({
             width: Number(payload?.width) || 1920,
             height: Number(payload?.height) || 1080,
             refreshRate: payload?.refreshRate ? Number(payload.refreshRate) : undefined,
             hiDPI: payload?.hiDPI,
             name: payload?.name,
+            mirrorHost: Boolean(payload?.mirrorHost),
+            extraModes: virtualDisplayExtraModes(payload?.extraModes),
           })
           if (vdRes?.ok && typeof vdRes.displayId === 'number') {
-            deps.onVirtualDisplayCreated?.(vdRes.displayId)
+            deps.onVirtualDisplayCreated?.(vdRes.displayId, { mirrored: Boolean(vdRes.mirrored) })
           }
           reply(true, vdRes)
           break
@@ -366,6 +513,66 @@ export function createHostRpcHandler(deps: HostRpcDeps) {
           const rmRes = await bridge.removeVirtualDisplay(payload?.displayId)
           if (did) deps.onVirtualDisplayRemoved?.(did)
           reply(true, rmRes)
+          break
+        }
+        case RPC_ACTIONS.SWITCH_VIRTUAL_DISPLAY_MODE: {
+          // The controller reshapes its own display live (rotation, a foldable unfolding). Sizes are logical points.
+          const did = Number(payload?.displayId || 0)
+          const width = Math.round(Number(payload?.width) || 0)
+          const height = Math.round(Number(payload?.height) || 0)
+          if (!fromClientId || deps.activeHostPeerIdRef.current !== fromClientId) {
+            reply(false, 'host_session_closed')
+            break
+          }
+          if (!did || !deps.isSessionVirtualDisplay?.(did)) {
+            reply(false, 'virtual_display_not_owned')
+            break
+          }
+          if (width <= 0 || height <= 0 || !bridge.switchVirtualDisplayMode) {
+            reply(false, width <= 0 || height <= 0 ? 'missing_params' : 'unsupported')
+            break
+          }
+          const sw = await bridge.switchVirtualDisplayMode({
+            displayId: did,
+            width,
+            height,
+            hiDPI: payload?.hiDPI !== false,
+            refreshRate: payload?.refreshRate ? Number(payload.refreshRate) : undefined,
+          })
+          const lw = Number(sw?.logicalWidth || 0)
+          const lh = Number(sw?.logicalHeight || 0)
+          // Same acceptance as the second-screen switch: right orientation, within 140 pt of the request.
+          const switched = Boolean(
+            sw?.ok && sw.ready && lw > 0 && lh > 0 && lw >= lh === width >= height &&
+              Math.abs(lw - width) <= 140 && Math.abs(lh - height) <= 140
+          )
+          if (!switched) {
+            // A failed reply carries an error string (the signaling path stringifies it): the details go to the log.
+            console.warn('[EasyRemote VirtualDisplay] switch_virtual_display_mode failed', { payload, result: sw })
+            reply(false, sw?.error || 'mode_switch_failed')
+            break
+          }
+          deps.onVirtualDisplayModeSwitched?.(did, { mirrored: Boolean(sw?.mirrored) })
+          // A running native stream of this display follows its new size in place (stream configuration and
+          // encoder rebuilt, keyframe sent): no engine restart from the controller.
+          let nativeMedia: { width: number; height: number } | undefined
+          const pw = Number(sw?.pixelWidth || 0)
+          const ph = Number(sw?.pixelHeight || 0)
+          if (deps.activeHostNativeStreamIdRef.current === 'main-remote' && mainRemote.displayId === did && pw > 0 && ph > 0) {
+            const size = nativeMediaSizeFor(pw, ph, mainRemote.scale)
+            const rc = await bridge.reconfigureNativeMediaStream?.('main-remote', size).catch(() => null)
+            if (rc?.ok) nativeMedia = size
+          }
+          reply(true, {
+            ok: true,
+            displayId: did,
+            logicalWidth: lw,
+            logicalHeight: lh,
+            pixelWidth: Number(sw?.pixelWidth || 0),
+            pixelHeight: Number(sw?.pixelHeight || 0),
+            mirrored: Boolean(sw?.mirrored),
+            ...(nativeMedia ? { nativeMedia } : {}),
+          })
           break
         }
         case RPC_ACTIONS.OPEN_ACCESSIBILITY: {
@@ -417,7 +624,15 @@ export function createHostRpcHandler(deps: HostRpcDeps) {
             showsCursor,
             captureAudio: true,
             audioOnly: false,
-            directMediaWsUrl: typeof payload?.directMediaWsUrl === 'string' ? payload.directMediaWsUrl : undefined,
+            // The controller sends a bare URL; never trust credentials a peer put in it, attach our own instead.
+            directMediaWsUrl:
+              typeof payload?.directMediaWsUrl === 'string' && payload.directMediaWsUrl
+                ? deps.attachOwnTunnelCredentials(payload.directMediaWsUrl)
+                : undefined,
+            // Y1 L3: the controller asks for AES-GCM records on the tunnel; the host seals with the session key.
+            ...(typeof payload?.e2eTunnelId === 'string' && payload.e2eTunnelId
+              ? { e2eTunnelId: payload.e2eTunnelId.slice(0, 96), e2eSessionId: deps.activeHostSessionIdRef?.current || '' }
+              : {}),
           })
           if (res?.ok && fromClientId && deps.activeHostPeerIdRef.current !== fromClientId) {
             await bridge.stopNativeMediaStream?.('main-remote').catch(() => {})
@@ -427,6 +642,9 @@ export function createHostRpcHandler(deps: HostRpcDeps) {
           if (res?.ok) {
             deps.activeHostNativeStreamIdRef.current = 'main-remote'
             deps.onNativeVideoActive?.(true)
+            const srcPixW = Number(src?.pixelWidth || src?.width || 0)
+            mainRemote.displayId = targetDid
+            mainRemote.scale = srcPixW > 0 && Number(src?.displayId || 0) === targetDid ? targetWidth / srcPixW : 1
           }
           reply(true, res)
           break
@@ -437,9 +655,21 @@ export function createHostRpcHandler(deps: HostRpcDeps) {
           if (typeof showsCursor === 'boolean' && deps.activeHostShowsCursorRef) {
             deps.activeHostShowsCursorRef.current = showsCursor
           }
+          // width/height: an explicit encode size; followHost: the captured display's current pixels.
+          let size: { width: number; height: number } | undefined
+          if (payload?.followHost) {
+            const src = await bridge.getCaptureSourceId().catch(() => null)
+            if (src?.pixelWidth && src?.pixelHeight) {
+              size = nativeMediaSizeFor(Number(src.pixelWidth), Number(src.pixelHeight))
+              mainRemote.scale = 1
+            }
+          } else if (Number(payload?.width) > 0 && Number(payload?.height) > 0) {
+            size = nativeMediaSizeFor(Number(payload.width), Number(payload.height))
+          }
           const r = await bridge.reconfigureNativeMediaStream?.('main-remote', {
             bitrate: payload?.bitrate ? Number(payload.bitrate) : undefined,
             fps: payload?.fps ? Number(payload.fps) : undefined,
+            ...(size || {}),
             ...(typeof showsCursor === 'boolean' ? { showsCursor } : {}),
           })
           reply(true, r || { ok: false })

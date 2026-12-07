@@ -14,6 +14,7 @@ import {
   KeyRound,
   Monitor,
   MoreHorizontal,
+  HardDrive,
   Network,
   Pin,
   PinOff,
@@ -85,6 +86,7 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
     openChrome,
     openPluginsForDevice,
     openPortMapping,
+    openNas,
     renameDevice,
     deleteDevice,
     wakeOnLanDevice,
@@ -94,7 +96,6 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
     togglePinQuickApp,
     addQuickApp,
     pushToast,
-    startLocalLoopbackStream,
     refreshDeviceSnapshot,
     isElectronRuntime,
     accessibilityTrusted,
@@ -195,7 +196,7 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
       : device.status === 'offline'
         ? '设备离线'
         : device.isLocal
-          ? '本机环回就绪'
+          ? '本机就绪'
           : 'P2P 直连稳定'
 
   const modeLabels: Record<'desktop' | 'window' | 'view', string> = {
@@ -232,8 +233,17 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
           <div className="flex items-center gap-2 text-[12.5px] text-[var(--er-accent)]">
             <ShieldAlert className="h-4 w-4 shrink-0" />
             <span>
-              正在被 <strong className="font-semibold text-[var(--er-text)]">{device.controlledBy ?? '其他设备'}</strong>{' '}
-              远程控制中（已连接 <span className="font-metric">{device.controlledMinutes ?? 12}</span> 分钟）
+              正在被 <strong className="font-semibold text-[var(--er-text)]">{device.controlledBy || '其他设备'}</strong>{' '}
+              远程控制中
+              {device.controlledSince ? (
+                <>
+                  （已连接{' '}
+                  <span className="font-metric">
+                    {Math.max(1, Math.floor((Date.now() - device.controlledSince) / 60000))}
+                  </span>{' '}
+                  分钟）
+                </>
+              ) : null}
             </span>
           </div>
           <button
@@ -265,7 +275,11 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
                   ? `实时 WebRTC · ${device.runtime === 'electron' ? 'Electron 宿主' : 'Web 对端'}`
                   : canOperate
                     ? '同账号极速直连'
-                    : device.status === 'sleeping'
+                    : isControlled
+                      ? isControlledByOther
+                        ? `受控中 · ${device.controlledBy || '其他设备'}`
+                        : '本机正在控制'
+                      : device.status === 'sleeping'
                       ? '局域网休眠待唤醒'
                       : '设备离线'}
             </span>
@@ -559,7 +573,7 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
 
               <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-white/30 px-2.5 py-1 text-[11px] font-medium text-[var(--er-sky-muted)] dark:bg-white/10">
                 <ArrowUpRight className="h-3 w-3" />
-                <span>{device.isLocal && launchMode !== 'view' ? '当前本机' : '点击上方屏幕进入'}</span>
+                <span>{device.isLocal ? '当前本机' : '点击上方屏幕进入'}</span>
               </span>
             </div>
 
@@ -635,6 +649,15 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
               <Network className="h-3 w-3 shrink-0" />
               <span>端口</span>
             </button>
+            <button
+              type="button"
+              onClick={() => handleToolTrigger(() => openNas(device.id))}
+              className="er-sky-trig"
+              title="扫描这台设备所在局域网的 NAS：打开管理页、唤醒"
+            >
+              <HardDrive className="h-3 w-3 shrink-0" />
+              <span>NAS</span>
+            </button>
             {isElectronRuntime && window.easyRemoteNative?.setDeviceUnlockPassword ? (
               <button
                 type="button"
@@ -649,18 +672,7 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
                 <span>Touch ID</span>
                 <span className={`er-dot ${hasUnlockPassword ? 'online' : 'offline'}`} />
               </button>
-            ) : device.isLocal ? (
-              <button
-                type="button"
-                onClick={startLocalLoopbackStream}
-                className="er-sky-trig"
-                title="启动本机实时采集测试"
-              >
-                <Monitor className="h-3 w-3 shrink-0" />
-                <span>本机采集</span>
-                <span className="er-dot online" />
-              </button>
-            ) : (
+            ) : device.isLocal ? null : (
               <button
                 type="button"
                 onClick={() => openDesktopInNewWindow(device)}

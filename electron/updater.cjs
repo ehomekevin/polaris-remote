@@ -1,4 +1,4 @@
-const { execFile } = require('node:child_process')
+const { execFile, spawn } = require('node:child_process')
 const crypto = require('node:crypto')
 const fs = require('node:fs')
 const http = require('node:http')
@@ -19,6 +19,8 @@ const {
   compareVersions,
   isSafeHttpsUrl,
   isValidVersion,
+  canonicalVerifiedManifest,
+  selectPlatformAsset,
   verifyUpdateManifest,
 } = require('../shared/updateManifest.cjs')
 
@@ -585,6 +587,27 @@ function getRunningAppBundlePath() {
   return appBundle
 }
 
+// The per-machine installer requires administrator rights. CreateProcess (child_process.spawn) refuses such an exe
+// with error 740 instead of asking; `start` goes through ShellExecute, which shows the UAC prompt.
+function defaultSpawnDetached(file, args) {
+  const child = spawn('cmd.exe', ['/d', '/c', 'start', '""', file, ...args], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+  })
+  child.on('error', () => {})
+  child.unref()
+}
+
+/** An NSIS install leaves "Uninstall Polaris.exe" beside the app; the portable zip does not. */
+function isInstalledWindowsApp(execPath) {
+  try {
+    return fs.existsSync(path.join(path.dirname(String(execPath || '')), 'Uninstall Polaris.exe'))
+  } catch {
+    return false
+  }
+}
+
 /**
  * Creates the Electron client update manager with Ed25519 manifest checks, HTTP Range downloads,
  * macOS Developer ID verification, and atomic same-volume .app swap on relaunch.
@@ -597,8 +620,22 @@ function createPolarisUpdater({
   onStateChanged = null,
   onBeforeQuit = null,
   publicKeyHex = undefined,
+  platform = process.platform,
+  arch = process.arch,
+  execPath = process.execPath,
+  spawnDetached = defaultSpawnDetached,
 } = {}) {
   let memoryProgress = null
+  // Windows installs the signed manifest's NSIS installer for this architecture; it never touches the macOS DMG.
+  const isWindows = platform === 'win32'
+  const platformKey = `${platform}-${arch}`
+  const inAppInstallSupported = platform === 'darwin' || isWindows
+  const unsupportedPlatformResult = () => ({
+    ok: false,
+    unsupportedPlatform: true,
+    error: '当前平台暂不支持应用内更新，请到下载页获取新版本',
+    update: getState(),
+  })
 
   function readState() {
     return readJsonSafe(paths.statePath, {})
@@ -736,7 +773,7 @@ function createPolarisUpdater({
         }
         state.highestSeenPublishedAt = Math.max(seenPublishedAt, ver.payload.publishedAt)
         state.manifest = ver.payload
-        state.signedManifest = { schema: 1, payload: ver.payload, signature: ver.signature }
+        state.signedManifest = canonicalVerifiedManifest(ver)
         state.source = 'github-signed'
         state.verifiedSignature = true
         state.releaseUrl = String(release.html_url || '') || null
@@ -811,11 +848,7 @@ function createPolarisUpdater({
 
     state.highestSeenPublishedAt = Math.max(seenPublishedAt, ver.payload.publishedAt)
     state.manifest = ver.payload
-    state.signedManifest = {
-      schema: 1,
-      payload: ver.payload,
-      signature: ver.signature,
-    }
+    state.signedManifest = canonicalVerifiedManifest(ver)
     state.source = 'server'
     state.verifiedSignature = true
     state.releaseUrl = null
@@ -827,6 +860,8 @@ function createPolarisUpdater({
   }
 
   async function downloadUpdate(options = {}) {
+    if (!inAppInstallSupported) return unsupportedPlatformResult()
+    if (isWindows) return downloadWindowsInstaller(options)
     const state = readState()
     const ver = verifyUpdateManifest(state.signedManifest, {
       publicKeyHex: options.publicKeyHex ?? publicKeyHex,
@@ -950,6 +985,117 @@ function createPolarisUpdater({
     }
   }
 
+  /** Downloads this architecture's NSIS installer from the verified manifest and checks its SHA-256. */
+  async function downloadWindowsInstaller(options = {}) {
+    const state = readState()
+    const ver = verifyUpdateManifest(state.signedManifest, {
+      publicKeyHex: options.publicKeyHex ?? publicKeyHex,
+      allowHttpForTests: Boolean(options.allowHttpForTests),
+    })
+    if (!ver.ok) {
+      return { ok: false, error: '尚未获取有效的已签名更新清单，请先检查更新', update: getState() }
+    }
+    if (compareVersions(ver.payload.latestVersion, currentVersion) !== 1) {
+      return { ok: false, error: '当前版本已是最新，无需下载', update: getState() }
+    }
+    const asset = selectPlatformAsset(ver, platformKey)
+    if (!asset) {
+      return {
+        ok: false,
+        noPlatformInstaller: true,
+        error: `v${ver.payload.latestVersion} 暂无 Windows 安装包，请稍后再试或到下载页获取`,
+        update: getState(),
+      }
+    }
+    if (!acquireLock()) {
+      return { ok: false, error: '已有更新下载任务正在进行中', update: getState() }
+    }
+    const version = ver.payload.latestVersion
+    // `dmgPath` keeps its name in state and progress: it is "the downloaded installer" for every platform.
+    const setupPath = path.join(paths.updatesDir, `Polaris-${version}-Setup.exe`)
+    const recordReady = (sizeBytes) => {
+      state.download = { version, dmgPath: setupPath, dmgSha256: asset.sha256, sizeBytes, verifiedAtMs: Date.now() }
+      writeState(state)
+      setProgress(null)
+      return { ok: true, dmgPath: setupPath, update: getState() }
+    }
+    try {
+      if (fs.existsSync(setupPath) && (await sha256File(setupPath)) === asset.sha256) {
+        return recordReady(fs.statSync(setupPath).size)
+      }
+      setProgress({ phase: 'downloading', version, percent: 0, receivedBytes: 0, totalBytes: 0, speedBps: 0, etaSec: null, dmgPath: setupPath, error: null })
+      await downloadToFile(asset.downloadUrl, setupPath, {
+        allowHttpForTests: Boolean(options.allowHttpForTests),
+        onProgress: (p) => setProgress({ phase: 'downloading', version, ...p, dmgPath: setupPath, error: null }),
+      })
+      setProgress({ phase: 'verifying_hash', version, percent: 100, dmgPath: setupPath, error: null })
+      if ((await sha256File(setupPath)) !== asset.sha256) {
+        safeUnlink(setupPath)
+        throw new Error('下载文件 SHA-256 校验失败，已拒绝安装')
+      }
+      recordUpdateAudit(paths, 'download-verified', `${version} (${asset.sha256})`)
+      return recordReady(fs.statSync(setupPath).size)
+    } catch (err) {
+      const msg = err?.message || '更新下载失败'
+      recordUpdateAudit(paths, 'download-failed', msg)
+      setProgress({ phase: 'failed', version, percent: 0, dmgPath: setupPath, error: msg })
+      return { ok: false, error: msg, update: getState() }
+    } finally {
+      releaseLock()
+    }
+  }
+
+  /**
+   * Re-checks the downloaded installer, then hands over to it: after the UAC prompt NSIS closes this app,
+   * upgrades in place and, with --force-run, starts the new version. The SHA-256 from the Ed25519-signed manifest is the trust root; the
+   * installer's Authenticode signature is self-signed for now, so it is not a gate. A portable copy (no
+   * uninstaller beside the exe) is never upgraded in place: the installer is shown instead.
+   */
+  async function installWindowsInstaller(options = {}) {
+    const state = readState()
+    const ver = verifyUpdateManifest(state.signedManifest, {
+      publicKeyHex: options.publicKeyHex ?? publicKeyHex,
+      allowHttpForTests: Boolean(options.allowHttpForTests),
+    })
+    if (!ver.ok) return { ok: false, error: '更新清单签名无效' }
+    const asset = selectPlatformAsset(ver, platformKey)
+    const setupPath = state.download?.dmgPath
+    if (!asset || !setupPath || !fs.existsSync(setupPath) || state.download?.version !== ver.payload.latestVersion) {
+      return { ok: false, error: '未找到已下载的安装包，请重新下载' }
+    }
+    if ((await sha256File(setupPath)) !== asset.sha256) {
+      safeUnlink(setupPath)
+      state.download = null
+      writeState(state)
+      emitState()
+      return { ok: false, error: '安装包完整性校验失败，请重新下载' }
+    }
+    if (!isInstalledWindowsApp(execPath)) {
+      if (shell?.showItemInFolder) shell.showItemInFolder(setupPath)
+      return {
+        ok: true,
+        mode: 'finder',
+        dmgPath: setupPath,
+        message: '便携版不会被自动替换，已打开校验通过的安装包所在位置，运行它即可安装新版本。',
+      }
+    }
+    try {
+      spawnDetached(setupPath, ['/S', '--force-run'])
+    } catch (err) {
+      return { ok: false, error: `启动安装程序失败：${err?.message || err}` }
+    }
+    recordUpdateAudit(paths, 'install-handoff', `NSIS installer for v${ver.payload.latestVersion}`)
+    // Let the installer's close request quit instead of hiding to the tray. The app does not quit by itself:
+    // if the UAC prompt is declined, Polaris keeps running on the old version.
+    if (typeof onBeforeQuit === 'function') onBeforeQuit()
+    return {
+      ok: true,
+      mode: 'installer',
+      version: ver.payload.latestVersion,
+      message: '已启动安装程序，确认管理员授权后 Polaris 会自动关闭、升级并重新打开。',
+    }
+  }
+
   async function openDownloadedDmg() {
     const state = readState()
     const dmgPath = state.download?.dmgPath
@@ -965,6 +1111,8 @@ function createPolarisUpdater({
   }
 
   async function installDownloadedUpdate(options = {}) {
+    if (!inAppInstallSupported) return unsupportedPlatformResult()
+    if (isWindows) return installWindowsInstaller(options)
     const state = readState()
     const ver = verifyUpdateManifest(state.signedManifest, {
       publicKeyHex: options.publicKeyHex ?? publicKeyHex,
@@ -1117,4 +1265,5 @@ module.exports = {
   verifyAppBundleCodesign,
   verifyDmgAndCodesign,
   createPolarisUpdater,
+  isInstalledWindowsApp,
 }

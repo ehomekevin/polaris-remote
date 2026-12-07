@@ -47,11 +47,25 @@ function base64ToUint8(base64: string): Uint8Array {
   return out
 }
 
+/** Parent of a host path in either style: /Volumes/share/x, C:\\Users\\x or \\\\host\\share\\x. */
+function parentDirOf(dir: string): string {
+  const win = /\\/.test(dir) && !dir.includes('/')
+  const sep = win ? '\\' : '/'
+  const parts = dir.split(sep)
+  if (win && dir.startsWith('\\\\')) {
+    // UNC: keep \\host\share as the top.
+    return parts.length > 4 ? parts.slice(0, -1).join(sep) : dir
+  }
+  if (win) return parts.length > 2 ? parts.slice(0, -1).join(sep) : `${parts[0]}\\`
+  return parts.slice(0, -1).join(sep) || '/'
+}
+
 export const FileTransferModal: React.FC = () => {
   const {
     fileTransferDeviceId,
+    fileTransferStart,
     closeFileTransfer,
-    devices,
+    findDevice,
     settings,
     localFiles,
     remoteFiles,
@@ -73,6 +87,7 @@ export const FileTransferModal: React.FC = () => {
   const [realRemoteDir, setRealRemoteDir] = useState<string>('~')
   const [realLocalList, setRealLocalList] = useState<FileNode[] | null>(null)
   const [realRemoteList, setRealRemoteList] = useState<FileNode[] | null>(null)
+  const [remoteTruncated, setRemoteTruncated] = useState<number>(0)
 
   const [localSelected, setLocalSelected] = useState<string[]>([])
   const [remoteSelected, setRemoteSelected] = useState<string[]>([])
@@ -97,7 +112,7 @@ export const FileTransferModal: React.FC = () => {
   } | null>(null)
   const browserUploadRef = useRef<HTMLInputElement>(null)
 
-  const device = devices.find((d) => d.id === fileTransferDeviceId)
+  const device = findDevice(fileTransferDeviceId)
   const isRealLocal = Boolean(window.easyRemoteNative?.isElectron)
   const isRealRemote = Boolean(device?.isLivePeer && device?.clientId && device?.capabilities?.realFs)
 
@@ -120,13 +135,14 @@ export const FileTransferModal: React.FC = () => {
   const loadRealRemote = async (dir: string) => {
     if (!device?.clientId) return
     try {
-      const res = await requestRemoteRpc<{ path: string; items: FileNode[] }>(
+      const res = await requestRemoteRpc<{ path: string; items: FileNode[]; truncated?: boolean; total?: number }>(
         device.clientId,
         'fs:list',
         { path: dir }
       )
       setRealRemoteDir(res.path)
       setRealRemoteList(res.items)
+      setRemoteTruncated(res.truncated ? Number(res.total) || 0 : 0)
     } catch (err: any) {
       pushToast('error', `读取远端目录失败：${err?.message || '无权限'}`)
     }
@@ -138,9 +154,9 @@ export const FileTransferModal: React.FC = () => {
       const initialDir = settings.fileReceiveDir?.trim() || '~'
       loadRealLocal(initialDir, true)
     } else setRealLocalList(null)
-    if (isRealRemote) loadRealRemote('~')
+    if (isRealRemote) loadRealRemote(fileTransferStart?.remoteDir || '~')
     else setRealRemoteList(null)
-  }, [fileTransferDeviceId, device?.id])
+  }, [fileTransferDeviceId, device?.id, fileTransferStart?.remoteDir])
 
   useEffect(() => {
     if (!contextMenu) return
@@ -935,11 +951,17 @@ export const FileTransferModal: React.FC = () => {
                   >
                     主目录
                   </button>
+                  {fileTransferStart && (
+                    <button
+                      onClick={() => loadRealRemote(fileTransferStart.remoteDir)}
+                      title={fileTransferStart.remoteDir}
+                      className="rounded bg-[var(--er-accent-soft,rgba(59,130,246,0.12))] px-1.5 py-0.5 font-medium text-[var(--er-accent)] hover:opacity-80"
+                    >
+                      NAS：{fileTransferStart.label || '共享'}
+                    </button>
+                  )}
                   <button
-                    onClick={() => {
-                      const parent = realRemoteDir.split('/').slice(0, -1).join('/') || '/'
-                      loadRealRemote(parent)
-                    }}
+                    onClick={() => loadRealRemote(parentDirOf(realRemoteDir))}
                     className="rounded px-1.5 py-0.5 hover:bg-[var(--er-hover)] hover:text-[var(--er-text)]"
                   >
                     上级
@@ -1083,6 +1105,11 @@ export const FileTransferModal: React.FC = () => {
                 )
               })}
             </div>
+            {isRealRemote && remoteTruncated > 0 && (
+              <p className="mt-1 text-[11px] text-[var(--er-text-3)]">
+                这个文件夹有 {remoteTruncated} 项，只显示了前 200 项
+              </p>
+            )}
           </div>
         </div>
 

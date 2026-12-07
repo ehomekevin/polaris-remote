@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { API_PATHS } from '../../shared/protocol.mjs'
-import { verifyUpdateManifest } from '../../shared/updateManifest.mjs'
+import { canonicalVerifiedManifest, verifyUpdateManifest } from '../../shared/updateManifest.mjs'
 
 function getDbPath() {
   const baseDir = process.env.EASYREMOTE_HOME || path.join(os.homedir(), '.easyremote')
@@ -82,11 +82,8 @@ export function createUpdateService({ authToken = '', readBodyJson, sendHttpJson
       return { ok: false, status: 409, error: 'stale-published-at' }
     }
 
-    const canonicalManifest = {
-      schema: 1,
-      payload: verified.payload,
-      signature: verified.signature,
-    }
+    // Keeps the signed per-platform installers (Windows) alongside the v1 payload.
+    const canonicalManifest = canonicalVerifiedManifest(verified)
     insertManifestStmt.run(
       verified.payload.latestVersion,
       verified.payload.minSupportedVersion,

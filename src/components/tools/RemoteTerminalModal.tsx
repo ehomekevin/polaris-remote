@@ -6,7 +6,7 @@ export const RemoteTerminalModal: React.FC = () => {
   const {
     terminalDeviceId,
     closeTerminal,
-    devices,
+    findDevice,
     requestRemoteRpc,
     subscribeRemoteTermOutput,
     subscribeRemoteTermExit,
@@ -14,7 +14,7 @@ export const RemoteTerminalModal: React.FC = () => {
     pushToast,
   } = useApp()
 
-  const device = devices.find((d) => d.id === terminalDeviceId)
+  const device = findDevice(terminalDeviceId)
   const useRealLocalShell = Boolean(device?.isLocal && window.easyRemoteNative?.isElectron)
   const useRealRemoteShell = Boolean(
     device?.isLivePeer && device?.clientId && device?.capabilities?.realTerminal

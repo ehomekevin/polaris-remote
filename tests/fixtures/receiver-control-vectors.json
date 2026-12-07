@@ -1,0 +1,84 @@
+{
+  "comment": "TV control mode (D4b). keys/mods/buttons: Android values -> names (tv-android InputMapper). encode: InputMapper output, which shared/receiverControl.mjs must accept unchanged. translate: events -> helper commands.",
+  "keys": [
+    [29, "KeyA"], [54, "KeyZ"], [7, "Digit0"], [16, "Digit9"], [131, "F1"], [142, "F12"],
+    [66, "Enter"], [111, "Escape"], [67, "Backspace"], [112, "Delete"], [61, "Tab"], [62, "Space"],
+    [59, "ShiftLeft"], [60, "ShiftRight"], [113, "ControlLeft"], [114, "ControlRight"], [57, "AltLeft"], [58, "AltRight"],
+    [117, "MetaLeft"], [115, "CapsLock"], [19, "ArrowUp"], [20, "ArrowDown"], [21, "ArrowLeft"], [22, "ArrowRight"],
+    [122, "Home"], [123, "End"], [92, "PageUp"], [93, "PageDown"], [68, "Backquote"], [69, "Minus"], [70, "Equal"],
+    [71, "BracketLeft"], [72, "BracketRight"], [73, "Backslash"], [74, "Semicolon"], [75, "Quote"], [76, "Slash"],
+    [55, "Comma"], [56, "Period"], [144, "Numpad0"], [153, "Numpad9"], [154, "NumpadDivide"], [155, "NumpadMultiply"],
+    [156, "NumpadSubtract"], [157, "NumpadAdd"], [158, "NumpadDecimal"], [160, "NumpadEnter"]
+  ],
+  "unmappedKeys": [4, 3, 23, 24, 25, 82, 125],
+  "mods": [
+    [0, []], [1, ["shift"]], [4096, ["ctrl"]], [2, ["alt"]], [65536, ["meta"]], [2097152, []], [69635, ["shift", "ctrl", "alt", "meta"]]
+  ],
+  "buttons": [[1, "left"], [2, "right"], [4, "middle"], [8, "back"], [16, "forward"], [32, null]],
+  "encode": [
+    { "kind": "move", "x": 0.5, "y": 0.25, "out": "{\"t\":\"m\",\"x\":0.5,\"y\":0.25}" },
+    { "kind": "move", "x": 1.7, "y": -0.2, "out": "{\"t\":\"m\",\"x\":1,\"y\":0}" },
+    { "kind": "move", "x": 0.123456, "y": 0.98765, "out": "{\"t\":\"m\",\"x\":0.1235,\"y\":0.9877}" },
+    { "kind": "button", "b": "left", "down": true, "x": 0.1, "y": 0.2, "c": 2, "out": "{\"t\":\"b\",\"b\":\"left\",\"d\":1,\"x\":0.1,\"y\":0.2,\"c\":2}" },
+    { "kind": "button", "b": "right", "down": false, "x": 0.1, "y": 0.2, "c": 1, "out": "{\"t\":\"b\",\"b\":\"right\",\"d\":0,\"x\":0.1,\"y\":0.2}" },
+    { "kind": "wheel", "dx": 0, "dy": -120, "out": "{\"t\":\"w\",\"dx\":0,\"dy\":-120}" },
+    { "kind": "key", "code": "KeyC", "down": true, "meta": 4096, "out": "{\"t\":\"k\",\"code\":\"KeyC\",\"d\":1,\"mods\":[\"ctrl\"]}" },
+    { "kind": "key", "code": "Enter", "down": false, "meta": 0, "out": "{\"t\":\"k\",\"code\":\"Enter\",\"d\":0,\"mods\":[]}" },
+    { "kind": "release", "out": "{\"t\":\"r\"}" }
+  ],
+  "batch": {
+    "token": "tvr_0123456789abcdef01234567",
+    "seq": 7,
+    "out": "{\"type\":\"tv_remote:input\",\"sid\":\"tvr_0123456789abcdef01234567\",\"seq\":7,\"ev\":[{\"t\":\"m\",\"x\":0.5,\"y\":0.25},{\"t\":\"r\"}]}"
+  },
+  "translate": [
+    {
+      "name": "move, drag, release",
+      "displayId": 69733378,
+      "ev": [
+        { "t": "m", "x": 0.5, "y": 0.25 },
+        { "t": "b", "b": "left", "d": 1, "x": 0.5, "y": 0.25, "c": 1 },
+        { "t": "m", "x": 0.6, "y": 0.3 },
+        { "t": "b", "b": "left", "d": 0, "x": 0.6, "y": 0.3 }
+      ],
+      "out": [
+        { "type": "mouse_move", "nx": 0.5, "ny": 0.25, "displayId": 69733378 },
+        { "type": "mouse_down", "button": "left", "nx": 0.5, "ny": 0.25, "displayId": 69733378, "clickCount": 1 },
+        { "type": "mouse_move", "nx": 0.6, "ny": 0.3, "displayId": 69733378, "dragging": "left" },
+        { "type": "mouse_up", "button": "left", "nx": 0.6, "ny": 0.3, "displayId": 69733378 }
+      ]
+    },
+    {
+      "name": "ctrl as cmd, stray key up dropped, release lifts held keys",
+      "displayId": 1,
+      "swapCtrlCmd": true,
+      "ev": [
+        { "t": "k", "code": "ControlLeft", "d": 1, "mods": ["ctrl"] },
+        { "t": "k", "code": "KeyC", "d": 1, "mods": ["ctrl"] },
+        { "t": "k", "code": "KeyV", "d": 0, "mods": [] },
+        { "t": "w", "dx": 0, "dy": 99999 },
+        { "t": "r" }
+      ],
+      "out": [
+        { "type": "key_event", "code": "MetaLeft", "action": "down", "modifiers": ["meta"] },
+        { "type": "key_event", "code": "KeyC", "action": "down", "modifiers": ["meta"] },
+        { "type": "mouse_wheel", "dx": 0, "dy": 2400, "nx": 0.5, "ny": 0.5, "displayId": 1 },
+        { "type": "key_event", "code": "MetaLeft", "action": "up", "modifiers": [] },
+        { "type": "key_event", "code": "KeyC", "action": "up", "modifiers": [] },
+        { "type": "release_all_mouse", "displayId": 1 }
+      ]
+    },
+    {
+      "name": "junk is dropped",
+      "displayId": 1,
+      "ev": [
+        { "t": "x" },
+        { "t": "k", "code": "set_display_mode", "d": 1 },
+        { "t": "b", "b": "nuke", "d": 1, "x": 0, "y": 0 },
+        { "t": "m", "x": "a", "y": 0 },
+        { "t": "k", "code": "KeyA", "d": 1, "mods": ["hyper", "shift", "shift"] }
+      ],
+      "out": [{ "type": "key_event", "code": "KeyA", "action": "down", "modifiers": ["shift"] }]
+    }
+  ]
+}

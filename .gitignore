@@ -22,3 +22,4 @@ config/release-build.json
 coverage/
 tv-android/build/
 *.apk
+tv-android/probe/build/

@@ -5,20 +5,31 @@ import os from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer, WebSocket } from 'ws'
 import { collectDirectConnectEndpoints } from '../../shared/directConnect.mjs'
+import { REGISTER_AUTH_TYPE, createRegisterNonce } from '../../shared/hubAuth.mjs'
 import {
-  CLIENT_ID_IN_USE,
   HUB_FORWARDABLE_TYPES,
-  REGISTER_AUTH_RESULT_TYPE,
-  REGISTER_AUTH_TYPE,
-  REGISTER_PENDING_TYPE,
-  createRegisterNonce,
+  acceptRegisterAuth,
+  buildRegisterPending,
+  buildRpcPeerOffline,
+  buildSessionGateError,
+  createConnAuth,
+  evaluateAssistGate,
+  evaluateRegisterAuth,
+  isMatchedAssistCode,
+  isSameWorkspace,
+  normalizeCodeId,
+  resolveRegisterAuthTarget,
+  shouldParkRegister,
   stampForwardedMessage,
-  verifyRegisterAuth,
-} from '../../shared/hubAuth.mjs'
+  verifiedKeyFor,
+} from '../../shared/hub/index.mjs'
 import { getLocalIpv4Info, hashAccountForDiscovery } from './lanDiscovery.mjs'
 import { buildDiscoveryBeacon } from '../../shared/discoveryBeacon.mjs'
 import { API_PATHS } from '../../shared/protocol.mjs'
+import { selectWsAuthProtocol } from '../../shared/wsAuth.mjs'
 import { createSecondScreenHub } from '../../server/modules/secondScreenHub.mjs'
+import { createTvRemoteHub } from '../../server/modules/tvRemoteHub.mjs'
+import { createLocalActionApi } from '../../server/modules/localActionApi.mjs'
 import {
   PAIR_PROOF_VERSION,
   computeClaimMac,
@@ -73,7 +84,72 @@ function sendJson(res, status, data, { cors = true } = {}) {
 }
 
 const LAN_WS_MAX_PAYLOAD = 32 * 1024 * 1024
+/** Same grace the cloud hub gives a dropped session member before closing its session (server/index.mjs). */
+const LAN_RECONNECT_GRACE_MS = Math.max(100, Number(process.env.EASYREMOTE_RECONNECT_GRACE_MS) || 12000)
 const SECOND_SCREEN_HTML_PATH = fileURLToPath(new URL('../../server/secondScreenClient.html', import.meta.url))
+
+/**
+ * P7: the second-screen hub's receiver-trust dependencies on a device endpoint (networking.md D4). Receivers pair
+ * into the trust store as alg 'p256', permission 'second-screen', source 'receiver-pairing'; the host answers with
+ * its receiver-facing P-256 key, vouched for by the Ed25519 device key.
+ */
+export function createReceiverTrustDeps({
+  peerTrust,
+  getDeviceIdentity = () => null,
+  encryptSecret,
+  decryptSecret,
+  baseDir = '',
+  hostName = () => os.hostname(),
+  audit = () => {},
+  onChanged = () => {},
+} = {}) {
+  let cached = null
+  const opts = baseDir ? { baseDir } : {}
+  return {
+    hostKey() {
+      if (!cached) {
+        cached = peerTrust.loadOrCreateReceiverHostKey({
+          ...opts,
+          ...(encryptSecret ? { encryptSecret } : {}),
+          ...(decryptSecret ? { decryptSecret } : {}),
+          deviceIdentity: getDeviceIdentity(),
+        })
+      }
+      return cached
+    },
+    hostName: () => String(hostName() || os.hostname()),
+    isTrusted(pub) {
+      const rec = peerTrust.getTrustedPeer(pub, opts)
+      return rec && rec.alg === 'p256' ? rec : null
+    },
+    remember({ publicKeyHex, name, runtime, keyProtection }) {
+      const rec = peerTrust.trustPeer(
+        {
+          alg: 'p256',
+          publicKeyHex,
+          name: name || (runtime === 'tv' ? '电视' : '浏览器'),
+          os: runtime === 'tv' ? 'android-tv' : 'browser',
+          runtime,
+          permission: 'second-screen',
+          source: 'receiver-pairing',
+          remember: true,
+          keyProtection,
+        },
+        opts
+      )
+      peerTrust.touchTrustedPeer(publicKeyHex, { ...opts, e2e: true })
+      try {
+        onChanged({ kind: 'paired', publicKeyHex })
+      } catch {}
+      return rec
+    },
+    touch(pub) {
+      peerTrust.touchTrustedPeer(pub, { ...opts, e2e: true })
+    },
+    fingerprint: (pub) => peerTrust.computePublicKeyFingerprint(pub),
+    audit,
+  }
+}
 
 function isLoopbackAddress(ip) {
   const v = String(ip || '').replace(/^::ffff:/, '')
@@ -97,7 +173,15 @@ export class LocalLanHost {
     peerTrust = null,
     configStore = null,
     onPairingCompleted = null,
+    reconnectGraceMs = LAN_RECONNECT_GRACE_MS,
+    // P7: receiver device keys (createReceiverTrustDeps) and the compatibility switch for pre-P7 receivers.
+    receiverTrust = null,
+    legacySecondScreen = true,
+    // D4b: TV remote ({ request, ended }); the host agent decides and runs the main-screen stream. Its own endpoint
+    // (/tv-remote-ws), never mixed with second screen.
+    tvRemote = null,
   } = {}) {
+    this.reconnectGraceMs = Math.max(10, Number(reconnectGraceMs) || LAN_RECONNECT_GRACE_MS)
     this.deviceName = String(deviceName || os.hostname())
     this.osName = String(osName || 'macos')
     this.publicKeyHex = String(publicKeyHex || '')
@@ -108,6 +192,9 @@ export class LocalLanHost {
     this.peerTrust = peerTrust
     this.configStore = configStore
     this.onPairingCompleted = onPairingCompleted
+    this.receiverTrust = receiverTrust
+    this.legacySecondScreen = legacySecondScreen
+    this.tvRemote = tvRemote
 
     this.server = null
     this.wss = null
@@ -118,6 +205,19 @@ export class LocalLanHost {
     this.externalServerDetected = false
 
     this.wsPeers = new Map() // clientId -> { ws, meta }
+    /**
+     * Accepted sessions this hub relayed: sessionId -> { controllerClientId, controlledClientId, acceptedAt }.
+     * A member whose socket drops without session:close gets the grace below; then the survivor is told the
+     * session ended and the controlled device goes back to online, as on the cloud hub.
+     */
+    this.lanSessions = new Map()
+    this.reconnectGraceTimers = new Map() // clientId -> timer
+    /**
+     * This device's own app, attached over IPC (D1b) instead of a loopback WebSocket. Only the main process can
+     * create it; its clientId is reserved against every socket.
+     */
+    this.selfPeer = null // { attachId, socket, conn, deliver, onClosed }
+    this.selfAttachSeq = 0
     this.secondScreenRelayStats = { framesForwarded: 0, bytesForwarded: 0 }
     // Wireless second screen is hosted by this device's own LAN hub (not by whichever signaling the app follows).
     this.secondScreenHub = createSecondScreenHub({
@@ -131,6 +231,44 @@ export class LocalLanHost {
       readBodyJson: (req) => readJsonBody(req),
       allowPairing: true,
       getHostPeers: () => this.getLocalHostPeers(),
+      receiverTrust: this.receiverTrust,
+      legacyMode: () => this.isLegacySecondScreenAllowed(),
+      // The TV does one thing at a time: second screen here ends its TV remote session here.
+      onTrustedReceiver: (pub) => this.tvRemoteHub?.dropByKey(pub, { reason: 'switched-to-second-screen' }),
+    })
+    this.tvRemoteHub =
+      this.receiverTrust && this.tvRemote
+        ? createTvRemoteHub({
+            receiverTrust: this.receiverTrust,
+            control: {
+              request: async (req) => {
+                // And the other way round: TV remote ends this TV's second-screen connection.
+                this.secondScreenHub.dropReceiverByKey(req.publicKeyHex)
+                return this.tvRemote.request(req)
+              },
+              ended: (sid, reason) => this.tvRemote.ended?.(sid, reason),
+            },
+          })
+        : null
+    // CLI / MCP local actions (/api/v1/local/*): delivered to this device's app over the IPC self peer.
+    this.localActionApi = createLocalActionApi({
+      authToken: '',
+      port: 9446,
+      discoveryPort: 9447,
+      getLanIps: () => this.getLanIps(),
+      peersByClientId: new Map(),
+      sanitizePeer: (peer) => this.sanitizePeer(peer),
+      sendJson: (ws, payload) => this.sendTo(ws, payload),
+      sendHttpJson: (res, status, data) => sendJson(res, status, data, { cors: false }),
+      readBodyJson: (req) => readJsonBody(req),
+      findLocalUi: () => {
+        const selfId = this.selfClientId()
+        return selfId ? this.wsPeers.get(selfId) || null : null
+      },
+      // The LAN hub only sees peers connected to it. Any other target goes to the app without hub-side device
+      // facts, so the app resolves it from its own device list (and refuses one it does not know).
+      getPeer: (clientId) => this.wsPeers.get(clientId)?.meta || { clientId, unresolved: true },
+      listPeers: () => Array.from(this.wsPeers.values()).map(({ meta }) => meta).filter(Boolean),
     })
     this.activePairCodes = new Map() // normalizedCode -> { code, expiresAt }
     this.pairClaimAttempts = new Map() // remoteIp -> number[] (attempt timestamps)
@@ -284,30 +422,245 @@ export class LocalLanHost {
     return safe
   }
 
-  forwardToPeer(toClientId, payloadObj) {
-    const target = this.wsPeers.get(String(toClientId || ''))
-    if (!target || target.ws.readyState !== WebSocket.OPEN) return false
-    target.ws.send(JSON.stringify(payloadObj))
+  /** Sends one JSON message to a peer socket; the IPC self peer gets the object without a JSON round trip. */
+  sendObject(ws, obj) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false
+    if (ws.isSelfIpc) {
+      ws.sendObject(obj)
+      return true
+    }
+    ws.send(JSON.stringify(obj))
     return true
   }
 
+  forwardToPeer(toClientId, payloadObj) {
+    const target = this.wsPeers.get(String(toClientId || ''))
+    if (!target) return false
+    return this.sendObject(target.ws, payloadObj)
+  }
+
+  activeSessionForControlled(controlledClientId) {
+    for (const s of this.lanSessions.values()) if (s.controlledClientId === controlledClientId) return s
+    return null
+  }
+
+  /** Marks `meta` controlled by its active session, or online when it has none. */
+  applyControlledStatus(meta) {
+    if (!meta) return
+    const s = this.activeSessionForControlled(meta.clientId)
+    if (s) {
+      meta.status = 'controlled'
+      meta.controlledByClientId = s.controllerClientId
+      meta.controlledBy = this.wsPeers.get(s.controllerClientId)?.meta?.name || meta.controlledBy || ''
+      meta.controlledSince = s.acceptedAt
+    } else {
+      if (meta.status === 'controlled') meta.status = 'online'
+      meta.controlledBy = ''
+      meta.controlledByClientId = ''
+      meta.controlledSince = 0
+    }
+  }
+
+  recordSessionAccept(sessionId, controlledClientId, controllerClientId) {
+    // One controller per controlled device: an accept replaces (takes over) any earlier session on it.
+    for (const [sid, s] of this.lanSessions) {
+      if (s.controlledClientId === controlledClientId && sid !== sessionId) this.lanSessions.delete(sid)
+    }
+    this.lanSessions.set(sessionId, { controllerClientId, controlledClientId, acceptedAt: Date.now() })
+  }
+
+  cancelReconnectGrace(clientId) {
+    const t = this.reconnectGraceTimers.get(clientId)
+    if (t) clearTimeout(t)
+    this.reconnectGraceTimers.delete(clientId)
+  }
+
+  /** A session member's socket went away without session:close: tell the survivor, then close after the grace. */
+  handleSessionMemberGone(clientId) {
+    const involved = (s) => s.controllerClientId === clientId || s.controlledClientId === clientId
+    const sessions = [...this.lanSessions].filter(([, s]) => involved(s))
+    if (sessions.length === 0) return
+    for (const [sessionId, s] of sessions) {
+      const asController = s.controllerClientId === clientId
+      this.forwardToPeer(asController ? s.controlledClientId : s.controllerClientId, {
+        type: 'session:peer_reconnecting',
+        sessionId,
+        fromClientId: clientId,
+        graceMs: this.reconnectGraceMs,
+        message: asController ? '主控端网络波动，等待自动恢复...' : '被控端网络波动，正在尝试无感重连...',
+      })
+    }
+    this.cancelReconnectGrace(clientId)
+    const timer = setTimeout(() => {
+      this.reconnectGraceTimers.delete(clientId)
+      if (this.wsPeers.has(clientId)) return
+      let changed = false
+      for (const [sessionId, s] of [...this.lanSessions]) {
+        if (!involved(s)) continue
+        this.lanSessions.delete(sessionId)
+        const asController = s.controllerClientId === clientId
+        this.forwardToPeer(asController ? s.controlledClientId : s.controllerClientId, {
+          type: 'session:close',
+          sessionId,
+          fromClientId: clientId,
+          reason: 'peer_disconnect',
+          message: asController ? '主控端连接已意外断开' : '被控端连接已意外断开',
+        })
+        this.applyControlledStatus(this.wsPeers.get(s.controlledClientId)?.meta)
+        changed = true
+      }
+      if (changed) this.broadcastPeers()
+    }, this.reconnectGraceMs)
+    timer.unref?.()
+    this.reconnectGraceTimers.set(clientId, timer)
+  }
+
+  /** The clientId the IPC self peer registered under ('' when not attached or not yet registered). */
+  selfClientId() {
+    const conn = this.selfPeer?.conn
+    return conn && conn.clientId && this.wsPeers.get(conn.clientId)?.ws === conn.ws ? conn.clientId : ''
+  }
+
+  /** True when `clientId` belongs to the IPC self peer and `conn` is not it: no socket may take it over. */
+  isReservedForSelf(conn, clientId) {
+    const self = this.selfPeer
+    if (!self || conn === self.conn || !clientId) return false
+    return self.conn.clientId === clientId || self.conn.pendingClientId === clientId
+  }
+
+  /**
+   * Attaches this device's app as the hub's self peer. Messages for it go to `deliver(obj)`; `onClosed(reason)`
+   * fires when it is superseded or the hub is disposed. Returns the attach id that selfSend / detach require.
+   */
+  attachSelfPeer({ deliver, onClosed } = {}) {
+    if (typeof deliver !== 'function') throw new Error('deliver required')
+    if (this.selfPeer) this.detachSelfPeer(this.selfPeer.attachId, 'superseded')
+    const attachId = `self_${++this.selfAttachSeq}_${crypto.randomBytes(4).toString('hex')}`
+    const socket = {
+      isSelfIpc: true,
+      OPEN: WebSocket.OPEN,
+      readyState: WebSocket.OPEN,
+      bufferedAmount: 0,
+      sendObject: (obj) => {
+        try {
+          deliver(obj)
+        } catch {
+          // a renderer that went away is cleaned up by detach
+        }
+      },
+      send: (data) => {
+        if (typeof data !== 'string') return
+        try {
+          deliver(JSON.parse(data))
+        } catch {
+          // ignore
+        }
+      },
+      close: () => {},
+    }
+    const conn = {
+      ...createConnAuth(''),
+      ws: socket,
+      remoteIp: '127.0.0.1',
+      isSelfIpc: true,
+      ssState: { attachedSecondScreenToken: null, attachedHostSecondScreenToken: null, wsReceiverId: null },
+      fallbackId: `self_${crypto.randomBytes(6).toString('hex')}`,
+      clientId: '',
+      pendingClientId: '',
+    }
+    this.selfPeer = { attachId, socket, conn, deliver, onClosed: typeof onClosed === 'function' ? onClosed : null }
+    return { ok: true, attachId, port: this.port || 9446, lanIps: this.getLanIps(), externalServerDetected: this.externalServerDetected }
+  }
+
+  /** One message from the attached app. Synchronous so offer / ICE ordering is kept. */
+  selfSend(attachId, msg) {
+    const self = this.selfPeer
+    if (!self || self.attachId !== attachId || !msg || typeof msg !== 'object') return false
+    const conn = self.conn
+    if (msg.type === 'local:action_response') {
+      this.resolveLocalAction(msg)
+      return true
+    }
+    if (msg.type === REGISTER_AUTH_TYPE) return true // trusted in-process: no proof needed
+    if (msg.type === 'register') {
+      const clientId = String(msg.clientId || '').trim()
+      if (!clientId) return false
+      // Trusted without PoP: the key is this hub's own device key, never one the renderer supplies.
+      conn.pendingClientId = clientId
+      conn.verifiedClientId = clientId
+      conn.verifiedPublicKeyHex = this.publicKeyHex
+      const squatter = this.wsPeers.get(clientId)
+      if (squatter && squatter.ws !== conn.ws) {
+        try {
+          squatter.ws.close(4009, 'reserved_for_local_app')
+        } catch {
+          // ignore
+        }
+      }
+    }
+    try {
+      this.handleWsMessage(conn, msg)
+    } catch (err) {
+      console.warn('[LocalLanHost] self message handling failed:', err?.message || err)
+    }
+    return true
+  }
+
+  resolveLocalAction(msg) {
+    return this.localActionApi.handleLocalActionResponse(msg)
+  }
+
+  failPendingLocalActions(code) {
+    this.localActionApi.failPendingLocalActions(code)
+  }
+
+  detachSelfPeer(attachId, reason = 'detached') {
+    const self = this.selfPeer
+    if (!self || self.attachId !== attachId) return false
+    this.selfPeer = null
+    self.socket.readyState = 3 // CLOSED
+    const clientId = self.conn.clientId
+    const owned = Boolean(clientId && this.wsPeers.get(clientId)?.ws === self.socket)
+    this.secondScreenHub.cleanupSocket(self.socket, self.conn.ssState, owned ? clientId : null)
+    if (owned) {
+      this.wsPeers.delete(clientId)
+      this.broadcastPeers()
+      if (reason !== 'hub_disposed') this.handleSessionMemberGone(clientId)
+    }
+    this.failPendingLocalActions('local_ui_detached')
+    try {
+      self.onClosed?.(reason)
+    } catch {
+      // ignore
+    }
+    return true
+  }
+
+  /**
+   * This hub is a device endpoint (docs/architecture/networking.md D1): the only device it describes is this one.
+   * Visitors are never listed to anyone.
+   */
   getPeersSnapshot() {
-    return Array.from(this.wsPeers.values())
-      .filter(({ meta }) => meta && !meta.ephemeral)
-      .map(({ meta }) => ({
-        ...this.sanitizePeer(meta),
-        status: meta.status || 'online',
-      }))
+    const host = this.hostDescriptor()
+    return host ? [host] : []
+  }
+
+  /** This device as visitors see it: the self peer's record with its live status; null before the app attaches. */
+  hostDescriptor() {
+    const selfId = this.selfClientId()
+    const meta = selfId ? this.wsPeers.get(selfId)?.meta : null
+    if (!meta) return null
+    return { ...this.sanitizePeer(meta), status: meta.status || 'online' }
+  }
+
+  isSelfSocket(ws) {
+    return Boolean(ws?.isSelfIpc)
   }
 
   getPrimaryHostPeer() {
-    const entries = Array.from(this.wsPeers.values()).filter(({ meta }) => meta && !meta.ephemeral)
-    // Only this machine's own loopback Electron client may represent the host; a remote peer claiming
-    // runtime=electron must never be advertised as this device.
-    const loopbackElectron = entries.find(
-      ({ meta }) => (meta.ip === '127.0.0.1' || meta.ip === '::1') && meta.runtime === 'electron'
-    )
-    const picked = loopbackElectron?.meta
+    // Only this machine's own app (the IPC self peer) represents the host; no socket can, loopback or not.
+    const selfId = this.selfClientId()
+    const picked = selfId ? this.wsPeers.get(selfId)?.meta : null
     if (picked) {
       return {
         clientId: picked.clientId,
@@ -315,6 +668,8 @@ export class LocalLanHost {
         publicKeyHex: picked.publicKeyHex || this.publicKeyHex,
         fingerprint: picked.fingerprint || this.fingerprint,
         workspaceId: picked.workspaceId || this.workspaceId,
+        codeId: picked.codeId || '',
+        status: picked.status || 'online',
       }
     }
     return {
@@ -326,31 +681,33 @@ export class LocalLanHost {
     }
   }
 
-  findPeerByCodeId(codeId) {
-    const clean = String(codeId || '').replace(/\s+/g, '')
-    if (!clean) return null
-    for (const entry of this.wsPeers.values()) {
-      if (String(entry.meta?.codeId || '').replace(/\s+/g, '') === clean) {
-        return entry
-      }
+  /** Holder view for shared/hub registerGate: the socket currently registered under clientId, as seen from conn. */
+  holderView(conn, clientId) {
+    const entry = this.wsPeers.get(clientId)
+    if (!entry) return null
+    return {
+      isSelf: entry.ws === conn.ws,
+      isOpen: entry.ws.readyState === WebSocket.OPEN,
+      verifiedPublicKeyHex: entry.meta?.verifiedPublicKeyHex || '',
     }
-    return null
   }
 
+  /**
+   * Pushes this device's descriptor to every connected visitor (`host:update`) and, for one release, the same
+   * single-entry `peers:list` older controllers read. The self peer gets only the single-entry list.
+   */
   broadcastPeers() {
-    const peers = this.getPeersSnapshot()
-    const payload = JSON.stringify({ type: 'peers:list', peers, offlineDevices: [] })
+    const host = this.hostDescriptor()
+    const list = { type: 'peers:list', peers: host ? [host] : [], offlineDevices: [] }
     for (const { ws } of this.wsPeers.values()) {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(payload)
-      }
+      if (ws.readyState !== WebSocket.OPEN) continue
+      if (!this.isSelfSocket(ws) && host) this.sendObject(ws, { type: 'host:update', host })
+      this.sendObject(ws, list)
     }
   }
 
   sendTo(ws, payload) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(payload))
-    }
+    this.sendObject(ws, payload)
   }
 
   /**
@@ -361,21 +718,14 @@ export class LocalLanHost {
   applyRegister(conn, msg) {
     const prevId = conn.clientId
     const nextId = String(msg.clientId || '').trim() || conn.fallbackId
+    if (this.isReservedForSelf(conn, nextId)) {
+      this.sendTo(conn.ws, { type: 'register:auth_result', ok: false, clientId: nextId, code: 'CLIENT_ID_IN_USE' })
+      return
+    }
     const existingEntry = this.wsPeers.get(nextId)
-    if (
-      existingEntry &&
-      existingEntry.ws !== conn.ws &&
-      existingEntry.ws.readyState === WebSocket.OPEN &&
-      existingEntry.meta?.verifiedPublicKeyHex &&
-      !(conn.verifiedClientId === nextId && conn.verifiedPublicKeyHex === existingEntry.meta.verifiedPublicKeyHex)
-    ) {
+    if (!conn.isSelfIpc && shouldParkRegister({ connAuth: conn, clientId: nextId, holder: this.holderView(conn, nextId) })) {
       conn.pendingRegister = { clientId: nextId, msg }
-      this.sendTo(conn.ws, {
-        type: REGISTER_PENDING_TYPE,
-        clientId: nextId,
-        code: CLIENT_ID_IN_USE,
-        message: '该设备 ID 已由已验证设备占用，请完成设备密钥验证',
-      })
+      this.sendTo(conn.ws, buildRegisterPending(nextId))
       return
     }
     conn.pendingRegister = null
@@ -392,7 +742,7 @@ export class LocalLanHost {
         // ignore
       }
     }
-    const verifiedPublicKeyHex = conn.verifiedClientId === nextId ? conn.verifiedPublicKeyHex : ''
+    const verifiedPublicKeyHex = verifiedKeyFor(conn, nextId)
     const meta = {
       clientId: nextId,
       codeId: String(msg.codeId || ''),
@@ -420,54 +770,110 @@ export class LocalLanHost {
       status: existing?.status || 'online',
       connectedAt: existing?.connectedAt || Date.now(),
     }
+    this.cancelReconnectGrace(nextId)
+    this.applyControlledStatus(meta)
     this.wsPeers.set(nextId, { ws: conn.ws, meta })
-    this.sendTo(conn.ws, { type: 'registered', peer: this.sanitizePeer(meta) })
-    if (meta.ephemeral) {
-      this.sendTo(conn.ws, { type: 'peers:list', peers: this.getPeersSnapshot(), offlineDevices: [] })
-    } else {
+    const host = this.hostDescriptor()
+    this.sendTo(conn.ws, { type: 'registered', peer: this.sanitizePeer(meta), endpoint: 1, ...(host ? { host } : {}) })
+    if (conn.isSelfIpc) {
+      // The device itself (re)attached: every visitor learns its new descriptor.
       this.broadcastPeers()
+    } else {
+      this.sendTo(conn.ws, { type: 'peers:list', peers: host ? [host] : [], offlineDevices: [] })
     }
   }
 
   applyRegisterAuth(conn, msg) {
-    const targetId = String(conn.pendingRegister?.clientId || msg.clientId || conn.clientId || '').trim()
-    const pub = verifyRegisterAuth({ registerAuth: msg.registerAuth, nonce: conn.nonce, clientId: targetId })
-    if (!pub) {
-      this.sendTo(conn.ws, { type: REGISTER_AUTH_RESULT_TYPE, ok: false, clientId: targetId, error: 'invalid_register_auth' })
+    const targetId = resolveRegisterAuthTarget({ connAuth: conn, msg, currentClientId: conn.clientId })
+    if (this.isReservedForSelf(conn, targetId)) {
+      // Even a valid proof for this device's own key cannot take the local app's clientId from a socket.
+      this.sendTo(conn.ws, { type: 'register:auth_result', ok: false, clientId: targetId, code: 'CLIENT_ID_IN_USE' })
       return
     }
-    const holder = this.wsPeers.get(targetId)
-    if (
-      holder &&
-      holder.ws !== conn.ws &&
-      holder.ws.readyState === WebSocket.OPEN &&
-      holder.meta?.verifiedPublicKeyHex &&
-      holder.meta.verifiedPublicKeyHex !== pub
-    ) {
-      this.sendTo(conn.ws, { type: REGISTER_AUTH_RESULT_TYPE, ok: false, clientId: targetId, code: CLIENT_ID_IN_USE })
-      return
-    }
-    conn.verifiedClientId = targetId
-    conn.verifiedPublicKeyHex = pub
-    this.sendTo(conn.ws, { type: REGISTER_AUTH_RESULT_TYPE, ok: true, clientId: targetId, verifiedPublicKeyHex: pub })
-    if (conn.pendingRegister && conn.pendingRegister.clientId === targetId) {
-      this.applyRegister(conn, conn.pendingRegister.msg)
+    const result = evaluateRegisterAuth({ connAuth: conn, msg, targetId, holder: this.holderView(conn, targetId) })
+    this.sendTo(conn.ws, result.reply)
+    if (!result.ok) return
+    const pub = result.pub
+    const replay = acceptRegisterAuth(conn, targetId, pub)
+    if (replay) {
+      this.applyRegister(conn, replay)
       return
     }
     const own = conn.clientId === targetId ? this.wsPeers.get(targetId) : null
     if (own && own.ws === conn.ws) {
       own.meta.verifiedPublicKeyHex = pub
-      if (!own.meta.ephemeral) this.broadcastPeers()
+    }
+  }
+
+  isLegacySecondScreenAllowed() {
+    const v = this.legacySecondScreen
+    return typeof v === 'function' ? Boolean(v()) : v !== false
+  }
+
+  /** P7: the native host stream runs in this process (no loopback socket, no hostKey). */
+  attachLocalSecondScreenHostStream(token) {
+    return this.secondScreenHub.attachLocalHostStream(token)
+  }
+
+  /** P7: revocation of a receiver key: every live socket holding it is closed and must pair again. */
+  kickSecondScreenReceiver(publicKeyHex) {
+    return this.secondScreenHub.kickReceiverByKey(publicKeyHex)
+  }
+
+  /** D4b TV remote: in-process host stream of a granted session, end, view-only switch, live sessions. */
+  attachTvRemoteHostStream(sid) {
+    return this.tvRemoteHub ? this.tvRemoteHub.attachHostStream(sid) : null
+  }
+
+  endTvRemoteSession(sid, reason) {
+    return this.tvRemoteHub ? this.tvRemoteHub.endSession(sid, reason) : false
+  }
+
+  updateTvRemoteSession(sid, size) {
+    return this.tvRemoteHub ? this.tvRemoteHub.updateSession(sid, size) : false
+  }
+
+  setTvRemoteMode(sid, mode) {
+    return this.tvRemoteHub ? this.tvRemoteHub.setMode(sid, mode) : false
+  }
+
+  dropTvRemoteKey(publicKeyHex, reason = 'revoked') {
+    return this.tvRemoteHub ? this.tvRemoteHub.dropByKey(publicKeyHex, { code: 4403, reason }) : 0
+  }
+
+  listTvRemoteSessions() {
+    return this.tvRemoteHub ? this.tvRemoteHub.list() : []
+  }
+
+  listSecondScreenReceivers() {
+    return this.secondScreenHub.listV2Receivers()
+  }
+
+  receiverKeyFingerprint() {
+    if (!this.receiverTrust) return ''
+    try {
+      return String(this.receiverTrust.hostKey()?.fingerprint || '')
+    } catch {
+      return ''
     }
   }
 
   /**
    * Dedicated second-screen sockets: receivers (`/second-screen-ws`) may only speak the second-screen protocol and
-   * never register as peers; the native host stream (`/second-screen-host-ws`) must be local and present the
-   * session's hostKey.
+   * never register as peers. A device endpoint with receiver trust (P7) has no host-stream socket at all: the native
+   * host stream is attached in-process. Without it (tests, older wiring) the host stream must be local and present
+   * the session's hostKey.
    */
   handleSecondScreenSocket(ws, wsUrl, remoteIp) {
     const isHostStream = wsUrl.pathname === API_PATHS.SECOND_SCREEN_HOST_WS
+    if (isHostStream && this.receiverTrust) {
+      try {
+        ws.close(4004, 'Host stream is in-process')
+      } catch {
+        // ignore
+      }
+      return
+    }
     const ssState = {
       attachedSecondScreenToken: null,
       attachedHostSecondScreenToken: null,
@@ -546,6 +952,8 @@ export class LocalLanHost {
 
     if (msg.type === 'update_peer') {
       if (typeof msg.name === 'string') sender.meta.name = msg.name.slice(0, 64)
+      // A visitor is never listed, so only its display name (shown in the incoming-session prompt) may change.
+      if (!this.isSelfSocket(ws)) return
       if (typeof msg.accountId === 'string') sender.meta.accountId = msg.accountId.trim()
       if (typeof msg.macAddress === 'string') sender.meta.macAddress = msg.macAddress
       if (typeof msg.allowSameAccountControl === 'boolean') {
@@ -564,71 +972,39 @@ export class LocalLanHost {
       }
       if (typeof msg.workspaceId === 'string') sender.meta.workspaceId = msg.workspaceId.trim()
       if (Array.isArray(msg.directEndpoints)) sender.meta.directEndpoints = msg.directEndpoints
-      if (!sender.meta.ephemeral) this.broadcastPeers()
+      this.broadcastPeers()
       return
     }
 
     if (msg.type === 'session:request') {
+      // An endpoint only admits sessions to this device itself; it never looks up or reaches a third party.
+      const selfId = this.selfClientId()
+      const self = selfId ? this.wsPeers.get(selfId) : null
+      const wanted = String(msg.targetClientId || msg.toClientId || '')
       const target =
-        (msg.targetClientId && this.wsPeers.get(String(msg.targetClientId))) ||
-        (msg.toClientId && this.wsPeers.get(String(msg.toClientId))) ||
-        (msg.targetCodeId && this.findPeerByCodeId(msg.targetCodeId))
+        self && !this.isSelfSocket(ws) &&
+        ((wanted && wanted === selfId) ||
+          (msg.targetCodeId && normalizeCodeId(msg.targetCodeId) === normalizeCodeId(self.meta.codeId)))
+          ? self
+          : null
       if (!target) {
-        this.sendTo(ws, {
-          type: 'session:error',
-          sessionId: msg.sessionId,
-          code: 'TARGET_OFFLINE',
-          message: '目标设备不在线或设备 ID 不存在',
-        })
+        this.sendTo(ws, buildSessionGateError(msg.sessionId, 'TARGET_OFFLINE'))
         return
       }
       if (target.meta.clientId === sender.meta.clientId) {
-        this.sendTo(ws, {
-          type: 'session:error',
-          sessionId: msg.sessionId,
-          code: 'SELF_CONNECTION_FORBIDDEN',
-          message: '不能远控当前本机设备，请选择其他在线设备',
-        })
+        this.sendTo(ws, buildSessionGateError(msg.sessionId, 'SELF_CONNECTION_FORBIDDEN'))
         return
       }
-      const sameWorkspace = Boolean(
-        sender.meta.workspaceId &&
-          target.meta.workspaceId &&
-          sender.meta.workspaceId === target.meta.workspaceId
-      )
+      const sameWorkspace = isSameWorkspace(sender.meta, target.meta)
       const peerAuthPub = String(msg.peerAuth?.publicKeyHex || '').trim().toLowerCase()
       const bypassCodeForWorkspace = Boolean(msg.requireCode && sameWorkspace && peerAuthPub && !msg.assistCode)
 
-      if (msg.requireCode && !bypassCodeForWorkspace) {
-        if (!target.meta.allowAssist) {
-          this.sendTo(ws, {
-            type: 'session:error',
-            sessionId: msg.sessionId,
-            code: 'ASSIST_DISABLED',
-            message: '被控端未开启「允许他人远程协助」',
-          })
-          return
-        }
-        if (
-          target.meta.assistCode &&
-          String(msg.assistCode || '').toUpperCase() !== target.meta.assistCode.toUpperCase()
-        ) {
-          this.sendTo(ws, {
-            type: 'session:error',
-            sessionId: msg.sessionId,
-            code: 'INVALID_CODE',
-            message: '设备验证码错误，请核对后重试',
-          })
-          return
-        }
+      const gateError = evaluateAssistGate({ msg, target: target.meta, bypass: bypassCodeForWorkspace })
+      if (gateError) {
+        this.sendTo(ws, buildSessionGateError(msg.sessionId, gateError))
+        return
       }
-
-      const matchedCode = Boolean(
-        msg.requireCode &&
-          !bypassCodeForWorkspace &&
-          target.meta.assistCode &&
-          String(msg.assistCode || '').toUpperCase() === target.meta.assistCode.toUpperCase()
-      )
+      const matchedCode = isMatchedAssistCode({ msg, target: target.meta, bypass: bypassCodeForWorkspace })
 
       // The LAN hub has no account authority: it never claims sameAccount and never grants autoAccept.
       // The controlled endpoint decides locally (user confirmation or its own Ed25519 trust verification).
@@ -654,32 +1030,40 @@ export class LocalLanHost {
       return
     }
 
+    // Visitors talk only to this device, and this device only to a registered visitor: never visitor to visitor.
+    const toId = String(msg.toClientId || '')
+    const selfId = this.selfClientId()
+    const fromSelf = this.isSelfSocket(ws)
+    const toAllowed = Boolean(toId) && (fromSelf ? toId !== selfId && this.wsPeers.has(toId) : toId === selfId)
+
     if (msg.type === 'session:accept' && msg.sessionId) {
-      sender.meta.status = 'controlled'
-      if (!sender.meta.ephemeral) this.broadcastPeers()
+      // Only this device accepts; the controller is the message's target.
+      if (!fromSelf || !toAllowed) return
+      this.recordSessionAccept(String(msg.sessionId), sender.meta.clientId, toId)
+      this.applyControlledStatus(sender.meta)
+      this.broadcastPeers()
     } else if (msg.type === 'session:close' && msg.sessionId) {
-      sender.meta.status = 'online'
-      if (msg.toClientId) {
-        const peer = this.wsPeers.get(String(msg.toClientId))
-        if (peer && peer.meta.status === 'controlled') peer.meta.status = 'online'
+      const closed = this.lanSessions.get(String(msg.sessionId))
+      if (closed && (closed.controllerClientId === sender.meta.clientId || closed.controlledClientId === sender.meta.clientId)) {
+        this.lanSessions.delete(String(msg.sessionId))
+        const self = selfId ? this.wsPeers.get(selfId) : null
+        this.applyControlledStatus(self?.meta)
+        this.broadcastPeers()
       }
-      if (!sender.meta.ephemeral) this.broadcastPeers()
     }
 
-    if (msg.toClientId && HUB_FORWARDABLE_TYPES.has(msg.type)) {
+    if (!toAllowed) {
+      if (msg.type === 'channel:rpc' && msg.requestId && toId) this.sendTo(ws, buildRpcPeerOffline(msg))
+      return
+    }
+    if (HUB_FORWARDABLE_TYPES.has(msg.type)) {
       const forwarded = stampForwardedMessage(msg, {
         fromClientId: currentClientId,
         verifiedPublicKeyHex: sender.meta.verifiedPublicKeyHex || '',
       })
       const delivered = this.forwardToPeer(msg.toClientId, forwarded)
       if (!delivered && msg.type === 'channel:rpc' && msg.requestId) {
-        this.sendTo(ws, {
-          type: 'channel:rpc_response',
-          requestId: msg.requestId,
-          fromClientId: msg.toClientId,
-          ok: false,
-          error: '对端设备已离线',
-        })
+        this.sendTo(ws, buildRpcPeerOffline(msg))
       }
     }
   }
@@ -731,7 +1115,7 @@ export class LocalLanHost {
                   interfaces: os.networkInterfaces(),
                 }),
                 hostPeer: this.getPrimaryHostPeer(),
-                clients: this.getPeersSnapshot().length,
+                clients: this.wsPeers.size,
               })
               return
             }
@@ -868,10 +1252,15 @@ export class LocalLanHost {
               }
               return
             }
+            if (await this.localActionApi.handleLocalActionHttpRoutes(req, res, reqUrl.pathname, reqUrl)) return
             sendJson(res, 404, { ok: false, error: 'not_found' })
           })
 
-          const wss = new WebSocketServer({ server: srv, maxPayload: LAN_WS_MAX_PAYLOAD })
+          const wss = new WebSocketServer({
+            server: srv,
+            maxPayload: LAN_WS_MAX_PAYLOAD,
+            handleProtocols: selectWsAuthProtocol,
+          })
           wss.on('connection', (ws, req) => {
             const wsUrl = new URL(req.url || '/', 'http://127.0.0.1')
             const remoteIp = String(req.socket?.remoteAddress || '').replace(/^::ffff:/, '') || '127.0.0.1'
@@ -879,16 +1268,23 @@ export class LocalLanHost {
               this.handleSecondScreenSocket(ws, wsUrl, remoteIp)
               return
             }
+            if (wsUrl.pathname === API_PATHS.TV_REMOTE_WS) {
+              if (!this.tvRemoteHub) {
+                try {
+                  ws.close(4004, 'TV remote unavailable')
+                } catch {}
+                return
+              }
+              this.tvRemoteHub.accept(ws, { remoteIp, via: 'lan' })
+              return
+            }
             const conn = {
+              ...createConnAuth(createRegisterNonce()),
               ws,
               remoteIp,
               ssState: { attachedSecondScreenToken: null, attachedHostSecondScreenToken: null, wsReceiverId: null },
               fallbackId: `lan_${crypto.randomBytes(6).toString('hex')}`,
-              nonce: createRegisterNonce(),
               clientId: '',
-              verifiedClientId: '',
-              verifiedPublicKeyHex: '',
-              pendingRegister: null,
             }
             this.sendTo(ws, {
               type: 'welcome',
@@ -922,10 +1318,9 @@ export class LocalLanHost {
               if (!currentClientId) return
               const cur = this.wsPeers.get(currentClientId)
               if (cur && cur.ws === ws) {
+                // A visitor leaving changes nothing anyone else is shown.
                 this.wsPeers.delete(currentClientId)
-                if (!cur.meta?.ephemeral) {
-                  this.broadcastPeers()
-                }
+                this.handleSessionMemberGone(currentClientId)
               }
             }
             ws.on('close', cleanupSocket)
@@ -1013,7 +1408,12 @@ export class LocalLanHost {
                 sameAccountMatch,
                 requiresAuth: false,
                 isPeerHost: true,
-                capabilities: { secondScreenPairing: true },
+                capabilities: {
+                  secondScreenPairing: true,
+                  receiverTrust: this.receiverTrust ? 2 : 0,
+                  tvRemote: this.tvRemoteHub ? 1 : 0,
+                },
+                receiverKeyFp: this.receiverKeyFingerprint(),
                 ts: msg.ts || Date.now(),
               })
             )
@@ -1051,27 +1451,29 @@ export class LocalLanHost {
     return this.getStatus()
   }
 
-  /** This machine's own Electron app connections (loopback): the only peers allowed to approve second-screen pairing. */
+  /** This machine's own app (the IPC self peer): the only peer allowed to approve second-screen pairing. */
   getLocalHostPeers() {
-    return Array.from(this.wsPeers.values()).filter(
-      ({ ws, meta }) =>
-        ws.readyState === WebSocket.OPEN && meta && meta.runtime === 'electron' && isLoopbackAddress(meta.ip)
-    )
+    const selfId = this.selfClientId()
+    const entry = selfId ? this.wsPeers.get(selfId) : null
+    return entry ? [entry] : []
   }
 
   createSecondScreenSession(body = {}) {
     return this.secondScreenHub.createSession(body || {})
   }
 
-  deleteSecondScreenSession(token) {
-    return this.secondScreenHub.deleteSession(token)
+  deleteSecondScreenSession(token, reason) {
+    return this.secondScreenHub.deleteSession(token, reason)
   }
+
 
   getStatus() {
     return {
       ok: true,
       running: this.running,
       secondScreenHub: !this.externalServerDetected,
+      secondScreenReceiverTrust: Boolean(this.receiverTrust),
+      legacySecondScreen: this.isLegacySecondScreenAllowed(),
       externalServerDetected: this.externalServerDetected,
       port: this.port || 9446,
       discoveryPort: this.discoveryPort,
@@ -1084,8 +1486,12 @@ export class LocalLanHost {
   }
 
   dispose() {
+    if (this.selfPeer) this.detachSelfPeer(this.selfPeer.attachId, 'hub_disposed')
     this.running = false
     this.activePairCodes.clear()
+    for (const t of this.reconnectGraceTimers.values()) clearTimeout(t)
+    this.reconnectGraceTimers.clear()
+    this.lanSessions.clear()
     for (const { ws } of this.wsPeers.values()) {
       try {
         ws.close()

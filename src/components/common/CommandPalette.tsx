@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowUpRight, MonitorSmartphone, Moon, Search, Settings, Sun, Users } from 'lucide-react'
 import { useApp } from '../../context/AppContext'
+import { MOD_KEY } from '../../utils/platformKeys'
 
 export const CommandPalette: React.FC = () => {
   const {
@@ -81,7 +82,7 @@ export const CommandPalette: React.FC = () => {
         id: 'nav-ss',
         title: '前往无线副屏拓扑设置',
         sub: 'CGVirtualDisplay · 空间氛围灯舱',
-        keys: ['⌘', 'S'],
+        keys: [MOD_KEY, 'S'],
         icon: <MonitorSmartphone className="h-3.5 w-3.5 text-[var(--er-accent)]" />,
         run: () => setActiveTab('secondScreen'),
       },
@@ -89,7 +90,7 @@ export const CommandPalette: React.FC = () => {
         id: 'nav-assist',
         title: '前往远程协助与智能粘贴',
         sub: '跨账号 9 位设备码与通行证凭据',
-        keys: ['⌘', '3'],
+        keys: [MOD_KEY, '3'],
         icon: <Users className="h-3.5 w-3.5 text-[var(--er-accent)]" />,
         run: () => setActiveTab('assist'),
       },
@@ -97,7 +98,7 @@ export const CommandPalette: React.FC = () => {
         id: 'nav-settings',
         title: '打开偏好与安全设置中心',
         sub: '快捷键、安全锁、网络节点与关于',
-        keys: ['⌘', ','],
+        keys: [MOD_KEY, ','],
         icon: <Settings className="h-3.5 w-3.5 text-[var(--er-text-2)]" />,
         run: () => openSettings('general'),
       },

@@ -3,8 +3,16 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createRelayPoolService } from '../server/modules/relayPoolService.mjs'
-import { isAllowedCandidateLine } from '../shared/iceCandidateFilter.mjs'
+import {
+  isAllowedCandidateLine,
+  isAllowedIceCandidate,
+  isUnreachableCandidateAddress,
+  parseCandidateLine,
+  scrubSdpCandidates,
+} from '../shared/iceCandidateFilter.mjs'
 import { parseCustomRelayImportJson, toRtcIceServers } from '../shared/customRelayParser.mjs'
+import { parsePort, parseTurnUrl, withTurnTlsUrls } from '../shared/turnUrls.mjs'
+import { selectMediaPath } from '../shared/pathSelector.mjs'
 
 async function testRelayPoolAndCfCache() {
   let cfFetchCalls = 0
@@ -104,12 +112,67 @@ function testIceCandidateDualStackAndMeshFilter() {
   // LAN-only mode keeps private v4 host and filters external candidates
   assert.equal(isAllowedCandidateLine('candidate:9 1 udp 2122260223 192.168.1.88 55555 typ host', true), true)
   assert.equal(isAllowedCandidateLine(wanHostPublicV4, true), false)
+  assert.equal(isAllowedCandidateLine('candidate:10 1 udp 2122260223 10.12.0.7 55556 typ host', true), true)
+  assert.equal(isAllowedCandidateLine('candidate:11 1 udp 2122260223 172.20.1.9 55557 typ host', true), true)
+  assert.equal(isAllowedCandidateLine(wanHostIpv6Global, true), false)
+  assert.equal(isAllowedCandidateLine(wanHostTailscale, true), false)
+  assert.equal(isAllowedCandidateLine(wanHostFakeIp, true), false)
 
   console.log('[PASS] Relay 2. Dual-stack IPv6 & mesh CGNAT P2P allowed while Fake-IP/link-local blocked')
 }
 
 await testRelayPoolAndCfCache()
+function testFakeIpHostCandidateDroppedInEveryMode() {
+  // A TUN proxy's own interface (utun / wintun) sits in 198.18.0.0/15; the peer can never reach it.
+  const tunHost = 'candidate:12 1 udp 2122260223 198.18.0.1 50000 typ host'
+  const tunHostTcp = 'candidate:13 1 tcp 1518280447 198.19.255.254 9 typ host tcptype active'
+  const notFakeIp = 'candidate:14 1 udp 2122260223 198.20.0.1 50001 typ host'
+  const fakeIpRaddrOnly = 'candidate:15 1 udp 1686052607 120.24.55.66 60000 typ srflx raddr 198.18.0.1 rport 50000'
+
+  assert.deepEqual(parseCandidateLine(`a=${tunHost}`), { ip: '198.18.0.1', type: 'host' })
+  assert.equal(parseCandidateLine('candidate:1 1 udp'), null)
+  for (const ip of ['198.18.0.1', '198.18.255.255', '198.19.0.1', '169.254.1.1']) {
+    assert.equal(isUnreachableCandidateAddress(ip), true, ip)
+  }
+  for (const ip of ['198.17.255.255', '198.20.0.0', '192.168.1.2', '240e::1']) {
+    assert.equal(isUnreachableCandidateAddress(ip), false, ip)
+  }
+
+  // Dropped whether the session is LAN-only (zero-UDP LAN) or WAN (normal), UDP or TCP.
+  for (const lanOnly of [false, true]) {
+    assert.equal(isAllowedCandidateLine(tunHost, lanOnly), false)
+    assert.equal(isAllowedCandidateLine(`a=${tunHost}`, lanOnly), false)
+    assert.equal(isAllowedCandidateLine(tunHostTcp, lanOnly), false)
+    assert.equal(isAllowedIceCandidate({ candidate: tunHost }, lanOnly), false)
+  }
+  assert.equal(isAllowedCandidateLine(notFakeIp, false), true)
+  // Only the connection address counts: a public srflx whose base was the TUN address is still usable.
+  assert.equal(isAllowedCandidateLine(fakeIpRaddrOnly, false), true)
+  // End-of-candidates markers pass through.
+  assert.equal(isAllowedIceCandidate({ candidate: '' }), true)
+  assert.equal(isAllowedIceCandidate(null), true)
+
+  const sdp = [
+    'v=0',
+    'm=video 9 UDP/TLS/RTP/SAVPF 96',
+    `a=${tunHost}`,
+    'a=candidate:16 1 udp 2122260223 192.168.1.20 50002 typ host',
+    `a=${tunHostTcp}`,
+    'a=end-of-candidates',
+  ].join('\n')
+  const scrubbed = scrubSdpCandidates(sdp)
+  assert.equal(scrubbed.includes('198.18.0.1'), false)
+  assert.equal(scrubbed.includes('198.19.255.254'), false)
+  assert.equal(scrubbed.includes('192.168.1.20'), true)
+  assert.equal(scrubbed.includes('a=end-of-candidates'), true)
+  assert.equal(scrubbed.split('\r\n')[0], 'v=0')
+  assert.equal(scrubSdpCandidates(undefined), undefined)
+
+  console.log('[PASS] Relay 2b. TUN proxy Fake-IP (198.18/15) host candidates dropped in normal and zero-UDP modes')
+}
+
 testIceCandidateDualStackAndMeshFilter()
+testFakeIpHostCandidateDroppedInEveryMode()
 
 async function testCustomRelayImportAndEncryptedStorage() {
   const cfJson = JSON.stringify({
@@ -234,4 +297,98 @@ async function testDecoupledCommercialExtensionHook() {
   console.log('[PASS] Relay 4. Decoupled commercial extension fallback (community vs private)')
 }
 
+async function testTurnOverTlsUrls() {
+  assert.deepEqual(parseTurnUrl('turn:198.51.100.2:3478?transport=udp'), {
+    scheme: 'turn',
+    host: '198.51.100.2',
+    port: 3478,
+    query: '?transport=udp',
+  })
+  assert.deepEqual(parseTurnUrl('turns:[2001:db8::1]:5349'), { scheme: 'turns', host: '[2001:db8::1]', port: 5349, query: '' })
+  assert.equal(parseTurnUrl('stun:stun.example.com:3478'), null)
+  assert.equal(parsePort('5349'), 5349)
+  for (const bad of ['', '0', '65536', 'abc', '53.4', null, undefined]) assert.equal(parsePort(bad), null, String(bad))
+
+  // No TLS port: unchanged.
+  assert.deepEqual(withTurnTlsUrls('turn:turn.example.com:3478'), ['turn:turn.example.com:3478'])
+  assert.deepEqual(withTurnTlsUrls(['turn:a.example.com:3478'], { tlsPort: '' }), ['turn:a.example.com:3478'])
+  assert.deepEqual(withTurnTlsUrls(['turn:a.example.com:3478'], { tlsPort: 'nope' }), ['turn:a.example.com:3478'])
+
+  // TLS port: TCP and TLS variants appended, original first.
+  assert.deepEqual(withTurnTlsUrls('turn:turn.example.com:3478?transport=udp', { tlsPort: 5349 }), [
+    'turn:turn.example.com:3478?transport=udp',
+    'turn:turn.example.com:3478?transport=tcp',
+    'turns:turn.example.com:5349?transport=tcp',
+  ])
+  // Bare IP + certificate host name; no duplicates when the operator already lists a variant.
+  assert.deepEqual(
+    withTurnTlsUrls(['turn:198.51.100.2:3478', 'turn:198.51.100.2:3478?transport=tcp'], {
+      tlsPort: '443',
+      tlsHost: 'turn.example.com',
+    }),
+    ['turn:198.51.100.2:3478', 'turn:198.51.100.2:3478?transport=tcp', 'turns:turn.example.com:443?transport=tcp']
+  )
+  // turns: URLs are left alone.
+  assert.deepEqual(withTurnTlsUrls('turns:t.example.com:5349', { tlsPort: 5349 }), ['turns:t.example.com:5349'])
+
+  const noFetch = async () => ({ ok: false, status: 500, async json() { return null } })
+  const urlsOf = (res, idPrefix) =>
+    res.iceServers
+      .filter((s) => (Array.isArray(s.urls) ? s.urls : [s.urls]).some((u) => u.startsWith(idPrefix)))
+      .flatMap((s) => (Array.isArray(s.urls) ? s.urls : [s.urls]))
+
+  // Server pool without a TLS port: same URLs as before.
+  const plain = createRelayPoolService(
+    { EASYREMOTE_TURN_URL: 'turn:198.51.100.2:3478', EASYREMOTE_TURN_SECRET: 's' },
+    { fetchImpl: noFetch }
+  )
+  const plainRes = await plain.resolveIceCredentials({ userId: 'u1' })
+  assert.deepEqual(urlsOf(plainRes, 'turn'), ['turn:198.51.100.2:3478'])
+  const plainPlan = selectMediaPath({ udpPolicy: 'zero-udp', cloudIceServers: plainRes.iceServers })
+  assert.equal(plainPlan.reason, 'zero_udp_no_tls_relay')
+
+  // With TLS ports (primary, CN2 and an extra relay): TCP/TLS variants are served, credentials shared per node.
+  const tls = createRelayPoolService(
+    {
+      EASYREMOTE_TURN_URL: 'turn:198.51.100.2:3478',
+      EASYREMOTE_TURN_SECRET: 's',
+      EASYREMOTE_TURN_TLS_PORT: '5349',
+      EASYREMOTE_TURN_TLS_HOST: 'turn.example.com',
+      EASYREMOTE_CN2_TURN_URL: 'turn:cn2.example.com:3478',
+      EASYREMOTE_CN2_TURN_SECRET: 's2',
+      EASYREMOTE_CN2_TURN_TLS_PORT: '443',
+      EASYREMOTE_EXTRA_RELAYS_JSON: JSON.stringify([
+        { id: 'relay-sg', urls: 'turn:203.0.113.9:3478', secret: 'sg', tlsPort: 5349, tlsHost: 'sg.example.com' },
+      ]),
+    },
+    { fetchImpl: noFetch }
+  )
+  const tlsRes = await tls.resolveIceCredentials({ userId: 'u1' })
+  const allUrls = urlsOf(tlsRes, 'turn')
+  for (const u of [
+    'turn:198.51.100.2:3478',
+    'turn:198.51.100.2:3478?transport=tcp',
+    'turns:turn.example.com:5349?transport=tcp',
+    'turn:cn2.example.com:3478?transport=tcp',
+    'turns:cn2.example.com:443?transport=tcp',
+    'turns:sg.example.com:5349?transport=tcp',
+  ]) {
+    assert.ok(allUrls.includes(u), u)
+  }
+  const primary = tlsRes.iceServers.find((s) => Array.isArray(s.urls) && s.urls.includes('turn:198.51.100.2:3478'))
+  assert.ok(primary?.username && primary?.credential)
+  // Ranking label follows the configured URL, not the added fallbacks.
+  assert.equal(tlsRes.relayNodes.find((n) => n.id === 'relay-primary').protocol, 'udp')
+  // A zero-UDP cross-network session now relays over TURN TCP/TLS instead of dropping to the WS tunnel.
+  const tlsPlan = selectMediaPath({ udpPolicy: 'zero-udp', cloudIceServers: tlsRes.iceServers })
+  assert.equal(tlsPlan.reason, 'zero_udp_turn_tls')
+  assert.equal(tlsPlan.iceTransportPolicy, 'relay')
+  const planUrls = tlsPlan.iceServers.flatMap((s) => (Array.isArray(s.urls) ? s.urls : [s.urls]))
+  assert.ok(planUrls.length > 0)
+  assert.ok(planUrls.every((u) => /^turns:/.test(u) || /transport=tcp/.test(u)), planUrls.join(' '))
+
+  console.log('[PASS] Relay 5. TURN over TLS/TCP served when a TLS port is configured, unchanged otherwise')
+}
+
 await testDecoupledCommercialExtensionHook()
+await testTurnOverTlsUrls()

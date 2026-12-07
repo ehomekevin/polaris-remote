@@ -1685,3 +1685,56 @@
 .er-macos-banner-in {
   animation: er-macos-banner-in 0.34s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
+
+/* ── Wireless second screen: display arrangement ── */
+.er-ss-stage {
+  background: radial-gradient(120% 90% at 30% 0%, var(--er-subtle) 0%, var(--er-surface) 60%);
+}
+.er-ss-mac,
+.er-ss-vd.waiting,
+.er-ss-vd.live {
+  border-radius: 10px;
+  padding: 6px;
+  background: #1f2633;
+  box-shadow: 0 14px 30px -12px rgba(15, 23, 42, 0.35);
+}
+.er-ss-mac { width: 236px; height: 148px; }
+.er-ss-neck { width: 34px; height: 20px; background: linear-gradient(#d5dae3, #c3c9d4); }
+.er-ss-foot { width: 96px; height: 6px; border-radius: 3px; background: #c3c9d4; }
+[data-theme="dark"] .er-ss-neck { background: linear-gradient(#3a4558, #2c3546); }
+[data-theme="dark"] .er-ss-foot { background: #2c3546; }
+.er-ss-wall {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: 5px;
+  overflow: hidden;
+  background: linear-gradient(135deg, #c9d9f5 0%, #e6d9f2 55%, #f6e3d6 100%);
+}
+.er-ss-menubar { position: absolute; inset: 0 0 auto 0; height: 9px; background: rgba(255, 255, 255, 0.55); }
+.er-ss-dock {
+  position: absolute; bottom: 6px; left: 50%; transform: translateX(-50%);
+  width: 110px; height: 12px; border-radius: 4px; background: rgba(255, 255, 255, 0.55);
+}
+.er-ss-win {
+  position: absolute; right: 14px; top: 16px; width: 70px; height: 48px; border-radius: 3px;
+  background: rgba(255, 255, 255, 0.9); box-shadow: 0 4px 10px rgba(15, 23, 42, 0.12);
+}
+.er-ss-win.main { right: auto; left: 22px; top: 24px; width: 118px; height: 76px; }
+.er-ss-vd {
+  width: 206px;
+  height: 128px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 12px;
+  transition: width 0.35s ease, height 0.35s ease, box-shadow 0.35s ease;
+}
+.er-ss-vd.portrait { width: 96px; height: 150px; }
+.er-ss-vd.portrait .er-ss-win { width: 52px; right: 16px; }
+.er-ss-vd.off {
+  border: 1.5px dashed var(--er-border-strong);
+  background: repeating-linear-gradient(135deg, var(--er-surface) 0 8px, var(--er-subtle) 8px 16px);
+}
+.er-ss-vd.live { box-shadow: 0 0 0 3px var(--er-online-tint), 0 14px 30px -12px rgba(15, 23, 42, 0.35); }
+.er-ss-vd .er-ss-wall { border-radius: 6px; }

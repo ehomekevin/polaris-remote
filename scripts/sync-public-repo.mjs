@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '..')
 
-const PRIVATE_PREFIXES = ['private/', 'dist-app/', 'native/bin/']
+// .mcp.json pins this checkout's absolute aoci binary/repo paths (local username), so it stays private.
+const PRIVATE_PREFIXES = ['private/', 'dist-app/', 'native/bin/', '.mcp.json']
 const SENSITIVE_PATH_PATTERNS = [
   /(^|\/)\.env(\.|$)/,
   /^config\/release-build\.json$/,

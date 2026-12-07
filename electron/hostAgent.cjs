@@ -1,9 +1,34 @@
 const fs = require('node:fs')
+const dns = require('node:dns')
 const net = require('node:net')
 const os = require('node:os')
 const path = require('node:path')
 const { spawn } = require('node:child_process')
 const WebSocket = require('ws')
+
+// `key` values for the codes the controller taps; other codes fall back to the code itself.
+const KEY_TAP_KEYS = { Space: ' ', Enter: 'Enter', Escape: 'Escape', Tab: 'Tab', Backspace: 'Backspace' }
+
+// Open a main-process socket from an in-process "auth URL": credentials move from the query into headers
+// (Authorization / x-account-token) so they never appear in the request line. Mirrors splitWsAuthUrl /
+// buildWsAuthHeaders in shared/wsAuth.mjs (kept synchronous here; that module is ESM).
+function openAuthWebSocket(authUrl, options = {}) {
+  let url = String(authUrl || '')
+  const headers = { ...(options.headers || {}) }
+  try {
+    const u = new URL(url)
+    const hubToken = String(u.searchParams.get('token') || '').trim()
+    const accountToken = String(u.searchParams.get('accountToken') || '').trim()
+    u.searchParams.delete('token')
+    u.searchParams.delete('accountToken')
+    url = u.toString()
+    if (hubToken) headers.Authorization = `Bearer ${hubToken}`
+    if (accountToken) headers['x-account-token'] = accountToken
+  } catch {
+    // not a parseable URL: let ws report the error
+  }
+  return new WebSocket(url, { ...options, headers })
+}
 
 class HostAgent {
   constructor({
@@ -22,6 +47,7 @@ class HostAgent {
     onPortData,
     onPortClosed,
     onMediaPacket,
+    onTvControlChanged,
   }) {
     this.appRoot = appRoot
     this.onTerminalOutput = onTerminalOutput
@@ -38,6 +64,10 @@ class HostAgent {
     this.onPortData = onPortData
     this.onPortClosed = onPortClosed
     this.onMediaPacket = onMediaPacket || (() => {})
+    this.onTvControlChanged = onTvControlChanged || (() => {})
+    // D4b: the one TV controlling this computer right now (main screen + keyboard/mouse), or null.
+    this.tvControl = null
+    this.receiverControlMod = null
     this.nativeAddon = null
     this.nativeAddonTried = false
     this.helperProc = null
@@ -100,6 +130,11 @@ class HostAgent {
           tailscaleMod,
           pluginMgrMod,
           localLanMod,
+          accountCertMod,
+          lanScannerMod,
+          nasMountMod,
+          e2eMod,
+          tunnelCryptoMod,
         ] = await Promise.all([
           this.ensureCoreSubsystems(),
           import('../runtime/subsystems/fileTransferEngine.mjs'),
@@ -116,6 +151,11 @@ class HostAgent {
           import('../runtime/subsystems/tailscaleService.mjs'),
           import('../runtime/subsystems/pluginManager.mjs'),
           import('../runtime/subsystems/localLanHost.mjs'),
+          import('../shared/accountDeviceCert.mjs'),
+          import('../runtime/subsystems/lanScanner.mjs'),
+          import('../runtime/subsystems/nasMount.mjs'),
+          import('../runtime/subsystems/e2eSessions.mjs'),
+          import('../shared/tunnelCrypto.mjs'),
         ])
         return {
           ...core,
@@ -144,6 +184,14 @@ class HostAgent {
           lanDiscovery: lanDiscMod,
           portScanner: portScannerMod,
           peerTrust: peerTrustMod,
+          accountCert: accountCertMod,
+          lanScannerMod,
+          lanScanner: lanScannerMod.createLanScanner(),
+          nasMounts: nasMountMod.createNasMountManager({
+            dataDir: process.env.EASYREMOTE_HOME || path.join(os.homedir(), '.easyremote'),
+          }),
+          e2eSessions: this.createE2eManager(e2eMod, peerTrustMod, accountCertMod, core.configStore),
+          tunnelCrypto: tunnelCryptoMod,
           directConnect: directConnectMod,
           tailscaleService: tailscaleMod,
           localLanMod,
@@ -233,7 +281,26 @@ class HostAgent {
   }
 
   sendHelperCommand(rawCmd) {
-    const cmd = this.platformProvider?.normalizeInputCommand
+    // The controller sends `key_tap` (e.g. Space to wake the lock screen, Enter after typing the unlock password),
+    // but no input backend implements it, so those taps were silently dropped on every platform. Expand it here
+    // into the key_event pair every backend already handles.
+    if (rawCmd?.type === 'key_tap') {
+      const code = String(rawCmd.code || '')
+      const base = {
+        type: 'key_event',
+        code,
+        key: typeof rawCmd.key === 'string' && rawCmd.key ? rawCmd.key : KEY_TAP_KEYS[code] || code,
+        modifiers: [],
+      }
+      return this.sendHelperCommand({ ...base, action: 'down' }).then((down) =>
+        this.sendHelperCommand({ ...base, action: 'up' }).then((up) => ({
+          ...up,
+          ok: Boolean(down?.ok && up?.ok),
+          tapped: code,
+        }))
+      )
+    }
+    const cmd =this.platformProvider?.normalizeInputCommand
       ? this.platformProvider.normalizeInputCommand(rawCmd)
       : rawCmd
     if (cmd?.type === 'noop') {
@@ -409,16 +476,36 @@ class HostAgent {
 
   async revokeTrustedPeer(publicKeyHex) {
     const subs = await this.ensureSubsystems()
+    const prev = subs.peerTrust.getTrustedPeer(publicKeyHex)
     const res = subs.peerTrust.revokeTrustedPeer(publicKeyHex)
+    // P7: a revoked second-screen receiver is kicked off at once (sealed closed{revoked}, 4403) and must pair again.
+    if (prev?.alg === 'p256') {
+      let kicked = 0
+      try {
+        kicked = this.localLanHostRef ? this.localLanHostRef.kickSecondScreenReceiver(prev.publicKeyHex) : 0
+      } catch {}
+      this.securityAudit('second-screen-receiver-revoked', { fingerprint: prev.fingerprint, runtime: prev.runtime, kicked })
+      try {
+        this.localLanHostRef?.dropTvRemoteKey(prev.publicKeyHex, 'revoked')
+      } catch {}
+      if (this.tvControl?.publicKeyHex === prev.publicKeyHex) {
+        await this.tvControlEnd(this.tvControl.sid, 'revoked', { lock: false }).catch(() => {})
+      }
+    }
     return { ...res, peers: subs.peerTrust.listTrustedPeers() }
   }
 
-  async signPeerChallenge({ sessionId, fromClientId, targetClientId, timestampMs } = {}) {
+  async signPeerChallenge({ sessionId, fromClientId, targetClientId, timestampMs, e2e = false } = {}) {
     const subs = await this.ensureSubsystems()
     const id = subs.peerTrust.loadOrCreateDeviceIdentity({
       encryptSecret: subs.configStore.encryptSecret,
       decryptSecret: subs.configStore.decryptSecret,
     })
+    timestampMs = timestampMs || Date.now()
+    // Y1 L1: the controller's ephemeral key, signed with the device key, rides in the same peerAuth.
+    const e2eBlock = e2e
+      ? subs.e2eSessions.controllerBegin({ sessionId, controllerClientId: fromClientId, hostClientId: targetClientId, ts: timestampMs }).e2e
+      : null
     const sig = subs.peerTrust.signPeerChallenge({
       privateKeyPem: id.privateKeyPem,
       sessionId,
@@ -435,17 +522,188 @@ class HostAgent {
       timestampMs: sig.timestampMs,
       deviceCert: ws.configured ? ws.deviceCert : null,
       crl: ws.configured ? ws.crl : null,
+      // P6: this device's account certificate, so a same-account host can check it without asking the cloud.
+      accountCert: subs.accountCert.getAccountDeviceCert()?.cert || null,
+      ...(e2eBlock ? { e2e: e2eBlock } : {}),
     }
   }
 
   async verifyPeerChallenge(payload = {}) {
     const subs = await this.ensureSubsystems()
-    return subs.peerTrust.verifyIncomingPeerAuth({
-      peerAuth: payload.peerAuth || payload,
+    const peerAuth = payload.peerAuth || payload
+    const res = subs.peerTrust.verifyIncomingPeerAuth({
+      peerAuth,
       sessionId: payload.sessionId || '',
       fromClientId: payload.fromClientId || '',
       targetClientId: payload.targetClientId || '',
     })
+    // P6: same account is proven by the controller's certificate, checked here against this device's own CA pin.
+    if (res?.ok && peerAuth?.accountCert) {
+      const acct = subs.accountCert.verifyControllerAccountCert(peerAuth.accountCert, {
+        controllerPublicKeyHex: peerAuth.publicKeyHex,
+      })
+      return { ...res, accountVerified: Boolean(acct.ok), accountId: acct.ok ? acct.accountId : '', accountReason: acct.ok ? '' : acct.reason }
+    }
+    return { ...res, accountVerified: false }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Y1 end-to-end identity binding (networking.md D7): session keys live here, the renderer drives the protocol.
+  // ---------------------------------------------------------------------------
+  createE2eManager(e2eMod, peerTrust, accountCert, configStore) {
+    const loadId = () =>
+      peerTrust.loadOrCreateDeviceIdentity({ encryptSecret: configStore.encryptSecret, decryptSecret: configStore.decryptSecret })
+    return e2eMod.createE2eSessionManager({
+      identity: () => {
+        const id = loadId()
+        const ws = peerTrust.getWorkspaceState()
+        return {
+          alg: 'ed25519',
+          publicKeyHex: id.publicKeyHex,
+          privateKeyPem: id.privateKeyPem,
+          deviceCert: ws.configured ? ws.deviceCert : null,
+          crl: ws.configured ? ws.crl : null,
+          accountCert: accountCert.getAccountDeviceCert()?.cert || null,
+        }
+      },
+      // Known = in this device's trust list (any permission but second-screen), or proven by a workspace or account
+      // certificate checked here against this device's own pins.
+      keyKnown: (pub, proof) => {
+        const rec = peerTrust.getTrustedPeer(pub)
+        if (rec && rec.permission !== 'second-screen') return true
+        if (proof?.deviceCert) {
+          const ws = peerTrust.getWorkspaceState()
+          if (ws.configured) {
+            const c = peerTrust.verifyDeviceCertificate(proof.deviceCert, { expectedRootPublicKeyHex: ws.rootPublicKeyHex, crl: ws.crl })
+            if (c.ok && c.devicePublicKeyHex === pub) return true
+          }
+        }
+        if (proof?.accountCert) {
+          const a = accountCert.verifyControllerAccountCert(proof.accountCert, { controllerPublicKeyHex: pub })
+          if (a.ok) return true
+        }
+        return false
+      },
+      pinned: (pub) => Boolean(peerTrust.getTrustedPeer(pub)?.e2eSeenAt),
+      markSeen: (pub) => {
+        try {
+          peerTrust.markPeerE2eSeen(pub)
+        } catch {}
+      },
+      audit: (event, detail) => this.securityAudit(event, detail),
+    })
+  }
+
+  /** Append-only record of identity-binding outcomes (<data dir>/logs/security-audit.log). */
+  securityAudit(event, detail = {}) {
+    try {
+      const dir = path.join(process.env.EASYREMOTE_HOME || path.join(os.homedir(), '.easyremote'), 'logs')
+      fs.mkdirSync(dir, { recursive: true })
+      fs.appendFileSync(path.join(dir, 'security-audit.log'), `${JSON.stringify({ at: new Date().toISOString(), event, ...detail })}\n`, { mode: 0o600 })
+    } catch {
+      // auditing never blocks the session
+    }
+  }
+
+  async e2eHostAccept(req = {}) {
+    const subs = await this.ensureSubsystems()
+    try {
+      return subs.e2eSessions.hostAccept(req)
+    } catch (err) {
+      this.securityAudit('bind_error', { role: 'host', sessionId: req.sessionId, reason: String(err?.message || err) })
+      return { ok: false, reason: 'e2e-error' }
+    }
+  }
+
+  async e2eControllerFinish(req = {}) {
+    const subs = await this.ensureSubsystems()
+    try {
+      return subs.e2eSessions.controllerFinish(req)
+    } catch (err) {
+      this.securityAudit('bind_error', { role: 'controller', sessionId: req.sessionId, reason: String(err?.message || err) })
+      return { ok: false, reason: 'e2e-error' }
+    }
+  }
+
+  async e2eBindSign(req = {}) {
+    const subs = await this.ensureSubsystems()
+    return subs.e2eSessions.bindSign(req)
+  }
+
+  async e2eBindVerify(req = {}) {
+    const subs = await this.ensureSubsystems()
+    try {
+      return subs.e2eSessions.bindVerify(req)
+    } catch {
+      return { ok: false, reason: 'e2e-error' }
+    }
+  }
+
+  async e2eCheckCertificate(req = {}) {
+    const subs = await this.ensureSubsystems()
+    return subs.e2eSessions.checkRemoteCertificate(req)
+  }
+
+  async e2eKeys(req = {}) {
+    const subs = await this.ensureSubsystems()
+    return subs.e2eSessions.keys(req)
+  }
+
+  async e2eStatus(req = {}) {
+    const subs = await this.ensureSubsystems()
+    return subs.e2eSessions.status(req)
+  }
+
+  async e2eEnd(req = {}) {
+    const subs = await this.ensureSubsystems()
+    return subs.e2eSessions.end(req)
+  }
+
+  // ---------------------------------------------------------------------------
+  // P6 account device certificate: the renderer talks to the server, this process holds the key and the store.
+  // ---------------------------------------------------------------------------
+  async deviceCertSignProof({ purpose, accountId, devicePublicKeyHex } = {}) {
+    const subs = await this.ensureSubsystems()
+    const id = subs.peerTrust.loadOrCreateDeviceIdentity({
+      encryptSecret: subs.configStore.encryptSecret,
+      decryptSecret: subs.configStore.decryptSecret,
+    })
+    if (!['enroll', 'approve', 'revoke'].includes(purpose) || !accountId) return { ok: false, error: 'invalid-request' }
+    const subject = purpose === 'enroll' ? id.publicKeyHex : devicePublicKeyHex
+    const proof = subs.accountCert.signDeviceProof({
+      purpose,
+      accountId,
+      devicePublicKeyHex: subject,
+      signerPublicKeyHex: id.publicKeyHex,
+      privateKeyPem: id.privateKeyPem,
+    })
+    return { ok: true, proof, publicKeyHex: id.publicKeyHex }
+  }
+
+  async deviceCertSave({ cert, ca, origin } = {}) {
+    const subs = await this.ensureSubsystems()
+    const id = subs.peerTrust.loadOrCreateDeviceIdentity({
+      encryptSecret: subs.configStore.encryptSecret,
+      decryptSecret: subs.configStore.decryptSecret,
+    })
+    return subs.accountCert.saveAccountDeviceCert({ cert, ca, origin, ownPublicKeyHex: id.publicKeyHex })
+  }
+
+  async deviceCertGet() {
+    const subs = await this.ensureSubsystems()
+    const doc = subs.accountCert.getAccountDeviceCert()
+    if (!doc) return { ok: true, cert: null }
+    return { ok: true, cert: doc.cert, ca: doc.ca, origin: doc.origin, expiresAt: Number(doc.cert?.payload?.expiresAt) || 0, accountId: String(doc.cert?.payload?.accountId || '') }
+  }
+
+  async deviceCertClear() {
+    const subs = await this.ensureSubsystems()
+    return subs.accountCert.clearAccountDeviceCert()
+  }
+
+  async deviceCertNoteRevoked(publicKeyHex) {
+    const subs = await this.ensureSubsystems()
+    return subs.accountCert.noteRevokedDeviceKey(publicKeyHex)
   }
 
   async createWorkspaceCa(opts = {}) {
@@ -810,7 +1068,24 @@ class HostAgent {
     return p === 9446 || p === 9447 || p === signalPort
   }
 
-  wireBinaryTunnelPipe(sock, ws, onBytes) {
+  /**
+   * Y1 L3 (networking.md D7): the record cipher for one port-mapping tunnel of a bound session. The key is the
+   * session key, and the session must have been bound with the client asking, so another client on the hub cannot
+   * open a tunnel under it. Returns null when there is no such session: the caller then refuses rather than falling
+   * back to plaintext.
+   */
+  async portTunnelCipher(role, sessionId, tunnelId, peerClientId) {
+    const subs = await this.ensureSubsystems()
+    const K = sessionId ? subs.e2eSessions.sessionKey(role, String(sessionId)) : null
+    const peer = K ? subs.e2eSessions.peerClientId(role, String(sessionId)) : ''
+    if (!K || !tunnelId || (peerClientId && peer && peer !== String(peerClientId))) {
+      this.securityAudit('tunnel_unbound', { role, sessionId: String(sessionId || ''), tunnelId: String(tunnelId || ''), peer: String(peerClientId || '') })
+      return null
+    }
+    return subs.tunnelCrypto.createTunnelCipher(K, String(tunnelId), role)
+  }
+
+  wireBinaryTunnelPipe(sock, ws, onBytes, cipher = null) {
     sock.setNoDelay?.(true)
     ws._socket?.setNoDelay?.(true)
     let drainTimer = null
@@ -843,7 +1118,7 @@ class HostAgent {
         cleanup()
         return
       }
-      ws.send(buf, { binary: true })
+      ws.send(cipher ? cipher.sealer.seal(1, buf) : buf, { binary: true })
       if (onBytes) onBytes(buf.length)
       if (ws.bufferedAmount > 4 * 1024 * 1024 && !drainTimer) {
         sock.pause()
@@ -862,7 +1137,17 @@ class HostAgent {
 
     ws.on('message', (data) => {
       if (closed || sock.destroyed) return
-      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data)
+      let buf = Buffer.isBuffer(data) ? data : Buffer.from(data)
+      if (cipher) {
+        try {
+          buf = cipher.opener.open(buf).plaintext
+        } catch (err) {
+          // A forged, replayed or reordered record: the relay is not trusted, so the tunnel ends here.
+          this.securityAudit('tunnel_record_rejected', { reason: String(err?.message || err) })
+          cleanup()
+          return
+        }
+      }
       if (onBytes) onBytes(buf.length)
       const ok = sock.write(buf)
       if (!ok) {
@@ -916,14 +1201,19 @@ class HostAgent {
     })
   }
 
-  attachLocalPortBinaryTunnel(ruleId, connId, tunnelWsUrl) {
+  async attachLocalPortBinaryTunnel(ruleId, connId, tunnelWsUrl, opts = {}) {
     const serverEntry = this.localServers.get(ruleId)
     const connEntry = serverEntry?.sockets.get(connId)
     if (!serverEntry || !connEntry || connEntry.socket.destroyed) {
-      return Promise.resolve({ ok: false, error: 'local_socket_missing' })
+      return { ok: false, error: 'local_socket_missing' }
+    }
+    let cipher = null
+    if (opts?.e2eSessionId) {
+      cipher = await this.portTunnelCipher('controller', opts.e2eSessionId, opts.tunnelId, opts.peerClientId)
+      if (!cipher) return { ok: false, error: 'e2e_tunnel_unbound' }
     }
     return new Promise((resolve) => {
-      const ws = new WebSocket(tunnelWsUrl, { perMessageDeflate: false })
+      const ws = openAuthWebSocket(tunnelWsUrl, { perMessageDeflate: false })
       let settled = false
       let pendingBytes = 0
       let flushTimer = null
@@ -964,12 +1254,17 @@ class HostAgent {
           }
           flushBytes()
         })
-        this.wireBinaryTunnelPipe(connEntry.socket, ws, (n) => {
-          pendingBytes += n
-          if (pendingBytes >= 65536) flushBytes()
-        })
+        this.wireBinaryTunnelPipe(
+          connEntry.socket,
+          ws,
+          (n) => {
+            pendingBytes += n
+            if (pendingBytes >= 65536) flushBytes()
+          },
+          cipher
+        )
         connEntry.socket.resume()
-        resolve({ ok: true, mode: 'binary' })
+        resolve(cipher ? { ok: true, mode: 'binary', e2e: 1 } : { ok: true, mode: 'binary' })
       })
 
       ws.once('error', (err) => {
@@ -1034,7 +1329,259 @@ class HostAgent {
     return { ok: true }
   }
 
-  openRemotePortConnection(connId, host, port, opts = {}) {
+  /**
+   * NAS control (P1): whether this machine lets remote controllers reach its LAN (sweep, Wake-on-LAN, port tunnels
+   * to other LAN hosts). Kept in the main-process config under its own key, set only by the local settings UI.
+   */
+  async nasLanAccessEnabled() {
+    const subs = await this.ensureSubsystems()
+    return subs.configStore.loadConfig().nasLanAccess === true
+  }
+
+  async nasStatus() {
+    const subs = await this.ensureSubsystems()
+    return { ok: true, lanAccess: await this.nasLanAccessEnabled(), subnets: subs.lanScanner.subnets() }
+  }
+
+  async nasSetLanAccess(enabled) {
+    const subs = await this.ensureSubsystems()
+    subs.configStore.saveConfig({ nasLanAccess: Boolean(enabled) })
+    this.nasAudit('lan-access', { enabled: Boolean(enabled) }, { local: true })
+    // Switching LAN access off also closes the file path into the LAN: every share mounted here is unmounted.
+    if (!enabled) await this.nasUnmountAll({ reason: 'lan-access-off' })
+    return this.nasStatus()
+  }
+
+  /** Append-only record of LAN actions taken for remote peers (<data dir>/logs/lan-audit.log). */
+  nasAudit(action, detail = {}, peer = {}) {
+    try {
+      const dir = path.join(process.env.EASYREMOTE_HOME || path.join(os.homedir(), '.easyremote'), 'logs')
+      fs.mkdirSync(dir, { recursive: true })
+      const line = JSON.stringify({
+        at: new Date().toISOString(),
+        action,
+        peer: String(peer.clientId || (peer.local ? 'local' : '')),
+        peerKey: String(peer.publicKeyHex || ''),
+        ...detail,
+      })
+      fs.appendFileSync(path.join(dir, 'lan-audit.log'), `${line}\n`, { mode: 0o600 })
+    } catch {
+      // auditing never blocks the action
+    }
+  }
+
+  async nasGate() {
+    if (await this.nasLanAccessEnabled()) return null
+    return {
+      ok: false,
+      code: 'NAS_LAN_ACCESS_DISABLED',
+      error: '被控端未开启「允许远程访问局域网」，请在被控端的设置 → 安全里打开',
+    }
+  }
+
+  /** Only web pages on this machine (a tunnel's local end) or on its own LAN may be opened in the system browser. */
+  async nasCheckOpenUrl(raw) {
+    let u
+    try {
+      u = new URL(String(raw || ''))
+    } catch {
+      return { ok: false, error: '地址无效' }
+    }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return { ok: false, error: '只能打开网页地址' }
+    const subs = await this.ensureSubsystems()
+    const host = u.hostname.replace(/^\[|\]$/g, '')
+    const kind = net.isIP(host) ? subs.lanScannerMod.classifyTargetIp(host) : host === 'localhost' ? 'loopback' : 'public'
+    if (kind === 'public') return { ok: false, error: '只能打开本机或局域网地址' }
+    return { ok: true, url: u.toString() }
+  }
+
+  async nasScanStart(opts = {}, peer = {}) {
+    // The local UI scanning this machine's own LAN needs no switch; only remote peers do.
+    const denied = peer?.local ? null : await this.nasGate()
+    if (denied) return denied
+    const subs = await this.ensureSubsystems()
+    const res = subs.lanScanner.start({ subnetId: opts?.subnetId })
+    if (res.ok && !res.reused) this.nasAudit('scan', { subnet: res.subnet?.cidr }, peer)
+    return res
+  }
+
+  async nasScanStatus(opts = {}, peer = {}) {
+    const denied = peer?.local ? null : await this.nasGate()
+    if (denied) return denied
+    const subs = await this.ensureSubsystems()
+    return subs.lanScanner.status({ scanId: opts?.scanId })
+  }
+
+  async nasDeepStart(opts = {}, peer = {}) {
+    const denied = peer?.local ? null : await this.nasGate()
+    if (denied) return denied
+    const subs = await this.ensureSubsystems()
+    const res = subs.lanScanner.deepStart({ ip: opts?.ip, brand: opts?.brand })
+    if (res.ok && !res.reused) this.nasAudit('find-admin', { target: String(opts?.ip || '') }, peer)
+    return res
+  }
+
+  async nasDeepStatus(opts = {}, peer = {}) {
+    const denied = peer?.local ? null : await this.nasGate()
+    if (denied) return denied
+    const subs = await this.ensureSubsystems()
+    return subs.lanScanner.deepStatus({ jobId: opts?.jobId })
+  }
+
+  async nasDeepCancel() {
+    const subs = await this.ensureSubsystems()
+    return subs.lanScanner.deepCancel()
+  }
+
+  async nasScanCancel() {
+    const subs = await this.ensureSubsystems()
+    return subs.lanScanner.cancel()
+  }
+
+  async nasWake(opts = {}, peer = {}) {
+    const denied = peer?.local ? null : await this.nasGate()
+    if (denied) return denied
+    const subs = await this.ensureSubsystems()
+    const res = await subs.lanScannerMod.wakeOnLan({ mac: opts?.mac, subnetId: opts?.subnetId })
+    this.nasAudit('wol', { mac: String(opts?.mac || ''), ok: res.ok }, peer)
+    return res
+  }
+
+  /**
+   * NAS file access (P2). Remote peers pass the LAN access switch; a request carrying a password must have arrived
+   * over the session's encrypted P2P data channel (`peer.via === 'dc'`), never through a signaling hub. The NAS must
+   * be on one of this machine's own scan subnets.
+   */
+  async nasFileGate(opts = {}, peer = {}) {
+    if (!peer?.local) {
+      const denied = await this.nasGate()
+      if (denied) return denied
+      if (opts?.password && peer?.via !== 'dc') {
+        return {
+          ok: false,
+          code: 'NAS_SECURE_CHANNEL_REQUIRED',
+          error: 'NAS 密码只能通过点对点直连发送，请先与该设备建立远程会话',
+        }
+      }
+    }
+    const subs = await this.ensureSubsystems()
+    const ip = String(opts?.ip || '')
+    if (!subs.lanScannerMod.isHostInSubnets(ip, subs.lanScanner.subnets())) {
+      return { ok: false, code: 'NAS_TARGET_NOT_LAN', error: '只能访问被控端所在局域网里的 NAS' }
+    }
+    return null
+  }
+
+  nasCreds(opts = {}) {
+    return {
+      ip: String(opts?.ip || ''),
+      share: String(opts?.share || ''),
+      username: String(opts?.username || ''),
+      password: String(opts?.password || ''),
+    }
+  }
+
+  async nasListShares(opts = {}, peer = {}) {
+    const denied = await this.nasFileGate(opts, peer)
+    if (denied) return denied
+    const subs = await this.ensureSubsystems()
+    const res = await subs.nasMounts.listShares(this.nasCreds(opts))
+    this.nasAudit('shares', { target: String(opts?.ip || ''), user: String(opts?.username || ''), ok: res.ok, code: res.code || '' }, peer)
+    return res
+  }
+
+  async nasMount(opts = {}, peer = {}) {
+    const denied = await this.nasFileGate(opts, peer)
+    if (denied) return denied
+    const subs = await this.ensureSubsystems()
+    const res = await subs.nasMounts.mount(this.nasCreds(opts), { clientId: peer?.local ? '' : String(peer?.clientId || '') })
+    if (res.ok && peer?.local) subs.nasMounts.markLocal(res.mountId)
+    this.nasAudit(
+      'mount',
+      { target: String(opts?.ip || ''), share: String(opts?.share || ''), user: String(opts?.username || ''), ok: res.ok, code: res.code || '' },
+      peer
+    )
+    return res
+  }
+
+  async nasUnmount(opts = {}, peer = {}) {
+    const denied = peer?.local ? null : await this.nasGate()
+    if (denied) return denied
+    const subs = await this.ensureSubsystems()
+    const res = await subs.nasMounts.unmount({ mountId: opts?.mountId })
+    this.nasAudit('unmount', { target: res.ip || '', share: res.share || '', ok: res.ok }, peer)
+    return res
+  }
+
+  async nasMounts(_opts = {}, peer = {}) {
+    const denied = peer?.local ? null : await this.nasGate()
+    if (denied) return denied
+    const subs = await this.ensureSubsystems()
+    return subs.nasMounts.mounts()
+  }
+
+  /** Unmounts every share, or only those a peer mounted (its session ended) when no one else uses them. */
+  async nasUnmountAll({ reason = '', clientId = '' } = {}) {
+    if (!this.subsystemsPromise) return { ok: true, results: [] }
+    const subs = await this.subsystemsPromise.catch(() => null)
+    if (!subs?.nasMounts) return { ok: true, results: [] }
+    const res = await subs.nasMounts.unmountAll(clientId ? { clientId } : {})
+    if (res.results.length) this.nasAudit('unmount-all', { reason, count: res.results.length }, clientId ? { clientId } : { local: true })
+    return res
+  }
+
+  /** On start: unmount shares a crashed run left behind. */
+  async nasCleanupLeftovers() {
+    const subs = await this.ensureSubsystems()
+    return subs.nasMounts.cleanupLeftovers()
+  }
+
+  /**
+   * Destination policy for remote port tunnels: loopback is always allowed (the existing port mapping); a private
+   * LAN or mesh address needs the LAN access switch; public addresses are refused (no open proxy through a host).
+   */
+  async checkPortTarget(host) {
+    const raw = String(host || '127.0.0.1').trim().replace(/^\[|\]$/g, '')
+    let ip = raw
+    if (!net.isIP(raw)) {
+      try {
+        ip = (await dns.promises.lookup(raw)).address
+      } catch {
+        return { ok: false, code: 'PORT_TARGET_UNRESOLVED', error: `被控端无法解析地址 ${raw}` }
+      }
+    }
+    const subs = await this.ensureSubsystems()
+    const kind = subs.lanScannerMod.classifyTargetIp(ip)
+    if (kind === 'loopback') return { ok: true }
+    if (kind === 'public') {
+      return { ok: false, code: 'PORT_TARGET_PUBLIC', error: '端口映射只能连到被控端本机或它所在的局域网' }
+    }
+    if (!(await this.nasLanAccessEnabled())) {
+      return {
+        ok: false,
+        code: 'NAS_LAN_ACCESS_DISABLED',
+        error: '映射到局域网其他设备需要被控端开启「允许远程访问局域网」（设置 → 安全）',
+      }
+    }
+    return { ok: true, ip, lan: true }
+  }
+
+  async openRemotePortConnection(connId, host, port, opts = {}) {
+    const target = await this.checkPortTarget(host)
+    if (!target.ok) return target
+    if (target.lan) this.nasAudit('tunnel', { target: String(host || ''), port: Number(port) || 0 }, opts?.peer || {})
+    if (opts?.e2eSessionId) {
+      // A bound session asked for an encrypted tunnel: it gets one or nothing (no plaintext WS, no JSON fallback).
+      const cipher = opts.tunnelWsUrl
+        ? await this.portTunnelCipher('host', opts.e2eSessionId, opts.tunnelId, opts?.peer?.clientId)
+        : null
+      if (!cipher) return { ok: false, code: 'E2E_REQUIRED', error: '无法为加密会话建立端口隧道' }
+      return this.openRemotePortSocket(connId, host, port, { ...opts, cipher })
+    }
+    return this.openRemotePortSocket(connId, host, port, opts)
+  }
+
+  openRemotePortSocket(connId, host, port, opts = {}) {
     if (this.isSelfLoopPort(host, port, opts?.signalUrl)) {
       return Promise.resolve({
         ok: false,
@@ -1050,6 +1597,11 @@ class HostAgent {
         sock.setNoDelay?.(true)
 
         const attachLegacy = (fallbackReason) => {
+          if (opts?.cipher) {
+            sock.destroy()
+            resolve({ ok: false, code: 'E2E_REQUIRED', error: `加密端口隧道建立失败（${fallbackReason || 'no_ws'}）` })
+            return
+          }
           this.remoteSockets.set(connId, { sock, ws: null, mode: 'json' })
           sock.on('data', (buf) => this.onPortData(connId, buf.toString('base64')))
           sock.on('close', () => {
@@ -1072,7 +1624,7 @@ class HostAgent {
           return
         }
 
-        const ws = new WebSocket(opts.tunnelWsUrl, { perMessageDeflate: false })
+        const ws = openAuthWebSocket(opts.tunnelWsUrl, { perMessageDeflate: false })
         let wsSettled = false
         const wsTimer = setTimeout(() => {
           if (wsSettled) return
@@ -1096,9 +1648,9 @@ class HostAgent {
           sock.on('close', () => {
             this.remoteSockets.delete(connId)
           })
-          this.wireBinaryTunnelPipe(sock, ws)
+          this.wireBinaryTunnelPipe(sock, ws, null, opts?.cipher || null)
           sock.resume()
-          resolve({ ok: true, mode: 'binary' })
+          resolve(opts?.cipher ? { ok: true, mode: 'binary', e2e: 1 } : { ok: true, mode: 'binary' })
         })
 
         ws.once('error', (wsErr) => {
@@ -1176,7 +1728,22 @@ class HostAgent {
         decryptSecret: subs.configStore.decryptSecret,
       })
       const ws = subs.peerTrust.getWorkspaceState()
-      subs.localLanHost = new subs.localLanMod.LocalLanHost({
+      // P7: receivers (browser page, TV) pair with device keys into this device's trust store.
+      const receiverTrust = subs.localLanMod.createReceiverTrustDeps({
+        peerTrust: subs.peerTrust,
+        getDeviceIdentity: () => id,
+        encryptSecret: subs.configStore.encryptSecret,
+        decryptSecret: subs.configStore.decryptSecret,
+        hostName: () => subs.configStore.loadConfig().deviceName || os.hostname(),
+        audit: (event, detail) => this.securityAudit(event, detail),
+        onChanged: (info) => {
+          try {
+            this.onLanPairCompleted({ kind: 'second-screen-receiver', ...info })
+          } catch {}
+        },
+      })
+      this.receiverControlMod = await import('../shared/receiverControl.mjs')
+      subs.localLanHost = this.localLanHostRef = new subs.localLanMod.LocalLanHost({
         deviceName: cfg.deviceName || os.hostname(),
         osName: process.platform === 'darwin' ? 'macos' : process.platform === 'win32' ? 'windows' : 'linux',
         publicKeyHex: id.publicKeyHex,
@@ -1187,9 +1754,483 @@ class HostAgent {
         peerTrust: subs.peerTrust,
         configStore: subs.configStore,
         onPairingCompleted: (info) => this.onLanPairCompleted(info),
+        receiverTrust,
+        // Compatibility switch for pre-P7 receivers (default on in P7, removed in P8).
+        legacySecondScreen: () => subs.configStore.loadConfig().legacySecondScreen !== false,
+        // D4b TV remote (/tv-remote-ws): a paired TV asks to control this computer; decided here from its
+        // controlGrant, no prompt.
+        tvRemote: {
+          request: (req) => this.tvControlRequest(req),
+          ended: (sid, reason) => {
+            void this.tvControlEnd(sid, reason).catch(() => {})
+          },
+        },
       })
     }
     return subs.localLanHost
+  }
+
+  /** P7: paired receivers (trust records) and the ones connected right now, for the second-screen page. */
+  async lanSecondScreenReceivers() {
+    const subs = await this.ensureSubsystems()
+    const host = await this.ensureLocalLanHost()
+    return {
+      ok: true,
+      paired: subs.peerTrust.listTrustedPeers().filter((p) => p.alg === 'p256'),
+      connected: host.listSecondScreenReceivers(),
+      legacySecondScreen: host.isLegacySecondScreenAllowed(),
+      hostKeyFingerprint: host.receiverKeyFingerprint(),
+    }
+  }
+
+  /** P7: TVs on the LAN that answer a search (UDP 9448), with whether they are paired / connected to this computer. */
+  async lanSearchTvs() {
+    const host = await this.ensureLocalLanHost()
+    const { searchTvs } = await import('../runtime/subsystems/tvDiscovery.mjs')
+    if (!host.receiverTrust) return { ok: false, error: 'RECEIVER_TRUST_UNAVAILABLE', tvs: [] }
+    try {
+      const tvs = await searchTvs({ myFp: host.receiverKeyFingerprint() })
+      return { ok: true, tvs }
+    } catch (err) {
+      return { ok: false, error: String(err?.message || err), tvs: [] }
+    }
+  }
+
+  /** P7: asks a TV to connect here; it still has to show the code and be approved on this computer. */
+  async lanInviteTv(address) {
+    const host = await this.ensureLocalLanHost()
+    const { inviteTv, pickLanIpFor } = await import('../runtime/subsystems/tvDiscovery.mjs')
+    if (!host.receiverTrust) return { ok: false, reason: 'receiver-trust-unavailable' }
+    const ip = pickLanIpFor(address)
+    if (!ip || !host.port) return { ok: false, reason: 'no-lan-address' }
+    const res = await inviteTv({
+      address,
+      wsBase: `ws://${ip}:${host.port}`,
+      hostFp: host.receiverKeyFingerprint(),
+      hostName: host.deviceName || os.hostname(),
+    })
+    this.securityAudit('second-screen-tv-invite', { address, ok: res.ok, reason: res.reason || '' })
+    return res
+  }
+
+  async lanSetLegacySecondScreen(enabled) {
+    const subs = await this.ensureSubsystems()
+    const val = Boolean(enabled)
+    subs.configStore.saveConfig({ legacySecondScreen: val })
+    this.securityAudit('second-screen-legacy-switch', { enabled: val })
+    return this.lanSecondScreenReceivers()
+  }
+
+  // ---- D4b: a paired TV controls this computer's main screen ----
+
+  tvControlInfo() {
+    const tc = this.tvControl
+    if (!tc) return { active: false }
+    return {
+      active: true,
+      sid: tc.sid,
+      name: tc.name,
+      fingerprint: tc.fingerprint,
+      mode: tc.mode,
+      receiverIp: tc.receiverIp,
+      startedAt: tc.startedAt,
+    }
+  }
+
+  emitTvControlChanged() {
+    try {
+      this.onTvControlChanged(this.tvControlInfo())
+    } catch {}
+  }
+
+  /** Main display (CGDirectDisplayID on macOS) and an output size fitted to 1080 lines. */
+  /** The displays the TV may switch between: primary first, then the rest in system order. */
+  tvControlDisplays() {
+    try {
+      const { screen } = require('electron')
+      const primary = screen.getPrimaryDisplay()
+      const all = screen.getAllDisplays()
+      return [primary, ...all.filter((d) => d.id !== primary.id)]
+    } catch {
+      return []
+    }
+  }
+
+  /**
+   * Stream size for one display. TVs are 4K panels: up to 2160 lines of the display's real pixels ('auto' / '4k'), or
+   * 1080 lines ('1080p'). An unknown id means the primary display.
+   */
+  tvControlDisplay(displayId = null, quality = 'auto') {
+    const list = this.tvControlDisplays()
+    const display = list.find((d) => d.id === displayId) || list[0] || null
+    const bw = Math.max(1, Number(display?.size?.width || display?.bounds?.width || 1920))
+    const bh = Math.max(1, Number(display?.size?.height || display?.bounds?.height || 1080))
+    const cap = quality === '1080p' ? 1080 : 2160
+    const height = Math.min(cap, Math.round(bh * Number(display?.scaleFactor || 1)) || 1080)
+    const width = Math.round((height * bw) / bh / 2) * 2
+    const index = Math.max(0, list.indexOf(display))
+    return { displayId: Number(display?.id || 0), width, height, index, count: Math.max(1, list.length), name: String(display?.label || '') }
+  }
+
+  /** Native stream options for the current TV control state. */
+  tvControlStreamOptions(tc) {
+    return {
+      streamId: tc.streamId,
+      displayId: tc.displayId,
+      width: tc.width,
+      height: tc.height,
+      fps: tc.fps,
+      // HEVC keeps 4K text sharp at a LAN-friendly rate; the cross-network leg will lower this.
+      bitrate: tc.height > 1080 ? (tc.fps > 30 ? 30_000_000 : 20_000_000) : 12_000_000,
+      codec: 'hevc',
+      captureAudio: false,
+      showsCursor: tc.mode === 'view',
+      lanHostStream: 'tv-remote',
+      directToken: tc.sid,
+    }
+  }
+
+  async tvControlRequest({ sid = '', publicKeyHex = '', name = '', runtime = '', receiverIp = '', mode = 'control', via = 'lan' } = {}) {
+    const subs = await this.ensureSubsystems()
+    const rc = this.receiverControlMod || (this.receiverControlMod = await import('../shared/receiverControl.mjs'))
+    const cfg = subs.configStore.loadConfig()
+    const rec = subs.peerTrust.getTrustedPeer(publicKeyHex)
+    const fingerprint = rec?.fingerprint || ''
+    const refuse = (reason) => {
+      this.securityAudit('tv-control-refused', { fingerprint, reason, receiverIp })
+      return { ok: false, reason }
+    }
+    if (process.platform !== 'darwin') return refuse('unsupported-platform')
+    if (cfg.allowTvControl === false) return refuse('disabled')
+    if (!rec || rec.alg !== 'p256' || rec.runtime !== 'tv' || runtime !== 'tv') return refuse('not-a-tv')
+    if (!rec.controlGrant) return refuse('not-allowed')
+    const effective = rc.minControlMode(mode, rec.controlGrant.mode)
+    if (!effective) return refuse('not-allowed')
+    if (this.tvControl) {
+      if (this.tvControl.publicKeyHex !== rec.publicKeyHex) return refuse('busy')
+      await this.tvControlEnd(this.tvControl.sid, 'replaced', { lock: false })
+    }
+    const host = this.localLanHostRef
+    if (!host || !sid) return refuse('no-lan-host')
+    const { displayId, width, height } = this.tvControlDisplay(null, 'auto')
+    const streamId = `tvr_${Date.now().toString(36)}`
+    const tc = {
+      sid,
+      via,
+      streamId,
+      publicKeyHex: rec.publicKeyHex,
+      name: String(name || rec.name || 'TV'),
+      fingerprint,
+      mode: effective,
+      receiverIp: String(receiverIp || ''),
+      displayId,
+      startedAt: Date.now(),
+      state: rc.createControlInputState(),
+      queue: Promise.resolve(),
+      rate: { windowStart: 0, count: 0, dropped: 0 },
+      untrustedNotified: false,
+      width,
+      height,
+      fps: 60,
+      quality: 'auto',
+      swapCtrlCmd: true,
+      reconfiguring: Promise.resolve(),
+    }
+    this.tvControl = tc
+    const res = await this.startNativeMediaStream(this.tvControlStreamOptions(tc)).catch((err) => ({
+      ok: false,
+      error: String(err?.message || err),
+    }))
+    if (this.tvControl !== tc) return { ok: false, reason: 'ended' }
+    if (!res?.ok) {
+      this.tvControl = null
+      void this.stopNativeMediaStream(streamId).catch(() => {})
+      return refuse('stream-failed')
+    }
+    this.securityAudit('tv-control-started', { fingerprint, mode: effective, receiverIp: tc.receiverIp, displayId, via })
+    this.emitTvControlChanged()
+    // The hub sends granted when this returns; the toolbar info follows it.
+    setTimeout(() => this.tvControlSendInfo(tc), 300).unref?.()
+    return { ok: true, mode: effective, width, height, fps: 60 }
+  }
+
+  /** Control input the hub forwarded from the bound TV (already sanitized there; translated here). */
+  tvControlInput(streamId, msg) {
+    const tc = this.tvControl
+    const rc = this.receiverControlMod
+    if (!tc || !rc || tc.streamId !== streamId || String(msg?.sid || '') !== tc.sid || tc.mode !== 'control') return
+    const now = Date.now()
+    if (now - tc.rate.windowStart >= 1000) {
+      if (tc.rate.dropped) this.securityAudit('tv-control-input-dropped', { fingerprint: tc.fingerprint, reason: 'rate', count: tc.rate.dropped })
+      tc.rate = { windowStart: now, count: 0, dropped: 0 }
+    }
+    if (++tc.rate.count > 240) {
+      tc.rate.dropped++
+      return
+    }
+    const cmds = rc.translateControlEvents(msg.ev, tc.state, { displayId: tc.displayId, swapCtrlCmd: tc.swapCtrlCmd })
+    if (!cmds.length) return
+    tc.queue = tc.queue.then(async () => {
+      for (const cmd of cmds) {
+        if (this.tvControl !== tc) return
+        const r = await this.sendHelperCommand(cmd).catch(() => null)
+        if (r && r.trusted === false && !tc.untrustedNotified) {
+          tc.untrustedNotified = true
+          this.securityAudit('tv-control-input-blocked', { fingerprint: tc.fingerprint, reason: 'accessibility' })
+          this.onMediaPacket({
+            streamId,
+            packetType: 5,
+            codecId: 0,
+            timestampMs: Date.now(),
+            status: { ok: true, event: 'accessibility_untrusted' },
+          })
+        }
+      }
+    })
+  }
+
+  // ---- TV toolbar ----
+
+  tvControlFor(streamId, msg) {
+    const tc = this.tvControl
+    if (!tc || tc.streamId !== streamId || String(msg?.sid || '') !== tc.sid) return null
+    return tc
+  }
+
+  /** The toolbar's view of the session (sizes, codec, display), sent to the TV through the hub. */
+  tvControlSendInfo(tc) {
+    if (this.tvControl !== tc) return
+    const entry = this.mediaStreams.get(tc.streamId)
+    const ws = entry?.directWs
+    if (!ws || ws.readyState !== 1) return
+    const d = this.tvControlDisplay(tc.displayId, tc.quality)
+    try {
+      ws.send(
+        JSON.stringify({
+          type: 'tv_remote:info',
+          width: tc.width,
+          height: tc.height,
+          fps: tc.fps,
+          codec: 'hevc',
+          bitrateKbps: Math.round(this.tvControlStreamOptions(tc).bitrate / 1000),
+          quality: tc.quality,
+          displayIndex: d.index,
+          displayCount: d.count,
+          displayName: d.name,
+          swapCtrlCmd: tc.swapCtrlCmd,
+        })
+      )
+    } catch {}
+  }
+
+  /** A named shortcut from the TV toolbar (the hub checked the name; the table here is the only source of keys). */
+  tvControlHotkey(streamId, msg) {
+    const tc = this.tvControlFor(streamId, msg)
+    const rc = this.receiverControlMod
+    if (!tc || !rc || tc.mode !== 'control') return
+    const cmds = rc.hotkeyCommands(String(msg.name || ''))
+    if (!cmds.length) return
+    tc.queue = tc.queue.then(async () => {
+      for (const cmd of cmds) {
+        if (this.tvControl !== tc) return
+        await this.sendHelperCommand(cmd).catch(() => null)
+      }
+    })
+  }
+
+  tvControlLockNow(streamId, msg) {
+    const tc = this.tvControlFor(streamId, msg)
+    if (!tc || tc.mode !== 'control') return
+    this.securityAudit('tv-control-lock', { fingerprint: tc.fingerprint })
+    void this.lockScreen().catch(() => {})
+  }
+
+  /** Quality, frame rate, display or Ctrl→⌘ from the toolbar. A new size or display restarts the stream. */
+  tvControlConfigure(streamId, msg) {
+    const tc = this.tvControlFor(streamId, msg)
+    const rc = this.receiverControlMod
+    if (!tc || !rc) return
+    const cfg = rc.sanitizeTvConfigure(msg)
+    if (!cfg) return
+    tc.reconfiguring = tc.reconfiguring.then(async () => {
+      if (this.tvControl !== tc) return
+      if (typeof cfg.swapCtrlCmd === 'boolean' && cfg.swapCtrlCmd !== tc.swapCtrlCmd) {
+        // Lift what is held under the old mapping first.
+        for (const cmd of rc.releaseAllCommands(tc.state, { displayId: tc.displayId })) {
+          await this.sendHelperCommand(cmd).catch(() => null)
+        }
+        tc.swapCtrlCmd = cfg.swapCtrlCmd
+      }
+      let displayId = tc.displayId
+      if (cfg.display !== undefined) {
+        const list = this.tvControlDisplays()
+        if (list.length > 1) {
+          const cur = Math.max(0, list.findIndex((d) => d.id === tc.displayId))
+          const idx = cfg.display === 'next' ? (cur + 1) % list.length : Math.min(cfg.display, list.length - 1)
+          displayId = Number(list[idx].id)
+        }
+      }
+      const quality = cfg.quality || tc.quality
+      const fps = cfg.fps || tc.fps
+      const next = this.tvControlDisplay(displayId, quality)
+      const restart = next.displayId !== tc.displayId || next.width !== tc.width || next.height !== tc.height || fps !== tc.fps
+      tc.quality = quality
+      if (restart) await this.tvControlRestartStream(tc, { displayId: next.displayId, width: next.width, height: next.height, fps })
+      this.tvControlSendInfo(tc)
+    }).catch(() => {})
+  }
+
+  /** New native stream for the same TV session; the old one is stopped first so its exit does not end control. */
+  async tvControlRestartStream(tc, { displayId, width, height, fps }) {
+    const rc = this.receiverControlMod
+    if (rc) {
+      for (const cmd of rc.releaseAllCommands(tc.state, { displayId: tc.displayId })) {
+        await this.sendHelperCommand(cmd).catch(() => null)
+      }
+    }
+    const oldStreamId = tc.streamId
+    tc.streamId = `tvr_${Date.now().toString(36)}`
+    await this.stopNativeMediaStream(oldStreamId).catch(() => {})
+    if (this.tvControl !== tc) return
+    Object.assign(tc, { displayId, width, height, fps })
+    const res = await this.startNativeMediaStream(this.tvControlStreamOptions(tc)).catch((err) => ({
+      ok: false,
+      error: String(err?.message || err),
+    }))
+    if (this.tvControl !== tc) return
+    if (!res?.ok) {
+      await this.tvControlEnd(tc.sid, 'stream-ended', { lock: false })
+      return
+    }
+    try {
+      this.localLanHostRef?.updateTvRemoteSession(tc.sid, { width, height, fps })
+    } catch {}
+    this.securityAudit('tv-control-reconfigured', { fingerprint: tc.fingerprint, displayId, width, height, fps })
+    this.emitTvControlChanged()
+  }
+
+  /**
+   * Ends TV control: lifts pressed keys and buttons, stops the stream, drops the hub session and, unless the user at
+   * this computer ended it (or turned it off), locks the screen.
+   */
+  async tvControlEnd(sid = '', reason = 'host-ended', { lock } = {}) {
+    const tc = this.tvControl
+    if (!tc || (sid && tc.sid !== sid)) return { ok: true, ended: false }
+    this.tvControl = null
+    const rc = this.receiverControlMod
+    if (rc) {
+      for (const cmd of rc.releaseAllCommands(tc.state, { displayId: tc.displayId })) {
+        await this.sendHelperCommand(cmd).catch(() => null)
+      }
+    }
+    try {
+      this.localLanHostRef?.endTvRemoteSession(tc.sid, reason)
+    } catch {}
+    await this.stopNativeMediaStream(tc.streamId).catch(() => {})
+    this.securityAudit('tv-control-ended', {
+      fingerprint: tc.fingerprint,
+      reason: String(reason || '').slice(0, 40),
+      durationMs: Date.now() - tc.startedAt,
+    })
+    let cfg = null
+    try {
+      cfg = (await this.ensureSubsystems()).configStore.loadConfig()
+    } catch {}
+    const shouldLock = lock ?? (reason !== 'local-user' && cfg?.tvControlLockAfter !== false)
+    if (shouldLock && tc.mode === 'control') {
+      await this.lockScreen().catch(() => {})
+    }
+    this.emitTvControlChanged()
+    return { ok: true, ended: true }
+  }
+
+  async tvControlState() {
+    const subs = await this.ensureSubsystems()
+    const cfg = subs.configStore.loadConfig()
+    return {
+      ok: true,
+      ...this.tvControlInfo(),
+      allowTvControl: cfg.allowTvControl !== false,
+      lockAfter: cfg.tvControlLockAfter !== false,
+    }
+  }
+
+  /** The user at this computer stops TV control (banner 断开). No lock: they are here. */
+  async tvControlStop() {
+    if (this.tvControl) await this.tvControlEnd(this.tvControl.sid, 'local-user', { lock: false })
+    return this.tvControlState()
+  }
+
+  /** Switch the running TV control between control and view only. */
+  async tvControlSetMode(mode) {
+    const tc = this.tvControl
+    const rc = this.receiverControlMod
+    const m = rc?.normalizeControlMode(mode)
+    if (!tc || !m) return this.tvControlState()
+    if (m === 'view') {
+      for (const cmd of rc.releaseAllCommands(tc.state, { displayId: tc.displayId })) {
+        await this.sendHelperCommand(cmd).catch(() => null)
+      }
+    } else {
+      const rec = (await this.ensureSubsystems()).peerTrust.getTrustedPeer(tc.publicKeyHex)
+      if (rec?.controlGrant?.mode !== 'control') return this.tvControlState()
+    }
+    tc.mode = m
+    this.localLanHostRef?.setTvRemoteMode(tc.sid, m)
+    this.securityAudit('tv-control-mode', { fingerprint: tc.fingerprint, mode: m })
+    this.emitTvControlChanged()
+    return this.tvControlState()
+  }
+
+  /** Global switches: allow paired TVs to control this computer; lock the screen after a TV disconnects. */
+  async tvControlSetConfig({ allowTvControl, lockAfter } = {}) {
+    const subs = await this.ensureSubsystems()
+    const patch = {}
+    if (typeof allowTvControl === 'boolean') patch.allowTvControl = allowTvControl
+    if (typeof lockAfter === 'boolean') patch.tvControlLockAfter = lockAfter
+    if (Object.keys(patch).length) {
+      subs.configStore.saveConfig(patch)
+      this.securityAudit('tv-control-config', patch)
+    }
+    if (patch.allowTvControl === false && this.tvControl) {
+      await this.tvControlEnd(this.tvControl.sid, 'disabled', { lock: false })
+    }
+    return this.tvControlState()
+  }
+
+  /** Per-TV grant: allow ('control' | 'view') or stop (null) one paired TV from controlling this computer. */
+  async lanSetReceiverControl(publicKeyHex, mode) {
+    const subs = await this.ensureSubsystems()
+    const grant = mode === 'control' || mode === 'view' ? { mode, source: 'host' } : null
+    const rec = subs.peerTrust.setReceiverControlGrant(publicKeyHex, grant)
+    if (!rec) return { ok: false, error: 'NOT_A_PAIRED_TV' }
+    this.securityAudit('tv-control-grant', { fingerprint: rec.fingerprint, mode: grant ? grant.mode : 'none' })
+    const tc = this.tvControl
+    if (tc && tc.publicKeyHex === rec.publicKeyHex) {
+      if (!grant) await this.tvControlEnd(tc.sid, 'revoked', { lock: false })
+      else if (grant.mode === 'view' && tc.mode === 'control') await this.tvControlSetMode('view')
+    }
+    return { ok: true, peer: rec, peers: subs.peerTrust.listTrustedPeers() }
+  }
+
+  /** Attaches the main window's app as the LAN hub's self peer (D1b). */
+  async lanSelfAttach({ deliver, onClosed }) {
+    const host = await this.ensureLocalLanHost()
+    if (host.externalServerDetected) {
+      return { ok: false, error: 'LAN_HUB_EXTERNAL', externalServerDetected: true, port: host.port }
+    }
+    return host.attachSelfPeer({ deliver, onClosed })
+  }
+
+  /** Synchronous on purpose: awaiting here could reorder offer / ICE messages. */
+  lanSelfSend(attachId, msg) {
+    const host = this.localLanHostRef
+    return host ? host.selfSend(attachId, msg) : false
+  }
+
+  lanSelfDetach(attachId, reason) {
+    const host = this.localLanHostRef
+    return host ? host.detachSelfPeer(attachId, reason) : false
   }
 
   async startLocalLanHost(opts = {}) {
@@ -1415,6 +2456,23 @@ class HostAgent {
     }
   }
 
+  /**
+   * A sleeping display captures as black, and with still-frame skipping the engine then sends almost nothing, so the
+   * controller waits for a first frame that never shows the desktop. Before a capture starts, declare user activity
+   * (macOS caffeinate -u), which turns the display on the way local input would; a locked Mac shows its lock screen.
+   * Once it is on, the changed picture produces frames by itself, so this does not wait.
+   */
+  wakeDisplayForCapture() {
+    if (process.platform !== 'darwin') return
+    try {
+      const p = spawn('/usr/bin/caffeinate', ['-u', '-t', '5'], { detached: true, stdio: 'ignore' })
+      p.on('error', () => {})
+      p.unref()
+    } catch {
+      // best effort
+    }
+  }
+
   getMediaEnginePath() {
     if (process.platform === 'win32') {
       return path.join(this.appRoot, 'native', 'bin', 'easyremote-win-engine.exe')
@@ -1487,7 +2545,11 @@ class HostAgent {
     quality = 0.72,
     directWsUrl = '',
     directToken = '',
+    // P7: this device's own LAN hub: attach the host stream in-process (no loopback socket, no hostKey).
+    lanHostStream = false,
     directMediaWsUrl = '',
+    e2eSessionId = '',
+    e2eTunnelId = '',
   } = {}) {
     if (process.platform !== 'darwin' && process.platform !== 'win32') {
       return { ok: false, error: 'native_media_engine_unsupported_platform' }
@@ -1499,6 +2561,7 @@ class HostAgent {
 
     const gen = (this.mediaStreamGen.get(streamId) || 0) + 1
     this.mediaStreamGen.set(streamId, gen)
+    if (!audioOnly) this.wakeDisplayForCapture()
 
     const siblingStops = [this.stopNativeMediaStream(streamId, { bumpGen: false })]
     if (streamId === 'main-remote') {
@@ -1557,9 +2620,23 @@ class HostAgent {
       }
     }
 
+    // Y1 L3 (networking.md D7): on a bound session every frame on the WS tunnel is an AES-GCM record keyed from the
+    // session key, so the relay forwards bytes it cannot read or alter. A request for it that cannot be honoured
+    // fails rather than falling back to plaintext.
+    if (directMediaWsUrl && e2eTunnelId) {
+      const subs = await this.ensureSubsystems()
+      const K = subs.e2eSessions.sessionKey('host', e2eSessionId)
+      if (!K) {
+        this.securityAudit('tunnel_unbound', { role: 'host', sessionId: e2eSessionId, tunnelId: e2eTunnelId })
+        directMediaWsUrl = ''
+      } else {
+        entry.tunnelSealer = subs.tunnelCrypto.createTunnelCipher(K, String(e2eTunnelId), 'host').sealer
+      }
+    }
+
     if (directMediaWsUrl) {
       try {
-        const mws = new WebSocket(directMediaWsUrl, { perMessageDeflate: false })
+        const mws = openAuthWebSocket(directMediaWsUrl, { perMessageDeflate: false })
         mws.binaryType = 'nodebuffer'
         entry.directMediaWs = mws
         mws.on('open', () => {
@@ -1581,23 +2658,46 @@ class HostAgent {
       }
     }
 
-    if (directWsUrl) {
+    if (directWsUrl || (lanHostStream && directToken)) {
       try {
-        const dws = new WebSocket(directWsUrl)
+        // lanHostStream: true / 'second-screen' = this device's second-screen hub; 'tv-remote' = its TV remote hub.
+        const dws =
+          lanHostStream === 'tv-remote'
+            ? this.localLanHostRef?.attachTvRemoteHostStream(String(directToken))
+            : lanHostStream
+              ? this.localLanHostRef?.attachLocalSecondScreenHostStream(String(directToken))
+              : openAuthWebSocket(directWsUrl)
+        if (!dws) throw new Error('session not found on the LAN hub')
         dws.binaryType = 'nodebuffer'
         entry.directWs = dws
         this.secondScreenSockets.set(streamId, entry)
         dws.on('open', () => {
           dws._socket?.setNoDelay?.(true)
         })
+        const rcMod = this.receiverControlMod || (await import('../shared/receiverControl.mjs').catch(() => null))
         dws.on('message', (raw) => {
           try {
             const msg = JSON.parse(raw.toString())
-            if (msg.type === 'second_screen:input' && msg.payload) {
+            if (msg.type === 'tv_remote:input') {
+              this.tvControlInput(streamId, msg)
+            } else if (msg.type === 'tv_remote:request_keyframe') {
+              if (this.tvControl?.streamId === streamId) this.requestNativeKeyframe(streamId)
+            } else if (msg.type === 'tv_remote:hotkey') {
+              this.tvControlHotkey(streamId, msg)
+            } else if (msg.type === 'tv_remote:configure') {
+              this.tvControlConfigure(streamId, msg)
+            } else if (msg.type === 'tv_remote:lock') {
+              this.tvControlLockNow(streamId, msg)
+            } else if (msg.type === 'second_screen:input' && msg.payload) {
+              // The hub filters by receiver class; this second allowlist keeps anything else away from the helper.
+              // A TV control stream takes only control_input.
+              if (this.tvControl?.streamId === streamId) return
+              const payload = rcMod?.sanitizeSecondScreenInput(msg.payload, { allowKeyboard: true })
+              if (!payload) return
               const targetDid = Number(msg.virtualDisplayId || entry.displayId || 0)
               Promise.resolve(
                 this.sendHelperCommand({
-                  ...msg.payload,
+                  ...payload,
                   displayId: targetDid,
                 })
               )
@@ -1711,7 +2811,12 @@ class HostAgent {
             hdr[0] = packetType
             hdr[1] = codecId
             hdr.writeUInt32BE(timestampMs >>> 0, 2)
-            entry.directMediaWs.send(Buffer.concat([hdr, payload]), { binary: true }, requestKeyframeAfterDrain)
+            const frame = Buffer.concat([hdr, payload])
+            entry.directMediaWs.send(
+              entry.tunnelSealer ? entry.tunnelSealer.seal(1, frame) : frame,
+              { binary: true },
+              requestKeyframeAfterDrain
+            )
             entry.framesSent += 1
           }
         } else if (entry.directWs && entry.directWs.readyState === WebSocket.OPEN) {
@@ -1792,6 +2897,9 @@ class HostAgent {
       }
       if (this.secondScreenSockets.get(streamId) === entry) this.secondScreenSockets.delete(streamId)
       if (this.mediaStreams.get(streamId) === entry) this.mediaStreams.delete(streamId)
+      if (!entry.stoppedByUser && this.tvControl?.streamId === streamId) {
+        void this.tvControlEnd(this.tvControl.sid, 'stream-ended').catch(() => {})
+      }
       if (!entry.stoppedByUser && !entry.emittedError) {
         this.onMediaPacket({
           streamId,
@@ -1809,7 +2917,7 @@ class HostAgent {
       }
     })
 
-    return { ok: true, streamId, displayId, codec, fps, width, height }
+    return { ok: true, streamId, displayId, codec, fps, width, height, ...(entry.tunnelSealer ? { e2e: 1 } : {}) }
   }
 
   requestNativeKeyframe(streamId) {
@@ -1833,9 +2941,32 @@ class HostAgent {
     return { ok: false, error: 'stream_not_active' }
   }
 
-  launchApp(appName) {
+  async launchApp(appName) {
     const clean = String(appName || '').trim()
-    if (!clean) return Promise.resolve({ ok: false, error: 'empty_app_name' })
+    if (!clean) return { ok: false, error: 'empty_app_name' }
+    if (process.platform !== 'win32') return this.spawnApp(clean)
+    // Windows' foreground lock keeps a window opened by a background process behind the current one, so the
+    // remote user would not see what they launched. Note the app windows before, find the one that appears
+    // after, and have the input helper (which can take the foreground) bring it to the front.
+    const before = await this.sendHelperCommand({ type: 'list_app_windows' })
+    const launched = await this.spawnApp(clean)
+    if (!launched.ok || !before?.ok || !Array.isArray(before.windows)) return launched
+    const known = new Set(before.windows.map(String))
+    const deadline = Date.now() + 8000
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 200))
+      const now = await this.sendHelperCommand({ type: 'list_app_windows' })
+      const fresh = Array.isArray(now?.windows) ? now.windows.map(String).find((h) => !known.has(h)) : null
+      if (fresh) {
+        const act = await this.sendHelperCommand({ type: 'activate_window', hwnd: fresh })
+        return { ...launched, activated: Boolean(act?.ok), window: fresh }
+      }
+    }
+    // No new window: the app reused one it already had (a browser tab, a single-instance app) or has none.
+    return { ...launched, activated: false }
+  }
+
+  spawnApp(clean) {
     return new Promise((resolve) => {
       let proc
       if (process.platform === 'darwin') {
@@ -2027,6 +3158,10 @@ class HostAgent {
       subs?.chrome?.dispose()
       subs?.pluginManager?.dispose()
       subs?.localLanHost?.dispose()
+      await Promise.race([
+        subs?.nasMounts?.unmountAll?.().catch(() => null),
+        new Promise((resolve) => setTimeout(resolve, 8000)),
+      ])
     }
     for (const id of this.localServers.keys()) this.stopLocalPortListener(id)
     for (const sock of this.remoteSockets.values()) sock.destroy()

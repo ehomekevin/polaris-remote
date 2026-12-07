@@ -7,6 +7,8 @@ interface PoolEntry {
   peers: RemotePeerSummary[]
   hostClientId?: string
   hostName?: string
+  /** The endpoint's descriptor of its own device (`registered.host` / `host:update`), when it is an endpoint. */
+  host?: RemotePeerSummary
   connected: boolean
   rttMs: number
   lastUsedAt: number
@@ -50,13 +52,20 @@ export class PeerTransportPool {
   private lowPowerMode = false
   private onPeerMessage: (msg: Record<string, any>, client: SignalingClient) => void
   private onPoolChange?: (entries: PeerPoolEntrySummary[]) => void
+  private refuseUrl?: (normalizedUrl: string) => boolean
 
   constructor(opts: {
     onPeerMessage: (msg: Record<string, any>, client: SignalingClient) => void
     onPoolChange?: (entries: PeerPoolEntrySummary[]) => void
+    /**
+     * URLs the pool must not dial. Pool links carry no credentials, so the user's authority hub (cloud /
+     * self-hosted) belongs here: it would refuse them with 4001 and the socket would keep reconnecting.
+     */
+    refuseUrl?: (normalizedUrl: string) => boolean
   }) {
     this.onPeerMessage = opts.onPeerMessage
     this.onPoolChange = opts.onPoolChange
+    this.refuseUrl = opts.refuseUrl
   }
 
   private emitPoolChange() {
@@ -86,6 +95,10 @@ export class PeerTransportPool {
       rttMs: e.rttMs,
       hostClientId: e.hostClientId,
       hostName: e.hostName,
+      hostStatus: e.host?.status as PeerPoolEntrySummary['hostStatus'],
+      hostControlledBy: e.host?.controlledBy || undefined,
+      hostControlledByClientId: e.host?.controlledByClientId || undefined,
+      hostControlledSince: Number(e.host?.controlledSince) > 0 ? Number(e.host?.controlledSince) : undefined,
       lastUsedAt: e.lastUsedAt,
     }))
   }
@@ -151,6 +164,19 @@ export class PeerTransportPool {
 
     entry.unsubMsg = client.onMessage((msg) => {
       entry.lastUsedAt = Date.now()
+      // A LAN endpoint describes only its own device: take it directly, no peer list needed.
+      if ((msg.type === 'registered' || msg.type === 'host:update') && msg.host?.clientId) {
+        entry.host = msg.host as RemotePeerSummary
+        entry.peers = [entry.host]
+        entry.hostClientId = entry.host.clientId
+        entry.hostName = entry.host.name
+        this.emitPoolChange()
+        if (msg.type === 'host:update') return
+      }
+      if (msg.type === 'peers:list' && entry.host) {
+        // Compat single-entry list from an endpoint: the descriptor above already covers it.
+        return
+      }
       if (msg.type === 'peers:list') {
         entry.peers = Array.isArray(msg.peers) ? msg.peers : []
         const host = this.pickBestPeer(entry)
@@ -188,6 +214,9 @@ export class PeerTransportPool {
     const normalized = normalizeDirectWsUrl(wsUrl)
     if (!normalized) {
       throw new Error('无效的直连地址')
+    }
+    if (this.refuseUrl?.(normalized)) {
+      throw new Error('该地址是本账号的云端信令，已由主信令通道连接，不再单独直连')
     }
     const entry = this.getOrCreateEntry(normalized)
     entry.lastUsedAt = Date.now()

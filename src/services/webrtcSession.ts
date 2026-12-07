@@ -1,8 +1,18 @@
 import { LiveStreamStats, TransportPath, VideoQuality } from '../types/remote'
 import { getDefaultStunIceServers } from '../../shared/endpoints.mjs'
-import { isAllowedCandidateLine } from '../../shared/iceCandidateFilter.mjs'
+import { isAllowedCandidateLine, isAllowedIceCandidate, scrubSdpCandidates } from '../../shared/iceCandidateFilter.mjs'
+import {
+  isLanSignalingUrl,
+  needsTurnCredentials,
+  resolveUdpPolicy,
+  selectMediaPath,
+  type DetectedUdpPolicy,
+  type MediaPathPlan,
+  type UdpPolicyOverride,
+} from '../../shared/pathSelector.mjs'
 import { computeSoftBweStep, createSoftBweState, type SoftBweState } from '../../shared/softBwe.mjs'
 import { SignalingClient } from './signalingClient'
+import { remoteFingerprintsFromStats } from '../../shared/sdpFingerprint.mjs'
 
 export { isAllowedCandidateLine }
 import {
@@ -42,50 +52,29 @@ export interface RelayFramePayload {
   seq: number
 }
 
-function isLanUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url)
-    const h = parsed.hostname
-    if (h === 'localhost' || h === '127.0.0.1' || h === '::1') return true
-    if (h.startsWith('192.168.') || h.startsWith('10.')) return true
-    const m = h.match(/^172\.(\d+)\./)
-    if (m) {
-      const second = Number(m[1])
-      if (second >= 16 && second <= 31) return true
-    }
-    return false
-  } catch {
-    return true
-  }
-}
-
 const PUBLIC_STUN_SERVERS: RTCIceServer[] = getDefaultStunIceServers(4)
 
-function getRtcConfig(
-  lanOnly: boolean,
-  extraServers: RTCIceServer[] = [],
-  baseStunServers: RTCIceServer[] = PUBLIC_STUN_SERVERS
-): RTCConfiguration {
-  if (lanOnly) {
-    return {
-      bundlePolicy: 'max-bundle',
-      rtcpMuxPolicy: 'require',
-      iceServers: [],
-    }
-  }
-  const merged: RTCIceServer[] = []
-  const seenUrls = new Set<string>()
-  for (const srv of [...baseStunServers, ...extraServers]) {
-    if (!srv?.urls) continue
-    const key = Array.isArray(srv.urls) ? srv.urls.join(',') : String(srv.urls)
-    if (!key || seenUrls.has(key)) continue
-    seenUrls.add(key)
-    merged.push(srv)
-  }
+function rtcConfigFor(plan: Pick<MediaPathPlan, 'iceServers' | 'iceTransportPolicy'>): RTCConfiguration {
   return {
     bundlePolicy: 'max-bundle',
     rtcpMuxPolicy: 'require',
-    iceServers: merged,
+    iceServers: plan.iceServers as RTCIceServer[],
+    iceTransportPolicy: plan.iceTransportPolicy,
+  }
+}
+
+/** Main-process zero-UDP detection; older builds and the browser report 'uncertain'. */
+async function detectUdpPolicyFromNative(): Promise<DetectedUdpPolicy> {
+  const probe = typeof window !== 'undefined' ? window.easyRemoteNative?.getUdpPolicy : undefined
+  if (!probe) return 'uncertain'
+  try {
+    const res = await Promise.race([
+      probe(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1800)),
+    ])
+    return res?.detected === 'normal' || res?.detected === 'zero-udp' ? res.detected : 'uncertain'
+  } catch {
+    return 'uncertain'
   }
 }
 
@@ -93,23 +82,6 @@ export interface RelayPolicyInfo {
   relayBitrateCapKbps: number
   relayPreferHevc: boolean
   relayNodes: Array<{ id: string; name: string; region: string }>
-}
-
-function isAllowedIceCandidate(candidate: RTCIceCandidateInit | null, lanOnly: boolean): boolean {
-  const cand = candidate?.candidate || ''
-  if (!cand) return true
-  return isAllowedCandidateLine(cand, lanOnly)
-}
-
-function scrubSdpCandidates(sdp: string | undefined, lanOnly: boolean): string | undefined {
-  if (!sdp) return sdp
-  return sdp
-    .split(/\r?\n/)
-    .filter((line) => {
-      if (!line.startsWith('a=candidate:')) return true
-      return isAllowedCandidateLine(line, lanOnly)
-    })
-    .join('\r\n')
 }
 
 function boostVideoSdpBitrate(
@@ -159,9 +131,32 @@ function boostVideoSdpBitrate(
   return out.join('\r\n')
 }
 
+/** Y1 L2 (networking.md D7): the end-to-end binding of offers and answers, implemented in the main process. */
+export interface SdpBindingHooks {
+  sign(req: {
+    sessionId: string
+    role: 'controller' | 'host'
+    kind: 'offer' | 'answer'
+    sdp: string
+    peerSdp?: string
+    iceRestart?: boolean
+  }): Promise<unknown | null>
+  verify(req: {
+    sessionId: string
+    role: 'controller' | 'host'
+    kind: 'offer' | 'answer'
+    bind: unknown
+    sdp: string
+    localSdp?: string
+    iceRestart?: boolean
+  }): Promise<{ ok: boolean; reason?: string }>
+  checkCertificate?(req: { sessionId: string; role: 'controller' | 'host'; remoteFps: string[] }): Promise<{ ok: boolean; reason?: string }>
+  /** A forged or rewritten offer/answer, or a DTLS certificate that was not bound: tear the session down. */
+  onMismatch(sessionId: string, reason: string): void
+}
+
 export class WebRTCSessionManager {
   private pc: RTCPeerConnection | null = null
-  private loopbackSenderPc: RTCPeerConnection | null = null
   private channels = new Map<string, RTCDataChannel>()
   private localStream: MediaStream | null = null
   private pendingHostStream: MediaStream | null = null
@@ -183,11 +178,18 @@ export class WebRTCSessionManager {
   private remoteClientId: string | null = null
   private sessionId: string | null = null
   private role: 'controller' | 'host' | null = null
+  /** Y1 L2 (networking.md D7): signs outgoing and checks incoming offers/answers; null keeps the old behaviour. */
+  private bindingHooks: SdpBindingHooks | null = null
   private transportPath: TransportPath = 'p2p-lan'
   private forceTurnRelay = false
   private activeRelayPolicy: RelayPolicyInfo | null = null
   private relayCapApplied = false
-  private fallbackIceEndpoint: { httpBase: string; token?: string; accountToken?: string } | null = null
+  /** The authority cloud that issues TURN credentials (never the signaling hub of a LAN/peer device). */
+  private authorityIceEndpoint: { httpBase: string; token?: string; accountToken?: string } | null = null
+  /** Current session only exchanges private-IPv4 host candidates (from the media path plan). */
+  private lanHostOnly = false
+  private udpPolicyOverride: UdpPolicyOverride = 'auto'
+  private turnRelayEnabled = true
   private negotiatedAbilities: Record<string, boolean> = {}
   private preferredStunUrls: string[] = []
   private customRelayServers: RTCIceServer[] = []
@@ -270,6 +272,72 @@ export class WebRTCSessionManager {
     return this.signaling
   }
 
+  setBindingHooks(hooks: SdpBindingHooks | null) {
+    this.bindingHooks = hooks
+  }
+
+  private async bindingFor(
+    role: 'controller' | 'host',
+    kind: 'offer' | 'answer',
+    sessionId: string | null,
+    sdp: string | undefined,
+    peerSdp = '',
+    iceRestart = false
+  ): Promise<unknown | null> {
+    const hooks = this.bindingHooks
+    if (!hooks || !sessionId || !sdp) return null
+    try {
+      return await hooks.sign({ sessionId, role, kind, sdp, peerSdp, iceRestart })
+    } catch {
+      return null
+    }
+  }
+
+  private async bindingAccepted(
+    role: 'controller' | 'host',
+    kind: 'offer' | 'answer',
+    sessionId: string,
+    bind: unknown,
+    sdp: string,
+    localSdp: string,
+    iceRestart: boolean
+  ): Promise<boolean> {
+    const hooks = this.bindingHooks
+    if (!hooks || !sessionId) return true
+    const res = await hooks
+      .verify({ sessionId, role, kind, bind: bind ?? null, sdp, localSdp, iceRestart })
+      .catch(() => ({ ok: false, reason: 'e2e-error' }))
+    if (res.ok) return true
+    hooks.onMismatch(sessionId, res.reason || 'bad-binding')
+    return false
+  }
+
+  /**
+   * Defence in depth after DTLS is up: Chromium reports the peer's certificate, which must be one the peer bound.
+   * Stats that do not report it are not a failure; the binding checked before setRemoteDescription already holds.
+   */
+  private watchRemoteCertificate(pc: RTCPeerConnection) {
+    let checked = false
+    pc.addEventListener('connectionstatechange', () => {
+      if (checked || pc.connectionState !== 'connected') return
+      const hooks = this.bindingHooks
+      const sessionId = this.sessionId
+      const role = this.role
+      if (!hooks?.checkCertificate || !sessionId || !role) return
+      checked = true
+      void pc
+        .getStats()
+        .then(async (report) => {
+          if (this.pc !== pc) return
+          const remoteFps = remoteFingerprintsFromStats(report)
+          if (!remoteFps.length) return
+          const res = await hooks.checkCertificate!({ sessionId, role, remoteFps })
+          if (!res.ok && this.pc === pc) hooks.onMismatch(sessionId, res.reason || 'dtls-certificate-not-bound')
+        })
+        .catch(() => {})
+    })
+  }
+
   isConnected(): boolean {
     if (this.transportPath === 'relay-tcp') return true
     if (!this.pc) return false
@@ -295,13 +363,19 @@ export class WebRTCSessionManager {
     this.preferCustomRelayFirst = preferFirst !== false
   }
 
-  setFallbackIceEndpoint(httpBase: string, token?: string, accountToken?: string) {
+  setMediaPathPolicy(opts: { udpPolicyOverride?: UdpPolicyOverride; turnRelayEnabled?: boolean }) {
+    const o = opts.udpPolicyOverride
+    this.udpPolicyOverride = o === 'normal' || o === 'zero-udp' ? o : 'auto'
+    this.turnRelayEnabled = opts.turnRelayEnabled !== false
+  }
+
+  setAuthorityIceEndpoint(httpBase: string, token?: string, accountToken?: string) {
     const clean = String(httpBase || '').trim().replace(/\/+$/, '')
     if (!clean) {
-      this.fallbackIceEndpoint = null
+      this.authorityIceEndpoint = null
       return
     }
-    this.fallbackIceEndpoint = {
+    this.authorityIceEndpoint = {
       httpBase: clean,
       token: String(token || '').trim() || undefined,
       accountToken: String(accountToken || '').trim() || undefined,
@@ -319,24 +393,10 @@ export class WebRTCSessionManager {
   }
 
   async prefetchIceCredentials(force = false): Promise<void> {
-    const primaryBase = this.signaling.getHttpBaseUrl()
-    if (primaryBase) {
-      const primary = await this.fetchIceServersFrom(
-        primaryBase,
-        this.signaling.getAuthToken(),
-        this.signaling.getAccountToken(),
-        force
-      )
-      if (primary.policy) this.activeRelayPolicy = primary.policy
-    }
-    if (this.fallbackIceEndpoint) {
-      await this.fetchIceServersFrom(
-        this.fallbackIceEndpoint.httpBase,
-        this.fallbackIceEndpoint.token || this.signaling.getAuthToken(),
-        this.fallbackIceEndpoint.accountToken || this.signaling.getAccountToken(),
-        force
-      )
-    }
+    const ep = this.authorityIceEndpoint
+    if (!ep) return
+    const res = await this.fetchIceServersFrom(ep.httpBase, ep.token, ep.accountToken, force)
+    if (res.policy) this.activeRelayPolicy = res.policy
   }
 
   private async fetchIceServersFrom(
@@ -394,60 +454,33 @@ export class WebRTCSessionManager {
     }
   }
 
-  private static containsTurnServer(servers: RTCIceServer[]): boolean {
-    return servers.some((s) => {
-      const urls = Array.isArray(s?.urls) ? s.urls : [s?.urls]
-      return urls.some((u) => typeof u === 'string' && /^turns?:/i.test(u))
+  /**
+   * One media path plan per session (shared/pathSelector.mjs). TURN credentials come only from the authority
+   * cloud; a LAN hub or a peer device never supplies them.
+   */
+  private async planMediaPath(forceRelay: boolean): Promise<MediaPathPlan> {
+    const lanSignaled = isLanSignalingUrl(this.signaling.getUrl())
+    const detected = await detectUdpPolicyFromNative()
+    const { udpPolicy } = resolveUdpPolicy({ detected, override: this.udpPolicyOverride, lanSignaled })
+    const relayPolicy = forceRelay ? 'force' : this.turnRelayEnabled ? 'auto' : 'no-relay'
+    let cloudIceServers: RTCIceServer[] = []
+    const ep = this.authorityIceEndpoint
+    if (ep && needsTurnCredentials({ udpPolicy, relayPolicy, lanSignaled })) {
+      const res = await this.fetchIceServersFrom(ep.httpBase, ep.token, ep.accountToken)
+      cloudIceServers = res.iceServers
+      if (res.policy) this.activeRelayPolicy = res.policy
+    }
+    const stunServers =
+      this.preferredStunUrls.length > 0 ? this.preferredStunUrls.map((urls) => ({ urls })) : PUBLIC_STUN_SERVERS
+    return selectMediaPath({
+      udpPolicy,
+      relayPolicy,
+      lanSignaled,
+      stunServers: stunServers as any,
+      cloudIceServers: cloudIceServers as any,
+      customIceServers: this.customRelayServers as any,
+      preferCustomFirst: this.preferCustomRelayFirst,
     })
-  }
-
-  private async resolveRtcConfig(
-    lanOnly: boolean,
-    allowTurnRelay = false,
-    forceTurnRelay = false
-  ): Promise<{ config: RTCConfiguration; hasTurn: boolean }> {
-    if (lanOnly && !forceTurnRelay) {
-      return { config: getRtcConfig(true), hasTurn: false }
-    }
-    const baseStun: RTCIceServer[] =
-      this.preferredStunUrls.length > 0
-        ? this.preferredStunUrls.map((urls) => ({ urls }))
-        : PUBLIC_STUN_SERVERS
-    if (!allowTurnRelay && !forceTurnRelay) {
-      return { config: getRtcConfig(false, [], baseStun), hasTurn: false }
-    }
-
-    const primary = await this.fetchIceServersFrom(
-      this.signaling.getHttpBaseUrl(),
-      this.signaling.getAuthToken(),
-      this.signaling.getAccountToken()
-    )
-    let extra = primary.iceServers
-    if (primary.policy) this.activeRelayPolicy = primary.policy
-    if (!WebRTCSessionManager.containsTurnServer(extra) && this.fallbackIceEndpoint) {
-      const fallback = await this.fetchIceServersFrom(
-        this.fallbackIceEndpoint.httpBase,
-        this.fallbackIceEndpoint.token || this.signaling.getAuthToken(),
-        this.fallbackIceEndpoint.accountToken || this.signaling.getAccountToken()
-      )
-      if (fallback.iceServers.length > 0) {
-        extra = fallback.iceServers
-        if (fallback.policy) this.activeRelayPolicy = fallback.policy
-      }
-    }
-
-    const mergedExtra = this.preferCustomRelayFirst
-      ? [...this.customRelayServers, ...extra]
-      : [...extra, ...this.customRelayServers]
-
-    const hasTurn = WebRTCSessionManager.containsTurnServer(mergedExtra)
-    const config = getRtcConfig(false, mergedExtra, baseStun)
-    // Keep iceTransportPolicy='all' even in highSpeedTransit/TURN mode so LAN host candidates
-    // and TURN relay candidates race together without deadlocking LAN or asymmetric TURN setups.
-    if (forceTurnRelay && hasTurn) {
-      config.iceTransportPolicy = 'all'
-    }
-    return { config, hasTurn }
   }
 
   private applyCodecPreferences(pc: RTCPeerConnection, allowH265: boolean) {
@@ -495,29 +528,23 @@ export class WebRTCSessionManager {
       })
     }
 
-    let forceTurnRelay = false
-    let rtcCfg: RTCConfiguration
     this.onConnectStage?.('ice_stun')
 
-    if (options.highSpeedTransit) {
-      const resolved = await this.resolveRtcConfig(false, true, true)
-      if (!resolved.hasTurn) {
-        this.switchToRelay('controller')
-        return
-      }
-      forceTurnRelay = true
-      rtcCfg = resolved.config
-    } else {
-      const lanOnlyDefault = isLanUrl(this.signaling.getUrl())
-      const resolved = await this.resolveRtcConfig(lanOnlyDefault, false, false)
-      rtcCfg = resolved.config
+    const plan = await this.planMediaPath(Boolean(options.highSpeedTransit))
+    if (this.sessionId !== sessionId || this.role !== 'controller') return
+    if (plan.skipWebRtc) {
+      this.switchToRelay('controller')
+      return
     }
-
-    const lanOnly = forceTurnRelay ? false : isLanUrl(this.signaling.getUrl())
+    const forceTurnRelay = plan.forceRelay
+    const fallbackToWsRelay = plan.fallbackToWsRelay
+    const lanOnly = plan.lanHostOnly
+    this.lanHostOnly = lanOnly
     this.forceTurnRelay = forceTurnRelay
-    const pc = new RTCPeerConnection(rtcCfg)
+    const pc = new RTCPeerConnection(rtcConfigFor(plan))
+    this.watchRemoteCertificate(pc)
     this.pc = pc
-    this.transportPath = forceTurnRelay ? 'relay-turn' : lanOnly ? 'p2p-lan' : 'p2p-ice'
+    this.transportPath = plan.initialPath === 'relay-tcp' ? 'p2p-ice' : plan.initialPath
     this.onTransportChange?.(this.transportPath)
 
     pc.addTransceiver('video', { direction: 'recvonly' })
@@ -567,7 +594,7 @@ export class WebRTCSessionManager {
           pc.connectionState !== 'connected' &&
           this.transportPath !== 'relay-tcp'
         ) {
-          if (forceTurnRelay) {
+          if (fallbackToWsRelay) {
             this.switchToRelay('controller')
           } else {
             this.onConnectionState?.('failed')
@@ -686,20 +713,21 @@ export class WebRTCSessionManager {
     const sdpBounds = forceTurnRelay
       ? { start: Math.min(2500, relayCap), min: Math.min(400, relayCap), max: relayCap }
       : { start: 18000, min: 8000, max: 50000 }
+    const offerSdp = boostVideoSdpBitrate(
+      scrubSdpCandidates(offer.sdp, lanOnly),
+      sdpBounds.start,
+      sdpBounds.min,
+      sdpBounds.max
+    )
+    const bind = await this.bindingFor('controller', 'offer', sessionId, offerSdp)
+    if (this.pc !== pc) return
     this.signaling.send({
       type: 'webrtc:offer',
       toClientId: remoteClientId,
       sessionId,
       forceTurnRelay,
-      sdp: {
-        type: offer.type,
-        sdp: boostVideoSdpBitrate(
-          scrubSdpCandidates(offer.sdp, lanOnly),
-          sdpBounds.start,
-          sdpBounds.min,
-          sdpBounds.max
-        ),
-      },
+      sdp: { type: offer.type, sdp: offerSdp },
+      ...(bind ? { bind } : {}),
     })
   }
 
@@ -723,21 +751,23 @@ export class WebRTCSessionManager {
       const sdpBounds = forceTurnRelay
         ? { start: Math.min(2500, relayCap), min: Math.min(400, relayCap), max: relayCap }
         : { start: 18000, min: 8000, max: 50000 }
+      const offerSdp = boostVideoSdpBitrate(
+        scrubSdpCandidates(offer.sdp, lanOnly),
+        sdpBounds.start,
+        sdpBounds.min,
+        sdpBounds.max
+      )
+      const sid = this.sessionId
+      const bind = await this.bindingFor('controller', 'offer', sid, offerSdp, '', true)
+      if (this.pc !== pc || !this.remoteClientId) return
       this.signaling.send({
         type: 'webrtc:offer',
         toClientId: this.remoteClientId,
-        sessionId: this.sessionId,
+        sessionId: sid,
         forceTurnRelay,
         iceRestart: true,
-        sdp: {
-          type: offer.type,
-          sdp: boostVideoSdpBitrate(
-            scrubSdpCandidates(offer.sdp, lanOnly),
-            sdpBounds.start,
-            sdpBounds.min,
-            sdpBounds.max
-          ),
-        },
+        sdp: { type: offer.type, sdp: offerSdp },
+        ...(bind ? { bind } : {}),
       })
     } catch {
       if (this.iceRestartAttempts >= WebRTCSessionManager.MAX_ICE_RESTART_ATTEMPTS) {
@@ -771,26 +801,48 @@ export class WebRTCSessionManager {
     if (!window.easyRemoteNative?.isElectron) return null
     const src = await window.easyRemoteNative.getCaptureSourceId()
     if (!src.ok || !src.sourceId) return null
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: {
-        mandatory: this.buildDesktopMandatoryConstraints(
-          {
-            sourceId: src.sourceId,
-            width: src.width,
-            height: src.height,
-            pixelWidth: src.pixelWidth,
-            pixelHeight: src.pixelHeight,
-          },
-          maxFps,
-          maxEdge
-        ),
-      } as any,
-    })
+    const video = {
+      mandatory: this.buildDesktopMandatoryConstraints(
+        {
+          sourceId: src.sourceId,
+          width: src.width,
+          height: src.height,
+          pixelWidth: src.pixelWidth,
+          pixelHeight: src.pixelHeight,
+        },
+        maxFps,
+        maxEdge
+      ),
+    } as any
+    // On Windows, Chromium can capture the system output (WASAPI loopback) alongside the desktop; it is the only
+    // source of remote sound there until the native engine exists. macOS has its own CoreAudio loopback stream.
+    // A host without an output device, or a driver that refuses loopback, still gets video.
+    let stream: MediaStream | null = null
+    if (window.easyRemoteNative.platform === 'win32') {
+      stream = await navigator.mediaDevices
+        .getUserMedia({ audio: { mandatory: { chromeMediaSource: 'desktop' } } as any, video })
+        .catch(() => null)
+    }
+    if (!stream) stream = await navigator.mediaDevices.getUserMedia({ audio: false, video })
     stream.getVideoTracks().forEach((t) => {
       if ('contentHint' in t) t.contentHint = 'detail'
     })
     return stream
+  }
+
+  /**
+   * Re-captures replace only the video track (display switch, resume after pause). The audio track already being
+   * sent keeps playing: move it into the new stream and drop any audio the new capture brought along, so there is
+   * never a second loopback capture or an audio sender left on a stopped track.
+   */
+  private carryHostAudio(fromStream: MediaStream | null, toStream: MediaStream) {
+    const live = fromStream?.getAudioTracks().filter((t) => t.readyState === 'live') || []
+    if (live.length === 0) return
+    for (const t of toStream.getAudioTracks()) {
+      t.stop()
+      toStream.removeTrack(t)
+    }
+    for (const t of live) toStream.addTrack(t)
   }
 
   async preacquireDisplayStream(): Promise<MediaStream> {
@@ -825,8 +877,12 @@ export class WebRTCSessionManager {
     sessionId: string,
     fromClientId: string,
     sdp: RTCSessionDescriptionInit,
-    options: { forceTurnRelay?: boolean; iceRestart?: boolean } = {}
+    options: { forceTurnRelay?: boolean; iceRestart?: boolean; bind?: unknown } = {}
   ) {
+    // Y1 L2: an offer whose DTLS fingerprints the controller did not bind is never applied.
+    if (!(await this.bindingAccepted('host', 'offer', sessionId, options.bind, String(sdp?.sdp || ''), '', Boolean(options.iceRestart)))) {
+      return
+    }
     if (
       options.iceRestart &&
       this.pc &&
@@ -834,7 +890,7 @@ export class WebRTCSessionManager {
       this.remoteClientId === fromClientId &&
       this.pc.signalingState !== 'closed'
     ) {
-      const lanOnly = this.forceTurnRelay ? false : isLanUrl(this.signaling.getUrl())
+      const lanOnly = this.lanHostOnly
       const relayCapKbps = this.activeRelayPolicy?.relayBitrateCapKbps || 4000
       const sdpBounds = this.forceTurnRelay
         ? { start: Math.min(2500, relayCapKbps), min: Math.min(400, relayCapKbps), max: relayCapKbps }
@@ -848,23 +904,25 @@ export class WebRTCSessionManager {
           sdpBounds.max
         ),
       }
-      await this.pc.setRemoteDescription(new RTCSessionDescription(cleanOffer))
-      await this.flushPendingRemoteIce(this.pc, lanOnly)
-      const answer = await this.pc.createAnswer()
-      await this.pc.setLocalDescription(answer)
+      const restartPc = this.pc
+      await restartPc.setRemoteDescription(new RTCSessionDescription(cleanOffer))
+      await this.flushPendingRemoteIce(restartPc, lanOnly)
+      const answer = await restartPc.createAnswer()
+      await restartPc.setLocalDescription(answer)
+      const answerSdp = boostVideoSdpBitrate(
+        scrubSdpCandidates(answer.sdp, lanOnly),
+        sdpBounds.start,
+        sdpBounds.min,
+        sdpBounds.max
+      )
+      const bind = await this.bindingFor('host', 'answer', sessionId, answerSdp, String(sdp?.sdp || ''), true)
+      if (this.pc !== restartPc) return
       this.signaling.send({
         type: 'webrtc:answer',
         toClientId: fromClientId,
         sessionId,
-        sdp: {
-          type: answer.type,
-          sdp: boostVideoSdpBitrate(
-            scrubSdpCandidates(answer.sdp, lanOnly),
-            sdpBounds.start,
-            sdpBounds.min,
-            sdpBounds.max
-          ),
-        },
+        sdp: { type: answer.type, sdp: answerSdp },
+        ...(bind ? { bind } : {}),
       })
       return
     }
@@ -888,24 +946,7 @@ export class WebRTCSessionManager {
     this.remoteClientId = fromClientId
 
     if (!stream && window.easyRemoteNative?.isElectron) {
-      const src = await window.easyRemoteNative.getCaptureSourceId()
-      if (src.ok && src.sourceId) {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: false,
-          video: {
-            mandatory: this.buildDesktopMandatoryConstraints(
-              {
-                sourceId: src.sourceId,
-                width: src.width,
-                height: src.height,
-                pixelWidth: src.pixelWidth,
-                pixelHeight: src.pixelHeight,
-              },
-              60
-            ),
-          } as any,
-        })
-      }
+      stream = await this.acquireElectronFullScreenStream(60)
     }
 
     if (!stream) {
@@ -913,13 +954,24 @@ export class WebRTCSessionManager {
     }
     this.localStream = stream
 
-    const forceTurnRelay = Boolean(options.forceTurnRelay)
-    const lanOnly = forceTurnRelay ? false : isLanUrl(this.signaling.getUrl())
-    const resolved = await this.resolveRtcConfig(lanOnly, forceTurnRelay, forceTurnRelay)
-    this.forceTurnRelay = forceTurnRelay && resolved.hasTurn
-    const pc = new RTCPeerConnection(resolved.config)
+    // The controller already chose WebRTC: the host follows its own plan but always answers. Without a usable
+    // relay it stays on host candidates (zero-UDP) or STUN (normal) instead of skipping WebRTC.
+    let plan = await this.planMediaPath(Boolean(options.forceTurnRelay))
+    if (plan.skipWebRtc) {
+      plan = selectMediaPath({
+        udpPolicy: plan.udpPolicy,
+        relayPolicy: 'no-relay',
+        lanSignaled: plan.udpPolicy === 'zero-udp',
+        stunServers: PUBLIC_STUN_SERVERS as any,
+      })
+    }
+    const lanOnly = plan.lanHostOnly
+    this.lanHostOnly = lanOnly
+    this.forceTurnRelay = plan.forceRelay
+    const pc = new RTCPeerConnection(rtcConfigFor(plan))
+    this.watchRemoteCertificate(pc)
     this.pc = pc
-    this.transportPath = this.forceTurnRelay ? 'relay-turn' : lanOnly ? 'p2p-lan' : 'p2p-ice'
+    this.transportPath = plan.initialPath === 'relay-tcp' ? 'p2p-ice' : plan.initialPath
     this.onTransportChange?.(this.transportPath)
 
     const relayCapKbps = this.activeRelayPolicy?.relayBitrateCapKbps || 4000
@@ -947,13 +999,16 @@ export class WebRTCSessionManager {
           sender.setParameters(params).catch(() => {})
         })
       }
-      track.onended = () => {
-        this.signaling.send({
-          type: 'session:close',
-          toClientId: fromClientId,
-          sessionId,
-        })
-        this.cleanup()
+      // Losing the screen ends the session; losing system audio (output device unplugged or switched) must not.
+      if (track.kind === 'video') {
+        track.onended = () => {
+          this.signaling.send({
+            type: 'session:close',
+            toClientId: fromClientId,
+            sessionId,
+          })
+          this.cleanup()
+        }
       }
     })
 
@@ -1040,19 +1095,20 @@ export class WebRTCSessionManager {
     await this.flushPendingRemoteIce(pc, lanOnly)
     const answer = await pc.createAnswer()
     await pc.setLocalDescription(answer)
+    const answerSdp = boostVideoSdpBitrate(
+      scrubSdpCandidates(answer.sdp, lanOnly),
+      sdpBounds.start,
+      sdpBounds.min,
+      sdpBounds.max
+    )
+    const bind = await this.bindingFor('host', 'answer', sessionId, answerSdp, String(sdp?.sdp || ''))
+    if (this.pc !== pc) return
     this.signaling.send({
       type: 'webrtc:answer',
       toClientId: fromClientId,
       sessionId,
-      sdp: {
-        type: answer.type,
-        sdp: boostVideoSdpBitrate(
-          scrubSdpCandidates(answer.sdp, lanOnly),
-          sdpBounds.start,
-          sdpBounds.min,
-          sdpBounds.max
-        ),
-      },
+      sdp: { type: answer.type, sdp: answerSdp },
+      ...(bind ? { bind } : {}),
     })
   }
 
@@ -1204,82 +1260,6 @@ export class WebRTCSessionManager {
     }, 1000)
   }
 
-  async startLocalLoopback(): Promise<MediaStream> {
-    this.cleanup()
-    this.transportPath = 'loopback'
-    let stream: MediaStream | null = null
-    if (window.easyRemoteNative?.isElectron) {
-      stream = await this.acquireElectronFullScreenStream(30, 1920)
-    }
-    if (!stream) {
-      stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { ideal: 30, max: 60 }, width: { ideal: 1920 }, height: { ideal: 1080 }, cursor: 'never' } as any,
-        audio: false,
-      })
-    }
-    this.localStream = stream
-
-    const lanOnly = isLanUrl(this.signaling.getUrl())
-    const sender = new RTCPeerConnection(getRtcConfig(lanOnly))
-    const receiver = new RTCPeerConnection(getRtcConfig(lanOnly))
-    this.loopbackSenderPc = sender
-    this.pc = receiver
-
-    this.bindDataChannel(receiver.createDataChannel(STREAMER_CHANNELS.CONTROL, { ordered: true }))
-    this.bindDataChannel(
-      receiver.createDataChannel(STREAMER_CHANNELS.MOUSE_MOVE, { ordered: false, maxRetransmits: 0 })
-    )
-    this.bindDataChannel(receiver.createDataChannel(STREAMER_CHANNELS.STREAMER, { ordered: true }))
-
-    sender.onicecandidate = (e) => {
-      if (e.candidate && isAllowedIceCandidate(e.candidate, lanOnly)) {
-        receiver.addIceCandidate(e.candidate).catch(() => {})
-      }
-    }
-    receiver.onicecandidate = (e) => {
-      if (e.candidate && isAllowedIceCandidate(e.candidate, lanOnly)) {
-        sender.addIceCandidate(e.candidate).catch(() => {})
-      }
-    }
-
-    const remoteStreamPromise = new Promise<MediaStream>((resolve) => {
-      receiver.ontrack = (ev) => {
-        minimizeVideoPlayout(ev)
-        if (ev.streams[0]) {
-          this.onConnectStage?.('first_frame')
-          this.onRemoteStream?.(ev.streams[0])
-          resolve(ev.streams[0])
-        }
-      }
-    })
-
-    stream.getTracks().forEach((t) => {
-      if (t.kind === 'video' && 'contentHint' in t) t.contentHint = 'detail'
-      const s = sender.addTrack(t, stream)
-      if (t.kind === 'video') {
-        const params = s.getParameters()
-        if (!params.encodings || params.encodings.length === 0) params.encodings = [{}]
-        params.encodings[0].maxBitrate = 10_000_000
-        params.encodings[0].maxFramerate = 30
-        ;(params as any).degradationPreference = 'maintain-resolution'
-        s.setParameters(params).catch(() => {
-          delete (params as any).degradationPreference
-          s.setParameters(params).catch(() => {})
-        })
-      }
-    })
-    this.onConnectStage?.('negotiating')
-    const offer = await sender.createOffer()
-    await sender.setLocalDescription(offer)
-    await receiver.setRemoteDescription(offer)
-    const answer = await receiver.createAnswer()
-    await receiver.setLocalDescription(answer)
-    await sender.setRemoteDescription(answer)
-
-    this.startStatsPolling(receiver)
-    return remoteStreamPromise
-  }
-
   async setHostVideoPaused(paused: boolean) {
     this.hostVideoPaused = Boolean(paused)
     if (paused) {
@@ -1305,6 +1285,18 @@ export class WebRTCSessionManager {
       try {
         const freshStream = await this.acquireElectronFullScreenStream(60)
         if (freshStream && !this.hostVideoPaused && this.pc && this.role === 'host') {
+          this.carryHostAudio(this.localStream, freshStream)
+          const freshAudio = freshStream.getAudioTracks()[0]
+          if (freshAudio) {
+            // receiver.track.kind names the transceiver's media kind even while its sender has no track.
+            const audioSender = this.pc.getTransceivers().find((t) => t.receiver.track?.kind === 'audio')?.sender
+            if (audioSender && audioSender.track !== freshAudio) {
+              await audioSender.replaceTrack(freshAudio).catch(() => {})
+            } else if (!audioSender) {
+              freshAudio.stop()
+              freshStream.removeTrack(freshAudio)
+            }
+          }
           this.localStream = freshStream
           const newTrack = freshStream.getVideoTracks()[0]
           if (newTrack) {
@@ -1411,10 +1403,22 @@ export class WebRTCSessionManager {
     }
   }
 
-  async handleAnswer(sdp: RTCSessionDescriptionInit, sessionId?: string) {
+  async handleAnswer(sdp: RTCSessionDescriptionInit, sessionId?: string, bind?: unknown) {
     if (!this.pc) return
     if (sessionId && this.sessionId && sessionId !== this.sessionId) return
-    const lanOnly = this.forceTurnRelay ? false : isLanUrl(this.signaling.getUrl())
+    const answerPc = this.pc
+    // Y1 L2: the answer must be bound by the host and must have seen exactly the offer we sent.
+    const ok = await this.bindingAccepted(
+      'controller',
+      'answer',
+      this.sessionId || String(sessionId || ''),
+      bind,
+      String(sdp?.sdp || ''),
+      String(answerPc.localDescription?.sdp || ''),
+      false
+    )
+    if (!ok || this.pc !== answerPc) return
+    const lanOnly = this.lanHostOnly
     await this.pc.setRemoteDescription(
       new RTCSessionDescription({
         type: sdp.type,
@@ -1433,8 +1437,7 @@ export class WebRTCSessionManager {
       }
       return
     }
-    const lanOnly = this.forceTurnRelay ? false : isLanUrl(this.signaling.getUrl())
-    if (!isAllowedIceCandidate(candidate, lanOnly)) return
+    if (!isAllowedIceCandidate(candidate, this.lanHostOnly)) return
     try {
       await this.pc.addIceCandidate(new RTCIceCandidate(candidate))
     } catch {
@@ -1500,6 +1503,11 @@ export class WebRTCSessionManager {
     })
   }
 
+  /** A host session is streaming a desktop capture right now. */
+  get hostCaptureActive(): boolean {
+    return this.role === 'host' && Boolean(this.localStream?.active)
+  }
+
   async switchHostCaptureDisplay(): Promise<{
     ok: boolean
     width?: number
@@ -1512,6 +1520,13 @@ export class WebRTCSessionManager {
     const src = await window.easyRemoteNative.getCaptureSourceId()
     if (!src.ok || !src.sourceId) {
       return { ok: false, error: src.error || 'no_capture_source' }
+    }
+    // Chromium hands a new request for a source that is still being captured the running capture device, frame
+    // size included: after the display changed mode (a controller rotating its display) the stream would keep the
+    // old size. Same source: release the old capture first (a brief gap in video instead of a wrong-sized one).
+    const oldVideo = this.localStream?.getVideoTracks()[0]
+    if (oldVideo && oldVideo.readyState === 'live' && oldVideo.getSettings().deviceId === src.sourceId) {
+      this.localStream?.getTracks().forEach((t) => t.stop())
     }
     const nextStream = await navigator.mediaDevices.getUserMedia({
       audio: false,
@@ -1533,6 +1548,7 @@ export class WebRTCSessionManager {
     if ('contentHint' in newTrack) newTrack.contentHint = 'detail'
 
     const oldStream = this.localStream
+    this.carryHostAudio(oldStream, nextStream)
     this.localStream = nextStream
 
     if (this.pc) {
@@ -1542,8 +1558,9 @@ export class WebRTCSessionManager {
       }
     }
     if (oldStream) {
+      const kept = new Set(nextStream.getTracks())
       oldStream.getTracks().forEach((t) => {
-        if (t !== newTrack) t.stop()
+        if (!kept.has(t)) t.stop()
       })
     }
     if (this.transportPath === 'relay-tcp' && this.role === 'host') {
@@ -2054,10 +2071,6 @@ export class WebRTCSessionManager {
       this.pc.close()
       this.pc = null
     }
-    if (this.loopbackSenderPc) {
-      this.loopbackSenderPc.close()
-      this.loopbackSenderPc = null
-    }
     if (this.localStream) {
       this.localStream.getTracks().forEach((t) => {
         t.onended = null
@@ -2070,6 +2083,7 @@ export class WebRTCSessionManager {
     this.sessionId = null
     this.role = null
     this.forceTurnRelay = false
+    this.lanHostOnly = false
     this.relayCapApplied = false
     this.negotiatedAbilities = {}
   }

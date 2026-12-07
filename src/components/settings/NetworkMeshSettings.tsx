@@ -30,6 +30,7 @@ import {
 } from '../../../shared/customRelayParser.mjs'
 import { generateQrMatrix } from '../../utils/qrCode'
 import { CustomRelayServer, NetworkMode } from '../../types/remote'
+import { receiverProtectionLabel } from '../secondscreen/SecondScreenReceiversPanel'
 
 const MODE_OPTIONS: Array<{
   id: NetworkMode
@@ -86,6 +87,15 @@ const PairQrSvg: React.FC<{ value: string; size?: number }> = ({ value, size = 1
   )
 }
 
+const TRUST_SOURCE_LABEL: Record<string, string> = {
+  account: '同账号',
+  code: '识别码',
+  'lan-pairing': '局域网配对',
+  manual: '手动确认',
+  legacy: '旧版信任',
+  'receiver-pairing': '副屏配对',
+}
+
 export const NetworkMeshSettings: React.FC<{ onRequestDisableProxy: () => void }> = ({
   onRequestDisableProxy,
 }) => {
@@ -107,6 +117,8 @@ export const NetworkMeshSettings: React.FC<{ onRequestDisableProxy: () => void }
     importWorkspaceCert,
     revokeWorkspaceDevice,
     revokeTrustedPeer,
+    setTrustedPeerPermission,
+    setTvControlGrant,
     tailscaleStatus,
     tailscaleLoading,
     refreshTailscaleStatus,
@@ -375,6 +387,23 @@ export const NetworkMeshSettings: React.FC<{ onRequestDisableProxy: () => void }
 
   const stunOkCount = stunProbeResults.filter((s) => s.ok).length
   const fastestStunRtt = stunProbeResults.find((s) => s.ok)?.rttMs
+  const [udpDetect, setUdpDetect] = useState<{ detected: string; iface?: string } | null>(null)
+  useEffect(() => {
+    if (advancedTab !== 'turn') return
+    let alive = true
+    const probe = window.easyRemoteNative?.getUdpPolicy
+    if (!probe) {
+      setUdpDetect({ detected: 'uncertain' })
+      return
+    }
+    probe({ force: true })
+      .then((r) => alive && setUdpDetect(r))
+      .catch(() => alive && setUdpDetect({ detected: 'uncertain' }))
+    return () => {
+      alive = false
+    }
+  }, [advancedTab])
+
   const enabledTurnCount = (settings.customRelayServers || []).filter((r) => r.enabled !== false).length
 
   const hops = [
@@ -536,6 +565,11 @@ export const NetworkMeshSettings: React.FC<{ onRequestDisableProxy: () => void }
                   <div className="mt-0.5 text-[10.5px] text-[var(--er-text-3)]">
                     本机监听 {lanIps[0] || '127.0.0.1'}:{lanHostStatus?.port || 9446} · 发现 {lanPeers.length} 台
                   </div>
+                  {lanHostStatus?.externalServerDetected && (
+                    <div className="mt-0.5 text-[10.5px] text-[var(--er-warning,#b45309)]">
+                      :{lanHostStatus.port || 9446} 已被另一个信令服务占用，本机未开局域网 Host；只有把它设为主信令时，别的设备才能连到本机。
+                    </div>
+                  )}
                 </div>
                 <Toggle
                   checked={settings.lanDiscoveryEnabled !== false}
@@ -731,15 +765,15 @@ export const NetworkMeshSettings: React.FC<{ onRequestDisableProxy: () => void }
                     onClick={async () => {
                       setDiscoveringLan(true)
                       try {
-                        const res = await discoverLanSignaling({ autoSwitch: !signalingConnected, silent: false })
-                        if (res?.nextNodes) await runNodeProbe(undefined, res.nextNodes)
+                        // LAN devices are dialed one by one (P5): this only refreshes the device list.
+                        await discoverLanSignaling({ silent: false })
                       } finally {
                         setDiscoveringLan(false)
                       }
                     }}
                     className="rounded-lg border border-[var(--er-border-strong)] bg-[var(--er-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--er-text)] hover:border-[var(--er-accent)] disabled:opacity-55"
                   >
-                    {discoveringLan ? '发现中...' : '局域网信令发现'}
+                    {discoveringLan ? '扫描中...' : '扫描局域网设备'}
                   </button>
                 )}
                 <button
@@ -1221,9 +1255,38 @@ export const NetworkMeshSettings: React.FC<{ onRequestDisableProxy: () => void }
                     <div className="min-w-0">
                       <div className="truncate font-medium text-[var(--er-text)]">{peer.name}</div>
                       <div className="font-metric truncate text-[10.5px] text-[var(--er-text-3)]">
-                        {peer.fingerprint}
+                        {TRUST_SOURCE_LABEL[peer.source] || '手动'}
+                        {peer.alg === 'p256' ? ` · ${receiverProtectionLabel(peer.runtime, peer.keyProtection)}` : ''} · {peer.fingerprint}
                       </div>
                     </div>
+                    {peer.alg === 'p256' && peer.runtime === 'tv' ? (
+                      <select
+                        value={peer.controlGrant?.mode || 'none'}
+                        onChange={(e) => {
+                          const v = e.target.value
+                          if (v === 'control' && !window.confirm(`允许电视「${peer.name}」用键盘鼠标控制本机？\n之后它连上就能直接操作，不再询问。`)) return
+                          void setTvControlGrant(peer.publicKeyHex, v === 'control' || v === 'view' ? v : null)
+                        }}
+                        title="这台电视能否远控本机（副屏不受影响）"
+                        className="shrink-0 rounded-lg border border-[var(--er-border)] bg-[var(--er-bg)] px-1.5 py-1 text-[11px] text-[var(--er-text)]"
+                      >
+                        <option value="none">仅副屏</option>
+                        <option value="view">副屏 + 可观看本机</option>
+                        <option value="control">副屏 + 可控制本机</option>
+                      </select>
+                    ) : peer.permission === 'second-screen' ? (
+                      <span className="shrink-0 rounded-lg bg-[var(--er-subtle)] px-2 py-1 text-[11px] text-[var(--er-text-2)]">仅副屏</span>
+                    ) : (
+                      <select
+                        value={peer.permission === 'view' ? 'view' : 'full'}
+                        onChange={(e) => void setTrustedPeerPermission(peer.publicKeyHex, e.target.value === 'view' ? 'view' : 'full')}
+                        title="该设备连接本机时能做什么"
+                        className="shrink-0 rounded-lg border border-[var(--er-border)] bg-[var(--er-bg)] px-1.5 py-1 text-[11px] text-[var(--er-text)]"
+                      >
+                        <option value="full">完全控制</option>
+                        <option value="view">仅观看</option>
+                      </select>
+                    )}
                     <button
                       type="button"
                       onClick={() => void revokeTrustedPeer(peer.publicKeyHex)}
@@ -1562,6 +1625,58 @@ export const NetworkMeshSettings: React.FC<{ onRequestDisableProxy: () => void }
 
             {advancedTab === 'turn' && (
               <div className="space-y-3">
+                <div className="space-y-2 rounded-xl border border-[var(--er-border)] bg-[var(--er-surface)] p-3">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <div className="font-semibold text-[var(--er-text)]">P2P 失败时走 TURN 中继</div>
+                      <div className="mt-0.5 text-[11px] text-[var(--er-text-3)]">
+                        直连优先；打洞失败时经云端 TURN 中转画面，凭证只向账号云端申请。
+                      </div>
+                    </div>
+                    <Toggle
+                      checked={settings.turnRelayEnabled !== false}
+                      onChange={(val) => updateSettings({ turnRelayEnabled: val })}
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <div>
+                      <div className="font-semibold text-[var(--er-text)]">TUN 代理 / 零 UDP 模式</div>
+                      <div className="mt-0.5 text-[11px] text-[var(--er-text-3)]">
+                        本机检测：
+                        {udpDetect
+                          ? udpDetect.detected === 'zero-udp'
+                            ? `发现 TUN 代理${udpDetect.iface ? `（${udpDetect.iface}）` : ''}，不向公网发 UDP`
+                            : udpDetect.detected === 'normal'
+                              ? '未发现 TUN 代理'
+                              : '无法确定，仅局域网会话按零 UDP 处理'
+                          : '检测中…'}
+                      </div>
+                    </div>
+                    <div className="flex gap-1.5">
+                      {(
+                        [
+                          ['auto', '自动检测'],
+                          ['normal', '正常'],
+                          ['zero-udp', '零 UDP'],
+                        ] as const
+                      ).map(([val, label]) => (
+                        <button
+                          key={val}
+                          type="button"
+                          onClick={() => updateSettings({ udpPolicyOverride: val })}
+                          className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                            (settings.udpPolicyOverride || 'auto') === val
+                              ? 'border-[var(--er-accent)] bg-[var(--er-accent-tint)] text-[var(--er-accent)]'
+                              : 'border-[var(--er-border)] bg-[var(--er-surface)] text-[var(--er-text-2)]'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
                     <div className="font-semibold text-[var(--er-text)]">第三方免费中继池（自定义 TURN / STUN）</div>

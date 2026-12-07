@@ -18,19 +18,34 @@ import {
 import { API_PATHS, AUTH_HEADERS, ERROR_CODES, WS_TYPES } from '../shared/protocol.mjs'
 import { collectDirectConnectEndpoints } from '../shared/directConnect.mjs'
 import { normalizePublicKeyHex } from '../shared/peerTrust.mjs'
+import { REGISTER_AUTH_TYPE, createRegisterNonce } from '../shared/hubAuth.mjs'
 import {
-  CLIENT_ID_IN_USE,
   HUB_FORWARDABLE_TYPES,
-  REGISTER_AUTH_RESULT_TYPE,
-  REGISTER_AUTH_TYPE,
-  REGISTER_PENDING_TYPE,
   ROOM_BOUND_TYPES,
   ROOM_MEMBER_TYPES,
-  createRegisterNonce,
+  acceptRegisterAuth,
+  buildPeerIndex,
+  buildRegisterPending,
+  buildRpcPeerOffline,
+  buildSessionGateError,
+  createConnAuth,
+  createWindowLimiter,
+  evaluateAssistGate,
+  evaluateRegisterAuth,
+  isMatchedAssistCode,
+  isSameWorkspace,
+  normalizeCodeId,
+  projectResolved,
+  resolvePath,
+  resolveRegisterAuthTarget,
+  sanitizeWatchKeys,
+  shouldParkRegister,
   stampForwardedMessage,
-  verifyRegisterAuth,
-} from '../shared/hubAuth.mjs'
+  verifiedKeyFor,
+  visiblePeersFor,
+} from '../shared/hub/index.mjs'
 import { evaluateStreamerPolicy } from '../shared/streamerPolicy.mjs'
+import { parseWsAuthProtocols, selectWsAuthProtocol } from '../shared/wsAuth.mjs'
 import { testProxy } from '../runtime/subsystems/proxyManager.mjs'
 import { sendWakeOnLan } from '../runtime/subsystems/wolSender.mjs'
 import { RoomManager } from './roomManager.mjs'
@@ -56,6 +71,8 @@ const PORT = Number(process.env.EASYREMOTE_PORT || DEFAULT_SIGNALING_PORT)
 const DISCOVERY_PORT = Number(process.env.EASYREMOTE_DISCOVERY_PORT || DEFAULT_DISCOVERY_PORT)
 const HOST = '0.0.0.0'
 const AUTH_TOKEN = process.env.EASYREMOTE_AUTH_TOKEN || ''
+// How long a dropped peer's rooms survive for a reconnect (override only for tests).
+const RECONNECT_GRACE_MS = Math.max(100, Number(process.env.EASYREMOTE_RECONNECT_GRACE_MS) || 12000)
 const TURN_URL = process.env.EASYREMOTE_TURN_URL || ''
 const TURN_SECRET = process.env.EASYREMOTE_TURN_SECRET || ''
 const SECOND_SCREEN_HTML_PATH = path.join(__dirname, 'secondScreenClient.html')
@@ -94,18 +111,53 @@ function getLanIps() {
   return ips.sort((a, b) => (a.startsWith('192.168.') ? -1 : b.startsWith('192.168.') ? 1 : 0))
 }
 
-function checkAuthRequest(req, reqUrl) {
-  if (!AUTH_TOKEN) return true
-  const qToken = reqUrl.searchParams.get('token')
+// Credentials in the URL query are deprecated (request lines land in proxy/server logs). Still accepted for one
+// release so older clients keep working; logged at most once per IP per hour.
+const LEGACY_QUERY_AUTH_LOG_MS = 60 * 60 * 1000
+const legacyQueryAuthLoggedAt = new Map()
+
+function noteLegacyQueryAuth(req, reqUrl) {
+  const ip = String(req.socket?.remoteAddress || '').replace('::ffff:', '') || 'unknown'
+  const now = Date.now()
+  if (now - (legacyQueryAuthLoggedAt.get(ip) || 0) < LEGACY_QUERY_AUTH_LOG_MS) return
+  if (legacyQueryAuthLoggedAt.size > 2048) legacyQueryAuthLoggedAt.clear()
+  legacyQueryAuthLoggedAt.set(ip, now)
+  console.warn(`[auth] deprecated: credentials in URL query from ${ip} (${reqUrl.pathname}); upgrade the client`)
+}
+
+/**
+ * How a request is authorized: 'open' (no hub token configured), 'hub' (the hub token: the operator), 'account' (a
+ * valid account token: one tenant on a shared hub, with `accountId`), or null. Query credentials are deprecated.
+ */
+function resolveRequestAuth(req, reqUrl) {
+  if (!AUTH_TOKEN) return { kind: 'open', accountId: '' }
+  const proto = parseWsAuthProtocols(req.headers['sec-websocket-protocol'])
   const auth = req.headers.authorization || ''
-  if (qToken === AUTH_TOKEN || auth === `Bearer ${AUTH_TOKEN}`) return true
-  const accTok =
-    reqUrl.searchParams.get('accountToken') ||
+  if (proto.hubToken === AUTH_TOKEN || auth === `Bearer ${AUTH_TOKEN}`) return { kind: 'hub', accountId: '' }
+  const verifyAcc = (tok) =>
+    tok && typeof authService?.verifyAccountToken === 'function' ? authService.verifyAccountToken(tok) : null
+  const headerAccTok =
+    proto.accountToken ||
+    String(req.headers['x-account-token'] || '').trim() ||
     (typeof authService?.extractAccountToken === 'function' ? authService.extractAccountToken(req) : '')
-  if (accTok && typeof authService?.verifyAccountToken === 'function' && authService.verifyAccountToken(accTok)) {
-    return true
+  const headerAcc = verifyAcc(headerAccTok)
+  if (headerAcc) return { kind: 'account', accountId: String(headerAcc.accountId || '') }
+
+  const qToken = reqUrl.searchParams.get('token')
+  if (qToken && qToken === AUTH_TOKEN) {
+    noteLegacyQueryAuth(req, reqUrl)
+    return { kind: 'hub', accountId: '' }
   }
-  return false
+  const qAcc = verifyAcc(reqUrl.searchParams.get('accountToken'))
+  if (qAcc) {
+    noteLegacyQueryAuth(req, reqUrl)
+    return { kind: 'account', accountId: String(qAcc.accountId || '') }
+  }
+  return null
+}
+
+function checkAuthRequest(req, reqUrl) {
+  return Boolean(resolveRequestAuth(req, reqUrl))
 }
 
 // Relay credential helpers handled by relayPoolService (multi-node + Cloudflare Realtime TURN)
@@ -191,13 +243,65 @@ function sendJson(ws, payload) {
 }
 
 function findPeerByCodeId(codeId) {
-  const normalized = String(codeId || '').replace(/\s+/g, '')
+  const normalized = normalizeCodeId(codeId)
+  if (!normalized) return null
   for (const peer of peersByClientId.values()) {
-    if (peer.codeId.replace(/\s+/g, '') === normalized) {
+    // codeId is optional at register time; a code-less peer must not throw here (that killed the process).
+    if (normalizeCodeId(peer.codeId) === normalized) {
       return peer
     }
   }
   return null
+}
+
+function isPrivateOrLoopbackIp(ip) {
+  return /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$|fc|fd)/i.test(String(ip || ''))
+}
+
+/**
+ * The client's address for rate limiting. Behind a reverse proxy on a private address (nginx in front of the docker
+ * container), the proxy's X-Real-IP / first X-Forwarded-For hop; otherwise the socket address.
+ */
+function clientAddressFor(req, socketIp) {
+  if (!isPrivateOrLoopbackIp(socketIp)) return socketIp
+  const real = String(req.headers['x-real-ip'] || '').trim()
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()
+  return (real || fwd || socketIp).slice(0, 64)
+}
+
+const RESOLVE_MESSAGES = {
+  [ERROR_CODES.TARGET_UNAVAILABLE]: '未找到可连接的设备：请核对设备 ID 与验证码，并确认对方已开启远程协助',
+  [ERROR_CODES.RATE_LIMITED]: '尝试过于频繁，请稍后再试',
+}
+
+/**
+ * peer:resolve — find a device by its code. Your own account's (or workspace's, or a mutually trusted) device is
+ * returned like the peer list would; anyone else only when it accepts assist and the assist code matches, or when
+ * the caller already knows its public key, and then only the fields a session request needs. Every failure looks
+ * the same, and attempts are rate limited per caller and per target, so codes cannot be enumerated.
+ */
+function handlePeerResolve(ws, selfPeer, msg) {
+  const requestId = String(msg.requestId || '').slice(0, 64)
+  const fail = (code) =>
+    sendJson(ws, { type: WS_TYPES.PEER_RESOLVED, requestId, ok: false, code, message: RESOLVE_MESSAGES[code] })
+  const target = findPeerByCodeId(msg.codeId)
+  const path = target ? resolvePath(selfPeer, target, msg, { scoped: PEER_SCOPED }) : null
+  const ownSide = path === 'open' || path === 'account' || path === 'workspace' || path === 'trusted'
+  if (!ownSide) {
+    const key = limiterKeyFor(selfPeer)
+    if (resolveFailLimiter.blocked(key) || !resolveLimiter.hit(key)) return fail(ERROR_CODES.RATE_LIMITED)
+    if (!path || targetFailLimiter.blocked(target.clientId)) {
+      resolveFailLimiter.hit(key)
+      if (target) targetFailLimiter.hit(target.clientId)
+      return fail(ERROR_CODES.TARGET_UNAVAILABLE)
+    }
+  }
+  sendJson(ws, {
+    type: WS_TYPES.PEER_RESOLVED,
+    requestId,
+    ok: true,
+    peer: projectResolved(target, path, sanitizePeer),
+  })
 }
 
 function readBodyJson(req) {
@@ -237,22 +341,61 @@ const commercialExt = await loadCommercialExtension({
 })
 const authService = commercialExt.authService
 
+// A multi-tenant account hub (account mode behind a hub token, i.e. the public cloud) scopes the peer list per
+// account (see shared/hub/peerVisibility.mjs). A hub without a token is a LAN / zero-server hub anyone nearby can
+// join, and a community token hub is one tenant: both keep the full list. POLARIS_PEER_VISIBILITY=scoped forces
+// scoping on; =global turns it off (ops rollback only).
+const PEER_VISIBILITY_ENV = String(process.env.POLARIS_PEER_VISIBILITY || '').trim()
+const PEER_SCOPED =
+  PEER_VISIBILITY_ENV === 'scoped' ||
+  (PEER_VISIBILITY_ENV !== 'global' && Boolean(commercialExt.authEnabled) && Boolean(AUTH_TOKEN))
+if (commercialExt.authEnabled && !AUTH_TOKEN && !PEER_SCOPED) {
+  console.warn('[peers] account mode without EASYREMOTE_AUTH_TOKEN: every device sees every device (LAN hub mode)')
+}
+// P7 compatibility switch for the pre-P7 second-screen join (token, plaintext). Default on in P7, removed in P8. This
+// server does not run the v2 receiver handshake (cloud second screen stays on the token path until P8).
+const SECOND_SCREEN_LEGACY = !/^(0|false|off|no)$/i.test(String(process.env.POLARIS_LEGACY_SECOND_SCREEN ?? '1').trim())
+const hubCapabilities = () => ({
+  secondScreenLegacy: SECOND_SCREEN_LEGACY ? 1 : 0,
+  deviceCert: authService.deviceCertCapability ? 1 : 0,
+  peerScope: PEER_SCOPED ? 1 : 0,
+  peerResolve: 1,
+})
+
+// Abuse limits for reaching devices outside your account: device-code resolve and cross-account session requests.
+const resolveLimiter = createWindowLimiter({ max: 10, windowMs: 60_000 })
+const resolveFailLimiter = createWindowLimiter({ max: 20, windowMs: 60 * 60_000 })
+const targetFailLimiter = createWindowLimiter({ max: 10, windowMs: 10 * 60_000 })
+const strangerRequestLimiter = createWindowLimiter({ max: 10, windowMs: 60_000 })
+
+/** Rate-limit identity: the verified account, else the client address (behind a local reverse proxy, its header). */
+function limiterKeyFor(peer) {
+  return peer?.accountId ? `acc:${peer.accountId}` : `ip:${peer?.limitIp || peer?.ip || 'unknown'}`
+}
+
 const updateService = createUpdateService({
   authToken: AUTH_TOKEN,
   readBodyJson,
   sendHttpJson,
 })
 
+/** The peer list this viewer may receive (scoped per account on an account hub). */
+function peersListFor(viewer, index = buildPeerIndex(peersByClientId.values())) {
+  return visiblePeersFor(viewer, index, { scoped: PEER_SCOPED, sanitize: sanitizePeer })
+}
+
 broadcastPeers = () => {
-  const list = Array.from(peersByClientId.values())
-    .filter((p) => !p.ephemeral)
-    .map(sanitizePeer)
+  const index = buildPeerIndex(peersByClientId.values())
   for (const peer of peersByClientId.values()) {
     if (peer.ws.readyState === peer.ws.OPEN) {
       const offlineDevices = peer.ephemeral
         ? []
         : authService.getOfflineDevicesForAccount(peer.accountId)
-      peer.ws.send(JSON.stringify({ type: WS_TYPES.PEERS_LIST, peers: list, offlineDevices }))
+      const payload = JSON.stringify({ type: WS_TYPES.PEERS_LIST, peers: peersListFor(peer, index), offlineDevices })
+      // Scoped lists rarely change for most viewers; skip resending an identical one.
+      if (PEER_SCOPED && peer.lastPeersListPayload === payload) continue
+      peer.lastPeersListPayload = payload
+      peer.ws.send(payload)
     }
   }
 }
@@ -269,6 +412,7 @@ const secondScreenHub = createSecondScreenHub({
   sendJson,
   sendHttpJson,
   readBodyJson,
+  legacyMode: SECOND_SCREEN_LEGACY,
 })
 
 const localActionApi = createLocalActionApi({
@@ -288,36 +432,40 @@ function handleSessionRequest(ws, selfPeer, msg) {
     (msg.targetClientId && peersByClientId.get(msg.targetClientId)) ||
     findPeerByCodeId(msg.targetCodeId)
   if (!target) {
-    sendJson(ws, {
-      type: WS_TYPES.SESSION_ERROR,
-      sessionId: msg.sessionId,
-      code: ERROR_CODES.TARGET_OFFLINE,
-      message: '目标设备不在线或设备 ID 不存在',
-    })
-    return { ok: false, code: ERROR_CODES.TARGET_OFFLINE }
+    const limited = PEER_SCOPED && !strangerRequestLimiter.hit(limiterKeyFor(selfPeer))
+    const code = limited ? ERROR_CODES.RATE_LIMITED : ERROR_CODES.TARGET_OFFLINE
+    sendJson(ws, limited
+      ? { type: WS_TYPES.SESSION_ERROR, sessionId: msg.sessionId, code, message: RESOLVE_MESSAGES[code] }
+      : buildSessionGateError(msg.sessionId, code))
+    return { ok: false, code }
   }
 
-  const selfCodeClean = String(selfPeer.codeId || '').replace(/\s+/g, '')
-  const targetCodeClean = String(target.codeId || '').replace(/\s+/g, '')
+  const selfCodeClean = normalizeCodeId(selfPeer.codeId)
+  const targetCodeClean = normalizeCodeId(target.codeId)
   if (
     target.clientId === selfPeer.clientId ||
     (selfCodeClean && targetCodeClean && selfCodeClean === targetCodeClean)
   ) {
-    sendJson(ws, {
-      type: WS_TYPES.SESSION_ERROR,
-      sessionId: msg.sessionId,
-      code: ERROR_CODES.SELF_CONNECTION_FORBIDDEN,
-      message: '不能远控当前本机设备，请选择其他在线设备',
-    })
+    sendJson(ws, buildSessionGateError(msg.sessionId, ERROR_CODES.SELF_CONNECTION_FORBIDDEN))
     return { ok: false, code: ERROR_CODES.SELF_CONNECTION_FORBIDDEN }
   }
 
   const sameAccount = Boolean(
     selfPeer.accountId && target.accountId && selfPeer.accountId === target.accountId
   )
-  const sameWorkspace = Boolean(
-    selfPeer.workspaceId && target.workspaceId && selfPeer.workspaceId === target.workspaceId
-  )
+  const sameWorkspace = isSameWorkspace(selfPeer, target)
+  // On a scoped hub, a request to a device outside your account/workspace is rate limited and its gate failures
+  // all read "offline", so session:request cannot be used to probe codes or assist codes either.
+  const stranger = PEER_SCOPED && !sameAccount && !sameWorkspace
+  if (stranger && !strangerRequestLimiter.hit(limiterKeyFor(selfPeer))) {
+    sendJson(ws, {
+      type: WS_TYPES.SESSION_ERROR,
+      sessionId: msg.sessionId,
+      code: ERROR_CODES.RATE_LIMITED,
+      message: RESOLVE_MESSAGES[ERROR_CODES.RATE_LIMITED],
+    })
+    return { ok: false, code: ERROR_CODES.RATE_LIMITED }
+  }
   if (sameAccount && target.allowSameAccountControl === false) {
     sendJson(ws, {
       type: WS_TYPES.SESSION_ERROR,
@@ -335,37 +483,19 @@ function handleSessionRequest(ws, selfPeer, msg) {
     msg.requireCode && sameWorkspace && msg.peerAuth?.publicKeyHex && !msg.assistCode
   )
 
-  if (msg.requireCode && !bypassCodeForSameAccount && !bypassCodeForWorkspace) {
-    if (!target.allowAssist) {
-      sendJson(ws, {
-        type: WS_TYPES.SESSION_ERROR,
-        sessionId: msg.sessionId,
-        code: ERROR_CODES.ASSIST_DISABLED,
-        message: '被控端未开启「允许他人远程协助」',
-      })
-      return { ok: false, code: ERROR_CODES.ASSIST_DISABLED }
-    }
-    if (
-      target.assistCode &&
-      String(msg.assistCode || '').toUpperCase() !== target.assistCode.toUpperCase()
-    ) {
-      sendJson(ws, {
-        type: WS_TYPES.SESSION_ERROR,
-        sessionId: msg.sessionId,
-        code: ERROR_CODES.INVALID_CODE,
-        message: '设备验证码错误，请核对后重试',
-      })
-      return { ok: false, code: ERROR_CODES.INVALID_CODE }
-    }
+  const bypassCode = bypassCodeForSameAccount || bypassCodeForWorkspace
+  const rawGateError =
+    stranger && targetFailLimiter.blocked(target.clientId)
+      ? ERROR_CODES.TARGET_OFFLINE
+      : evaluateAssistGate({ msg, target, bypass: bypassCode })
+  if (rawGateError) {
+    const gateError = stranger ? ERROR_CODES.TARGET_OFFLINE : rawGateError
+    if (stranger) targetFailLimiter.hit(target.clientId)
+    sendJson(ws, buildSessionGateError(msg.sessionId, gateError))
+    return { ok: false, code: gateError }
   }
 
-  const matchedCode = Boolean(
-    msg.requireCode &&
-      !bypassCodeForSameAccount &&
-      !bypassCodeForWorkspace &&
-      target.assistCode &&
-      String(msg.assistCode || '').toUpperCase() === target.assistCode.toUpperCase()
-  )
+  const matchedCode = isMatchedAssistCode({ msg, target, bypass: bypassCode })
   const autoAccept = (sameAccount && target.allowSameAccountControl !== false) || matchedCode
   const reason = sameAccount
     ? 'same_account'
@@ -403,7 +533,8 @@ function handleSessionRequest(ws, selfPeer, msg) {
     sessionId: room.sessionId,
     fromClientId: selfPeer.clientId,
     fromVerifiedPublicKeyHex: selfPeer.verifiedPublicKeyHex || '',
-    fromAccountId: selfPeer.accountId || '',
+    // The host only compares it with its own account; a stranger's account id is not the host's business.
+    fromAccountId: !PEER_SCOPED || sameAccount ? selfPeer.accountId || '' : '',
     fromName: selfPeer.name,
     fromOs: selfPeer.os,
     fromPublicKeyHex: selfPeer.publicKeyHex || '',
@@ -489,19 +620,25 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname === API_PATHS.HEALTH && req.method === 'GET') {
-    const authed = checkAuthRequest(req, reqUrl)
-    if (!authed) {
+    const auth = resolveRequestAuth(req, reqUrl)
+    // No hostPeer / directEndpoints without credentials: on a shared hub they name some other user's device.
+    const publicHealth = {
+      ok: true,
+      service: 'easyremote-signaling',
+      edition: commercialExt.edition,
+      authEnabled: Boolean(commercialExt.authEnabled),
+      version: APP_VERSION,
+      turnEnabled: relayPool.hasAnyTurn(),
+      authMode: commercialExt.authEnabled ? 'account' : AUTH_TOKEN ? 'token' : 'open',
+      capabilities: hubCapabilities(),
+    }
+    if (!auth) return sendHttpJson(res, 200, { ...publicHealth, authenticated: false })
+    // A tenant on a shared hub sees its own device count, not the operator's stats.
+    if (PEER_SCOPED && auth.kind !== 'hub') {
       return sendHttpJson(res, 200, {
-        ok: true,
-        service: 'easyremote-signaling',
-        edition: commercialExt.edition,
-        authEnabled: Boolean(commercialExt.authEnabled),
-        version: APP_VERSION,
-        turnEnabled: relayPool.hasAnyTurn(),
-        directEndpoints: collectDirectConnectEndpoints({ port: PORT }),
-        hostPeer: getLocalHostPeerSummary(),
-        authMode: commercialExt.authEnabled ? 'account' : AUTH_TOKEN ? 'token' : 'open',
-        authenticated: false,
+        ...publicHealth,
+        authenticated: true,
+        clients: peersListFor({ accountId: auth.accountId }).length,
       })
     }
     return sendHttpJson(res, 200, {
@@ -518,6 +655,7 @@ const server = http.createServer(async (req, res) => {
       hostPeer: getLocalHostPeerSummary(),
       turnEnabled: relayPool.hasAnyTurn(),
       authMode: commercialExt.authEnabled ? 'account' : AUTH_TOKEN ? 'token' : 'open',
+      capabilities: hubCapabilities(),
       authenticated: true,
       database: authService.getDbStats?.() || null,
       rooms: roomManager.getSummary(),
@@ -525,9 +663,15 @@ const server = http.createServer(async (req, res) => {
     })
   }
 
-  if (!checkAuthRequest(req, reqUrl)) {
+  const requestAuth = resolveRequestAuth(req, reqUrl)
+  if (!requestAuth) {
     return sendHttpJson(res, 401, { ok: false, error: 'Unauthorized' })
   }
+  // On a shared hub an account token is one tenant: hub-wide operations (rooms between arbitrary devices, every
+  // device's preferences, probes from the hub) stay with the operator's hub token.
+  // ('open' on a scoped hub means scoping was forced without a hub token: then nobody is the operator.)
+  const tenantOnly = PEER_SCOPED && requestAuth.kind !== 'hub'
+  const operatorOnly = () => sendHttpJson(res, 403, { ok: false, code: ERROR_CODES.FORBIDDEN, error: 'Forbidden' })
 
   if (pathname === API_PATHS.ICE_CREDENTIALS && req.method === 'GET') {
     const user = reqUrl.searchParams.get('user') || 'easyremote'
@@ -552,11 +696,24 @@ const server = http.createServer(async (req, res) => {
   if (pathname === API_PATHS.DEVICE_LIST && req.method === 'GET') {
     return sendHttpJson(res, 200, {
       ok: true,
-      devices: Array.from(peersByClientId.values())
-        .filter((p) => !p.ephemeral)
-        .map(sanitizePeer),
+      devices: tenantOnly
+        ? peersListFor({ accountId: requestAuth.accountId })
+        : Array.from(peersByClientId.values())
+            .filter((p) => !p.ephemeral)
+            .map(sanitizePeer),
       serverTime: Date.now(),
     })
+  }
+
+  if (
+    tenantOnly &&
+    (pathname === API_PATHS.DEVICE_PREFERENCES ||
+      pathname === '/api/v1/room/create' ||
+      pathname === '/api/v1/room/join/share/by_code' ||
+      pathname === '/api/v2/room/share/control_mode' ||
+      pathname === '/api/v1/proxy/test')
+  ) {
+    return operatorOnly()
   }
 
   if (pathname === API_PATHS.DEVICE_PREFERENCES) {
@@ -654,7 +811,12 @@ const server = http.createServer(async (req, res) => {
   return sendHttpJson(res, 404, { error: 'Not found' })
 })
 
-const wss = new WebSocketServer({ server, maxPayload: 32 * 1024 * 1024, perMessageDeflate: false })
+const wss = new WebSocketServer({
+  server,
+  maxPayload: 32 * 1024 * 1024,
+  perMessageDeflate: false,
+  handleProtocols: selectWsAuthProtocol,
+})
 
 const FORWARDABLE_WS_TYPES = HUB_FORWARDABLE_TYPES
 
@@ -676,6 +838,7 @@ wss.on('connection', (ws, req) => {
 
   const remoteIp =
     (req.socket.remoteAddress || '127.0.0.1').replace('::ffff:', '') || '127.0.0.1'
+  const limitIp = clientAddressFor(req, remoteIp)
   let currentClientId = null
   const ssState = {
     attachedSecondScreenToken: null,
@@ -694,11 +857,16 @@ wss.on('connection', (ws, req) => {
     sess.hostStreamWs = ws
   }
 
-  const connAuth = {
-    nonce: createRegisterNonce(),
-    verifiedClientId: '',
-    verifiedPublicKeyHex: '',
-    pendingRegister: null,
+  const connAuth = createConnAuth(createRegisterNonce())
+  /** Holder view for shared/hub registerGate: the socket currently registered under clientId, as seen from ws. */
+  const holderView = (clientId) => {
+    const peer = peersByClientId.get(clientId)
+    if (!peer) return null
+    return {
+      isSelf: peer.ws === ws,
+      isOpen: peer.ws.readyState === peer.ws.OPEN,
+      verifiedPublicKeyHex: peer.verifiedPublicKeyHex || '',
+    }
   }
 
   sendJson(ws, {
@@ -709,6 +877,7 @@ wss.on('connection', (ws, req) => {
     turnAvailable: Boolean(TURN_URL && TURN_SECRET),
     streamerPolicy: evaluateStreamerPolicy({ role: 'controller' }),
     registerNonce: connAuth.nonce,
+    capabilities: hubCapabilities(),
   })
 
   /**
@@ -719,20 +888,9 @@ wss.on('connection', (ws, req) => {
     const regClientId = String(msg.clientId || '').trim()
     if (!regClientId) return
     const holder = peersByClientId.get(regClientId)
-    if (
-      holder &&
-      holder.ws !== ws &&
-      holder.ws.readyState === holder.ws.OPEN &&
-      holder.verifiedPublicKeyHex &&
-      !(connAuth.verifiedClientId === regClientId && connAuth.verifiedPublicKeyHex === holder.verifiedPublicKeyHex)
-    ) {
+    if (shouldParkRegister({ connAuth, clientId: regClientId, holder: holderView(regClientId) })) {
       connAuth.pendingRegister = { clientId: regClientId, msg }
-      sendJson(ws, {
-        type: REGISTER_PENDING_TYPE,
-        clientId: regClientId,
-        code: CLIENT_ID_IN_USE,
-        message: '该设备 ID 已由已验证设备占用，请完成设备密钥验证',
-      })
+      sendJson(ws, buildRegisterPending(regClientId))
       return
     }
     connAuth.pendingRegister = null
@@ -776,12 +934,15 @@ wss.on('connection', (ws, req) => {
       capabilities: msg.capabilities || {},
       abilityMap: msg.abilityMap || null,
       publicKeyHex: normalizePublicKeyHex(msg.publicKeyHex),
-      verifiedPublicKeyHex: connAuth.verifiedClientId === regClientId ? connAuth.verifiedPublicKeyHex : '',
+      verifiedPublicKeyHex: verifiedKeyFor(connAuth, regClientId),
       fingerprint: String(msg.fingerprint || '').trim(),
       workspaceId: String(msg.workspaceId || '').trim(),
       directEndpoints: sanitizeDirectEndpoints(msg.directEndpoints),
+      // Trusted-peer keys this device looks for (never echoed); mutual watches see each other on a scoped hub.
+      watchKeys: sanitizeWatchKeys(msg.watchKeys),
       status: activeHostRoom ? 'controlled' : existing?.status || 'online',
       ip: remoteIp,
+      limitIp,
       connectedAt: existing?.connectedAt || Date.now(),
     }
     peersByClientId.set(currentClientId, peer)
@@ -794,10 +955,7 @@ wss.on('connection', (ws, req) => {
       })
     }
     if (peer.ephemeral) {
-      const list = Array.from(peersByClientId.values())
-        .filter((p) => !p.ephemeral)
-        .map(sanitizePeer)
-      sendJson(ws, { type: WS_TYPES.PEERS_LIST, peers: list, offlineDevices: [] })
+      sendJson(ws, { type: WS_TYPES.PEERS_LIST, peers: peersListFor(peer), offlineDevices: [] })
     } else {
       authService.recordBoundDevice(peer)
       broadcastPeers()
@@ -805,28 +963,14 @@ wss.on('connection', (ws, req) => {
   }
 
   const applyRegisterAuth = (msg) => {
-    const targetId = String(connAuth.pendingRegister?.clientId || msg.clientId || currentClientId || '').trim()
-    const pub = verifyRegisterAuth({ registerAuth: msg.registerAuth, nonce: connAuth.nonce, clientId: targetId })
-    if (!pub) {
-      sendJson(ws, { type: REGISTER_AUTH_RESULT_TYPE, ok: false, clientId: targetId, error: 'invalid_register_auth' })
-      return
-    }
-    const holder = peersByClientId.get(targetId)
-    if (
-      holder &&
-      holder.ws !== ws &&
-      holder.ws.readyState === holder.ws.OPEN &&
-      holder.verifiedPublicKeyHex &&
-      holder.verifiedPublicKeyHex !== pub
-    ) {
-      sendJson(ws, { type: REGISTER_AUTH_RESULT_TYPE, ok: false, clientId: targetId, code: CLIENT_ID_IN_USE })
-      return
-    }
-    connAuth.verifiedClientId = targetId
-    connAuth.verifiedPublicKeyHex = pub
-    sendJson(ws, { type: REGISTER_AUTH_RESULT_TYPE, ok: true, clientId: targetId, verifiedPublicKeyHex: pub })
-    if (connAuth.pendingRegister && connAuth.pendingRegister.clientId === targetId) {
-      applyRegister(connAuth.pendingRegister.msg)
+    const targetId = resolveRegisterAuthTarget({ connAuth, msg, currentClientId })
+    const result = evaluateRegisterAuth({ connAuth, msg, targetId, holder: holderView(targetId) })
+    sendJson(ws, result.reply)
+    if (!result.ok) return
+    const pub = result.pub
+    const replay = acceptRegisterAuth(connAuth, targetId, pub)
+    if (replay) {
+      applyRegister(replay)
       return
     }
     const own = currentClientId === targetId ? peersByClientId.get(targetId) : null
@@ -931,8 +1075,14 @@ wss.on('connection', (ws, req) => {
       if (Array.isArray(msg.directEndpoints)) {
         selfPeer.directEndpoints = sanitizeDirectEndpoints(msg.directEndpoints)
       }
+      if (Array.isArray(msg.watchKeys)) selfPeer.watchKeys = sanitizeWatchKeys(msg.watchKeys)
       authService.recordBoundDevice(selfPeer)
       broadcastPeers()
+      return
+    }
+
+    if (msg.type === WS_TYPES.PEER_RESOLVE) {
+      handlePeerResolve(ws, selfPeer, msg)
       return
     }
 
@@ -1036,13 +1186,7 @@ wss.on('connection', (ws, req) => {
           })
         )
       } else if (msg.type === 'channel:rpc' && msg.requestId) {
-        sendJson(ws, {
-          type: 'channel:rpc_response',
-          requestId: msg.requestId,
-          fromClientId: msg.toClientId,
-          ok: false,
-          error: '对端设备已离线',
-        })
+        sendJson(ws, buildRpcPeerOffline(msg))
       }
     }
   })
@@ -1073,7 +1217,7 @@ wss.on('connection', (ws, req) => {
               type: WS_TYPES.SESSION_PEER_RECONNECTING,
               sessionId: room.sessionId,
               fromClientId: currentClientId,
-              graceMs: 12000,
+              graceMs: RECONNECT_GRACE_MS,
               message:
                 room.controllerClientId === currentClientId
                   ? '主控端网络波动，等待 12 秒内自动恢复...'
@@ -1116,7 +1260,7 @@ wss.on('connection', (ws, req) => {
           if (affectedRooms.length > 0) {
             broadcastPeers()
           }
-        }, 12000)
+        }, RECONNECT_GRACE_MS)
         timer.unref?.()
         peerReconnectGraceTimers.set(currentClientId, timer)
       }

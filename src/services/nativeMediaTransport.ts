@@ -7,6 +7,7 @@ import {
   unpackFecPacket,
   type UnpackedFecPacket,
 } from '../../shared/fecCodec.mjs'
+import { buildWsAuthProtocols, splitWsAuthUrl } from '../../shared/wsAuth.mjs'
 
 /**
  * Zero-Base64 binary media transport over `/api/v1/tunnel-ws` and fragmented WebRTC media DataChannels
@@ -424,9 +425,26 @@ export class WebRtcBinaryMediaReassembler {
   }
 }
 
+/** Y1 L3: decrypts tunnel records in arrival order (tunnelCryptoWeb opener). */
+export interface TunnelRecordOpener {
+  open(record: Uint8Array): Promise<{ type: number; plaintext: Uint8Array }>
+}
+
 export class NativeMediaTransportClient {
   private ws: WebSocket | null = null
   private closed = false
+  /** Y1 L3 (networking.md D7): set when the session is bound; every frame is then an AES-GCM record. */
+  private opener: Promise<TunnelRecordOpener> | null = null
+  private openChain: Promise<void> = Promise.resolve()
+
+  /** Call before connect(). A frame that fails to decrypt closes the tunnel: nothing unauthenticated is decoded. */
+  enableDecryption(opener: Promise<TunnelRecordOpener>) {
+    this.opener = opener
+  }
+
+  get encrypted(): boolean {
+    return Boolean(this.opener)
+  }
 
   connect(
     url: string,
@@ -436,7 +454,10 @@ export class NativeMediaTransportClient {
     this.close()
     if (!url) return
     this.closed = false
-    const ws = new WebSocket(url)
+    // Credentials ride in the subprotocol list, never in the URL that goes on the wire.
+    const target = splitWsAuthUrl(url)
+    const protocols = buildWsAuthProtocols(target)
+    const ws = protocols.length > 0 ? new WebSocket(target.url, protocols) : new WebSocket(target.url)
     ws.binaryType = 'arraybuffer'
     this.ws = ws
 
@@ -448,8 +469,28 @@ export class NativeMediaTransportClient {
     ws.onmessage = (ev) => {
       if (this.closed || this.ws !== ws) return
       if (!(ev.data instanceof ArrayBuffer)) return
-      const pkt = unpackTunnelMediaFrame(ev.data)
-      if (pkt) onPacket(pkt)
+      const openerP = this.opener
+      if (!openerP) {
+        const pkt = unpackTunnelMediaFrame(ev.data)
+        if (pkt) onPacket(pkt)
+        return
+      }
+      const record = new Uint8Array(ev.data)
+      this.openChain = this.openChain.then(async () => {
+        if (this.closed || this.ws !== ws) return
+        try {
+          const { plaintext } = await (await openerP).open(record)
+          const pkt = unpackTunnelMediaFrame(plaintext)
+          if (pkt && !this.closed && this.ws === ws) onPacket(pkt)
+        } catch {
+          // Forged, replayed, reordered or plaintext: close rather than decode anything unauthenticated.
+          try {
+            ws.close(4401, 'e2e_record_rejected')
+          } catch {
+            // ignore close error
+          }
+        }
+      })
     }
 
     ws.onerror = () => {

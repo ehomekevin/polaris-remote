@@ -38,6 +38,8 @@ export function buildDiscoveryBeacon({
   requiresAuth = false,
   isPeerHost = false,
   capabilities = {},
+  // P7: fingerprint of the host's receiver-facing P-256 key, so a TV can prefer the host it pinned.
+  receiverKeyFp = '',
   ts = Date.now(),
 } = {}) {
   return {
@@ -61,7 +63,11 @@ export function buildDiscoveryBeacon({
     capabilities: {
       secondScreen: true,
       secondScreenPairing: Boolean(capabilities.secondScreenPairing),
+      ...(Number(capabilities.receiverTrust) > 0 ? { receiverTrust: Number(capabilities.receiverTrust) } : {}),
+      // D4b: this computer takes TV remote connections on /tv-remote-ws.
+      ...(Number(capabilities.tvRemote) > 0 ? { tvRemote: Number(capabilities.tvRemote) } : {}),
     },
+    ...(receiverKeyFp ? { receiverKeyFp: String(receiverKeyFp) } : {}),
     ts,
   }
 }

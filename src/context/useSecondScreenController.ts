@@ -6,9 +6,18 @@ import {
   createSecondScreenStateMachine,
   type SecondScreenFsmState,
 } from '../../shared/stateMachines.mjs'
+import { isAllowedIceCandidate, scrubSdpCandidates } from '../../shared/iceCandidateFilter.mjs'
+import { computeMobileControllerDisplaySpec } from '../../shared/mobileResolution.mjs'
 import { createSecondScreenSession, deleteSecondScreenSession } from '../services/apiClient'
 import { SignalingClient } from '../services/signalingClient'
 import { AppSettings, SecondScreenScaleMode, SecondScreenState, ToastItem } from '../types/remote'
+
+/** Display-size step per scale mode, the same one the iOS controller uses (phone short side 480 / 540 / 648 pt). */
+export const SECOND_SCREEN_SIZE_FACTOR: Record<SecondScreenScaleMode, number> = {
+  large: 0.889,
+  balanced: 1,
+  compact: 1.2,
+}
 
 export function computeVirtualDisplaySpec(
   screen: {
@@ -31,7 +40,7 @@ export function computeVirtualDisplaySpec(
   const orientation: 'landscape' | 'portrait' = isLandscape ? 'landscape' : 'portrait'
   const cssShort = Math.min(cssW, cssH)
   const isPhone = cssShort < 520
-  const mode: SecondScreenScaleMode = scaleModeOverride || screen.scaleMode || (isPhone ? 'large' : 'balanced')
+  const mode: SecondScreenScaleMode = scaleModeOverride || screen.scaleMode || 'balanced'
   const longPhys = Math.max(physW, physH)
   const shortPhys = Math.max(1, Math.min(physW, physH))
   const aspect = longPhys / shortPhys
@@ -106,6 +115,18 @@ export function computeVirtualDisplaySpec(
       orientation,
       scaleMode: mode,
     }
+  }
+
+  if (hiDPI && cssShort < 900) {
+    // Phones and tablets: the same sizing as remote control, so a phone gets the same desktop either way.
+    const sp = computeMobileControllerDisplaySpec({
+      cssWidth: cssW,
+      cssHeight: cssH,
+      dpr: Math.max(2, dpr),
+      hiDPI: true,
+      sizeFactor: SECOND_SCREEN_SIZE_FACTOR[mode] ?? 1,
+    })
+    return { width: sp.logicalWidth, height: sp.logicalHeight, orientation, scaleMode: mode }
   }
 
   let shortLogical: number
@@ -690,13 +711,17 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
       const key = receiverId || 'default'
 
       if (signal.kind === 'request') {
+        // The request can race the join that creates the display; never fall back to capturing the main screen.
+        if (!ssDisplayAttachedRef.current && ssAttachPromiseRef.current) await ssAttachPromiseRef.current
+        const cur = secondScreenRef.current
+        if (!ssDisplayAttachedRef.current || cur.token !== token) return
         stopSecondScreenRtcPeers(key)
-        const did = Number(ss.virtualDisplayId || 0)
+        const did = Number(cur.virtualDisplayId || 0)
         const stream = await acquireSecondScreenRtcStream(
           did,
-          ss.pixelWidth || (ss.width || 1280) * 2,
-          ss.pixelHeight || (ss.height || 720) * 2,
-          ss.frameRate || 60
+          cur.pixelWidth || (cur.width || 1280) * 2,
+          cur.pixelHeight || (cur.height || 720) * 2,
+          cur.frameRate || 60
         )
         const videoTrack = stream?.getVideoTracks()[0]
         if (!stream || !videoTrack) return
@@ -764,7 +789,8 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
         }
 
         pc.onicecandidate = (ev) => {
-          if (ev.candidate) {
+          // Never hand the receiver a TUN proxy (Fake-IP 198.18/15) or link-local host candidate: it is unreachable.
+          if (ev.candidate && isAllowedIceCandidate(ev.candidate)) {
             ssSend({
               type: 'second_screen:rtc',
               token,
@@ -795,8 +821,9 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
       const entry = secondScreenRtcPeersRef.current.get(key)
       if (!entry) return
       if (signal.kind === 'answer' && signal.sdp) {
-        await entry.pc.setRemoteDescription(new RTCSessionDescription(signal.sdp)).catch(() => {})
-      } else if (signal.kind === 'ice' && signal.candidate) {
+        const answer = { type: signal.sdp.type, sdp: scrubSdpCandidates(signal.sdp.sdp) }
+        await entry.pc.setRemoteDescription(new RTCSessionDescription(answer)).catch(() => {})
+      } else if (signal.kind === 'ice' && signal.candidate && isAllowedIceCandidate(signal.candidate)) {
         await entry.pc.addIceCandidate(new RTCIceCandidate(signal.candidate)).catch(() => {})
       }
     },
@@ -845,11 +872,10 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
 
       const transport = ssTransportRef.current
       const keyQ = transport?.hostKey ? `&ssKey=${encodeURIComponent(transport.hostKey)}` : ''
-      let directWsUrl: string
-      if (transport?.mode === 'lan') {
-        // Own LAN hub: loopback host stream authenticated by the per-session hostKey only.
-        directWsUrl = `ws://127.0.0.1:${transport.port}/second-screen-host-ws?ssToken=${encodeURIComponent(token)}${keyQ}`
-      } else {
+      let directWsUrl = ''
+      // P7: on this device's own LAN hub the main process attaches the host stream in-process (no socket, no key).
+      const lanHostStream = transport?.mode === 'lan'
+      if (!lanHostStream) {
         const httpBase = transport?.httpBase || signalingRef.current?.getHttpBaseUrl() || DEFAULT_LOCAL_HTTP_URL
         const wsBase = httpBase.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:')
         const tokAuth = signalingToken ? `&token=${encodeURIComponent(signalingToken)}` : ''
@@ -871,6 +897,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
           quality: 0.8,
           directWsUrl,
           directToken: token,
+          lanHostStream,
         })
         if (!startRes?.ok) {
           await startSecondScreenElectronFallback(token, virtualDisplayId, capW, capH, fps)
@@ -916,6 +943,8 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
     ) => {
       const ss = secondScreenRef.current
       if (!ss.active || !ss.token) return
+      // No receiver yet means no display to resize: the next attach reads the new settings from state.
+      if (!ssDisplayAttachedRef.current) return
       if (secondScreenReconfigBusyRef.current) return
       if (!secondScreenFsmRef.current.canTransition(SECOND_SCREEN_STATES.RECONFIGURING)) return
       secondScreenReconfigBusyRef.current = true
@@ -925,7 +954,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
         const fps = ss.frameRate || 60
         const codec = ss.codec || 'jpeg'
         const hiDPI = ss.hiDPI !== false
-        const minSide = hiDPI ? 540 : 480
+        const minSide = 480
         const maxSide = hiDPI ? 3008 : 3840
         const w = Math.min(maxSide, Math.max(minSide, Math.round(targetW) & ~1))
         const h = Math.min(maxSide, Math.max(minSide, Math.round(targetH) & ~1))
@@ -1021,11 +1050,22 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
           }
         }
 
+        if (ss.virtualDisplayId) {
+          // Never remove and recreate a live display to resize it (display churn is what froze the Mac before): the
+          // main process already put the previous mode back, so keep streaming it and say so.
+          ssSend({
+            type: 'second_screen:toast',
+            token,
+            level: 'warn',
+            message: `未能切换到 ${w}×${h}，已保持当前分辨率`,
+          })
+          pushToast('warning', `副屏未能切换到 ${w}×${h}，已保持当前分辨率 ${ss.width || '?'}×${ss.height || '?'}`)
+          return
+        }
+
+        // Only reached without a virtual display (main-screen capture on platforms that have none).
         stopSecondScreenFallback()
         await window.easyRemoteNative?.stopNativeMediaStream?.(`ss_${token}`).catch(() => {})
-        if (ss.virtualDisplayId && window.easyRemoteNative?.removeVirtualDisplay) {
-          await window.easyRemoteNative.removeVirtualDisplay(ss.virtualDisplayId).catch(() => {})
-        }
 
         const scrForModes = receiverScr || ss.receiverDevice
         const extraModes = scrForModes ? computeScaleModesForOrientation(scrForModes, hiDPI) : undefined
@@ -1107,7 +1147,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
           const nextSpec = computeVirtualDisplaySpec(
             pending,
             secondScreenRef.current.hiDPI !== false,
-            (pending.scaleMode as SecondScreenScaleMode | undefined) || secondScreenRef.current.scaleMode
+            secondScreenRef.current.scaleMode || 'balanced'
           )
           const curW = Number(secondScreenRef.current.width || 0)
           const curH = Number(secondScreenRef.current.height || 0)
@@ -1147,6 +1187,237 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
     reconfigureSecondScreenRef.current = reconfigureWirelessSecondScreenDisplay
   }, [reconfigureSecondScreenRef, reconfigureWirelessSecondScreenDisplay])
 
+  /**
+   * Virtual display lifecycle, kept apart from the session: opening the second screen only creates the session (token,
+   * lanUrl, QR). The display is created when a receiver joins (`attachSecondScreenDisplay`) and removed when the last
+   * one leaves (`detachSecondScreenDisplay`) or the session stops — a host with no receiver never touches its displays.
+   */
+  const ssSessionTokenRef = useRef<string>('')
+  /** Manual-mode size requested at start, oriented at attach time. */
+  const ssManualSizeRef = useRef<{ width: number; height: number }>({ width: 1920, height: 1080 })
+  /** Serialises attach / detach so a quick join -> leave -> join never interleaves display create and remove. */
+  const ssDisplayOpRef = useRef<Promise<void>>(Promise.resolve())
+  /** Resolves when the queued attach finishes; RTC requests that race the join wait on it. */
+  const ssAttachPromiseRef = useRef<Promise<void> | null>(null)
+  const ssDisplayAttachedRef = useRef(false)
+
+  const runDisplayOp = (op: () => Promise<void>): Promise<void> => {
+    const next = ssDisplayOpRef.current.then(op, op).catch((err) => {
+      console.warn('[SecondScreen] display op failed:', err)
+    })
+    ssDisplayOpRef.current = next
+    return next
+  }
+
+  const waitForReconfigureIdle = async () => {
+    for (let i = 0; i < 200 && secondScreenReconfigBusyRef.current; i++) {
+      await new Promise((r) => window.setTimeout(r, 50))
+    }
+  }
+
+  const attachSecondScreenDisplay = useCallback(
+    (scr?: Record<string, any> | null, scaleOverride?: SecondScreenScaleMode): Promise<void> => {
+      const token = ssSessionTokenRef.current
+      if (!token) return Promise.resolve()
+      if (ssAttachPromiseRef.current) {
+        // A second report while the first attach is still running: apply it once the display exists.
+        if (scr) secondScreenPendingScreenRef.current = scr
+        return ssAttachPromiseRef.current
+      }
+      const p = runDisplayOp(async () => {
+        const alive = () => ssSessionTokenRef.current === token
+        if (!alive() || ssDisplayAttachedRef.current) return
+        const ss = secondScreenRef.current
+        const fps = ss.frameRate || 60
+        const codec = ss.codec || 'h264'
+        const hiDPI = ss.hiDPI !== false
+        const scaleMode = scaleOverride || ss.scaleMode || 'balanced'
+        let w: number
+        let h: number
+        let orientation: 'landscape' | 'portrait' = ss.direction
+        if (ss.resolutionMode !== 'manual' && scr) {
+          const spec = computeVirtualDisplaySpec(scr, hiDPI, scaleMode)
+          w = spec.width
+          h = spec.height
+          orientation = spec.orientation
+        } else {
+          const base = ssManualSizeRef.current
+          const isLandscape = orientation === 'landscape'
+          w = (isLandscape ? Math.max(base.width, base.height) : Math.min(base.width, base.height)) & ~1
+          h = (isLandscape ? Math.min(base.width, base.height) : Math.max(base.width, base.height)) & ~1
+        }
+        transitionSecondScreen(SECOND_SCREEN_STATES.PROVISIONING, { reason: 'receiver_joined', width: w, height: h })
+        setSecondScreen((prev) => (prev.token === token ? { ...prev, connecting: true } : prev))
+
+        let virtualDisplayId = 0
+        let actualLogW = w
+        let actualLogH = h
+        let actualPixW = hiDPI ? w * 2 : w
+        let actualPixH = hiDPI ? h * 2 : h
+        try {
+          if (window.easyRemoteNative?.createVirtualDisplay) {
+            const vres = await window.easyRemoteNative.createVirtualDisplay({
+              width: w,
+              height: h,
+              refreshRate: fps,
+              hiDPI,
+              name: 'EasyRemote 无线副屏',
+              extraModes: scr && ss.resolutionMode !== 'manual' ? computeScaleModesForOrientation(scr, hiDPI) : undefined,
+            })
+            if (vres?.ok && vres.displayId) {
+              virtualDisplayId = vres.displayId
+              actualLogW = Number(vres.logicalWidth || w)
+              actualLogH = Number(vres.logicalHeight || h)
+              actualPixW = Number(vres.pixelWidth || (hiDPI ? actualLogW * 2 : actualLogW))
+              actualPixH = Number(vres.pixelHeight || (hiDPI ? actualLogH * 2 : actualLogH))
+            }
+          }
+          if (!alive()) {
+            // The session stopped while the display was being created: never leave it behind.
+            if (virtualDisplayId) await window.easyRemoteNative?.removeVirtualDisplay?.(virtualDisplayId).catch(() => {})
+            return
+          }
+
+          // Patch rather than replace: the join that triggered this also queued clientConnected / receiverDevice.
+          const patch: Partial<SecondScreenState> = {
+            connecting: false,
+            direction: orientation,
+            virtualDisplayId,
+            displayAttached: true,
+            width: actualLogW,
+            height: actualLogH,
+            pixelWidth: actualPixW,
+            pixelHeight: actualPixH,
+            scaleMode,
+            framesSent: 0,
+            captureEngine: 'native',
+            lastError: undefined,
+          }
+          secondScreenRef.current = { ...secondScreenRef.current, ...patch }
+          setSecondScreen((prev) => (prev.token === token ? { ...prev, ...patch } : prev))
+          ssDisplayAttachedRef.current = true
+
+          // Tell the hub (and through it, the receivers) the real display before frames start flowing.
+          ssSend({
+            type: 'second_screen:reconfigured',
+            token,
+            virtualDisplayId,
+            width: actualLogW,
+            height: actualLogH,
+            fps,
+            orientation,
+          })
+          await startSecondScreenCapturePipeline(token, virtualDisplayId, actualLogW, actualLogH, fps, codec, actualPixW, actualPixH)
+          if (!alive()) return
+          pushToast(
+            'success',
+            virtualDisplayId
+              ? `已创建虚拟副屏 (Display ID: ${virtualDisplayId})：逻辑 ${actualLogW}×${actualLogH}`
+              : '接收端已接入，正在推送主屏画面'
+          )
+        } catch (err: any) {
+          await window.easyRemoteNative?.stopNativeMediaStream?.(`ss_${token}`).catch(() => {})
+          if (virtualDisplayId) await window.easyRemoteNative?.removeVirtualDisplay?.(virtualDisplayId).catch(() => {})
+          ssDisplayAttachedRef.current = false
+          const msg = err?.message || '创建虚拟副屏失败'
+          setSecondScreen((prev) =>
+            prev.token === token
+              ? { ...prev, connecting: false, displayAttached: false, virtualDisplayId: undefined, lastError: msg }
+              : prev
+          )
+          if (alive()) {
+            transitionSecondScreen(SECOND_SCREEN_STATES.WAITING_RECEIVER, { reason: 'attach_failed' })
+            ssSend({ type: 'second_screen:error', token, message: msg })
+          }
+          pushToast('error', `创建虚拟副屏失败：${msg}`)
+        }
+      })
+      ssAttachPromiseRef.current = p
+      void p.finally(() => {
+        if (ssAttachPromiseRef.current === p) ssAttachPromiseRef.current = null
+        const pending = secondScreenPendingScreenRef.current
+        const cur = secondScreenRef.current
+        if (!pending || !ssDisplayAttachedRef.current || cur.resolutionMode === 'manual') return
+        secondScreenPendingScreenRef.current = null
+        const spec = computeVirtualDisplaySpec(pending, cur.hiDPI !== false, cur.scaleMode || 'balanced')
+        if (
+          Math.abs(spec.width - Number(cur.width || 0)) > 16 ||
+          Math.abs(spec.height - Number(cur.height || 0)) > 16 ||
+          spec.orientation !== cur.direction ||
+          spec.scaleMode !== cur.scaleMode
+        ) {
+          void reconfigureSecondScreenRef.current?.(spec.width, spec.height, spec.orientation, spec.scaleMode, pending)
+        }
+      })
+      return p
+    },
+    [
+      pushToast,
+      reconfigureSecondScreenRef,
+      secondScreenPendingScreenRef,
+      secondScreenRef,
+      setSecondScreen,
+      startSecondScreenCapturePipeline,
+      transitionSecondScreen,
+    ]
+  )
+
+  const detachSecondScreenDisplay = useCallback(
+    (reason: string = 'last_receiver_left'): Promise<void> => {
+      const token = ssSessionTokenRef.current
+      if (!token) return Promise.resolve()
+      return runDisplayOp(async () => {
+        if (ssSessionTokenRef.current !== token || !ssDisplayAttachedRef.current) return
+        await waitForReconfigureIdle()
+        if (ssSessionTokenRef.current !== token) return
+        ssDisplayAttachedRef.current = false
+        secondScreenPendingScreenRef.current = null
+        stopSecondScreenRtcPeers()
+        stopSecondScreenFallback()
+        await window.easyRemoteNative?.stopNativeMediaStream?.(`ss_${token}`).catch(() => {})
+        const ss = secondScreenRef.current
+        if (ss.virtualDisplayId) {
+          await window.easyRemoteNative?.removeVirtualDisplay?.(ss.virtualDisplayId).catch(() => {})
+        }
+        secondScreenFramesRef.current = 0
+        const patch: Partial<SecondScreenState> = {
+          virtualDisplayId: undefined,
+          displayAttached: false,
+          pixelWidth: undefined,
+          pixelHeight: undefined,
+          framesSent: 0,
+          captureEngine: undefined,
+        }
+        secondScreenRef.current = { ...secondScreenRef.current, ...patch }
+        setSecondScreen((prev) => (prev.token === token ? { ...prev, ...patch } : prev))
+        // Reset the hub's view so input from the next receiver is never routed to a display that no longer exists.
+        ssSend({
+          type: 'second_screen:reconfigured',
+          token,
+          virtualDisplayId: 0,
+          width: ss.width || 1920,
+          height: ss.height || 1080,
+          fps: ss.frameRate || 60,
+          orientation: ss.direction,
+        })
+        if (!transitionSecondScreen(SECOND_SCREEN_STATES.WAITING_RECEIVER, { reason })) {
+          secondScreenFsmRef.current.reset(SECOND_SCREEN_STATES.WAITING_RECEIVER)
+        }
+        pushToast('info', '接收端已全部断开，已移除虚拟副屏，等待重新扫码接入')
+      })
+    },
+    [
+      pushToast,
+      secondScreenFramesRef,
+      secondScreenPendingScreenRef,
+      secondScreenRef,
+      setSecondScreen,
+      stopSecondScreenFallback,
+      stopSecondScreenRtcPeers,
+      transitionSecondScreen,
+    ]
+  )
+
   const startWirelessSecondScreen = useCallback(
     async (
       opts: {
@@ -1169,7 +1440,12 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
           secondScreenFsmRef.current.reset(SECOND_SCREEN_STATES.IDLE)
         }
       }
+      // Invalidate any attach still in flight for the previous session before tearing it down.
+      ssSessionTokenRef.current = ''
+      ssDisplayAttachedRef.current = false
+      secondScreenPendingScreenRef.current = null
       const prevSs = secondScreenRef.current
+      stopSecondScreenRtcPeers()
       if (prevSs.token) {
         await window.easyRemoteNative?.stopNativeMediaStream?.(`ss_${prevSs.token}`).catch(() => {})
         await deleteSessionOnTransport(ssTransportRef.current, prevSs.token)
@@ -1184,6 +1460,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
       const nextScaleMode = opts.scaleMode || secondScreenRef.current.scaleMode || 'balanced'
       const baseW = opts.width || 1920
       const baseH = opts.height || 1080
+      ssManualSizeRef.current = { width: baseW, height: baseH }
       const isLandscape = secondScreenRef.current.direction === 'landscape'
       const w = (isLandscape ? Math.max(baseW, baseH) : Math.min(baseW, baseH)) & ~1
       const h = (isLandscape ? Math.min(baseW, baseH) : Math.max(baseW, baseH)) & ~1
@@ -1202,33 +1479,13 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
         lastError: undefined,
       }))
       try {
-        let virtualDisplayId = 0
-        let actualLogW = w
-        let actualLogH = h
-        let actualPixW = hiDPI ? w * 2 : w
-        let actualPixH = hiDPI ? h * 2 : h
-        if (window.easyRemoteNative?.createVirtualDisplay) {
-          const vres = await window.easyRemoteNative.createVirtualDisplay({
-            width: w,
-            height: h,
-            refreshRate: fps,
-            hiDPI,
-            name: 'EasyRemote 无线副屏',
-          })
-          if (vres.ok && vres.displayId) {
-            virtualDisplayId = vres.displayId
-            actualLogW = Number(vres.logicalWidth || w)
-            actualLogH = Number(vres.logicalHeight || h)
-            actualPixW = Number(vres.pixelWidth || (hiDPI ? actualLogW * 2 : actualLogW))
-            actualPixH = Number(vres.pixelHeight || (hiDPI ? actualLogH * 2 : actualLogH))
-          }
-        }
-
+        // No virtual display yet: the session only carries the requested size; the real display is reported with
+        // second_screen:reconfigured once a receiver joins and it exists.
         const sessionBody = {
           hostClientId: clientId,
-          virtualDisplayId,
-          width: actualLogW,
-          height: actualLogH,
+          virtualDisplayId: 0,
+          width: w,
+          height: h,
           fps,
           orientation: secondScreenRef.current.direction,
         }
@@ -1270,28 +1527,30 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
           connecting: false,
           token,
           lanUrl,
-          virtualDisplayId,
-          width: actualLogW,
-          height: actualLogH,
-          pixelWidth: actualPixW,
-          pixelHeight: actualPixH,
+          virtualDisplayId: undefined,
+          displayAttached: false,
+          width: undefined,
+          height: undefined,
+          pixelWidth: undefined,
+          pixelHeight: undefined,
           hiDPI,
           codec,
           frameRate: fps,
           resolutionMode: resMode,
           scaleMode: nextScaleMode,
           framesSent: 0,
-          captureEngine: 'native',
+          captureEngine: undefined,
           lastError: undefined,
           clientConnected: false,
           receiverDevice: undefined,
         }
         secondScreenRef.current = nextState
         setSecondScreen(nextState)
-
-        await startSecondScreenCapturePipeline(token, virtualDisplayId, actualLogW, actualLogH, fps, codec, actualPixW, actualPixH)
-        pushToast('success', `无线副屏已启动 (Display ID: ${virtualDisplayId || '主屏'})，扫码即可扩展`)
+        ssSessionTokenRef.current = token
+        transitionSecondScreen(SECOND_SCREEN_STATES.WAITING_RECEIVER, { reason: 'session_ready' })
+        pushToast('success', '无线副屏已开启，扫码接入后才会创建虚拟显示器')
       } catch (err: any) {
+        ssSessionTokenRef.current = ''
         if (!transitionSecondScreen(SECOND_SCREEN_STATES.IDLE, { reason: 'start_failed' })) {
           secondScreenFsmRef.current.reset(SECOND_SCREEN_STATES.IDLE)
         }
@@ -1299,6 +1558,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
           ...p,
           connecting: false,
           active: false,
+          displayAttached: false,
           lastError: err?.message || '启动无线副屏失败',
         }))
         pushToast('error', `启动无线副屏失败：${err?.message || '未知错误'}`)
@@ -1307,13 +1567,15 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
     [
       clientId,
       pushToast,
+      secondScreenPendingScreenRef,
       secondScreenRef,
       setSecondScreen,
       signalingRef,
       signalingToken,
       accountToken,
-      startSecondScreenCapturePipeline,
       stopSecondScreenFallback,
+      stopSecondScreenRtcPeers,
+      transitionSecondScreen,
     ]
   )
 
@@ -1422,6 +1684,10 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
     if (secondScreenFsmRef.current.getState() !== SECOND_SCREEN_STATES.IDLE) {
       transitionSecondScreen(SECOND_SCREEN_STATES.STOPPING, { reason: 'stop' })
     }
+    // Invalidate the session first so an attach still creating the display removes it instead of keeping it.
+    ssSessionTokenRef.current = ''
+    const hadDisplay = ssDisplayAttachedRef.current
+    ssDisplayAttachedRef.current = false
     stopSecondScreenRtcPeers()
     stopSecondScreenFallback()
     secondScreenPendingScreenRef.current = null
@@ -1446,13 +1712,14 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
       token: undefined,
       lanUrl: undefined,
       virtualDisplayId: undefined,
+      displayAttached: false,
       captureEngine: undefined,
       lastError: undefined,
     }))
     if (!transitionSecondScreen(SECOND_SCREEN_STATES.IDLE, { reason: 'stopped' })) {
       secondScreenFsmRef.current.reset(SECOND_SCREEN_STATES.IDLE)
     }
-    pushToast('info', '已关闭无线副屏并释放 macOS 虚拟显示器')
+    pushToast('info', hadDisplay || ss.virtualDisplayId ? '已关闭无线副屏并释放 macOS 虚拟显示器' : '已关闭无线副屏')
   }, [
     pushToast,
     secondScreenFramesRef,
@@ -1518,6 +1785,8 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
   )
 
   return {
+    attachSecondScreenDisplay,
+    detachSecondScreenDisplay,
     decideSecondScreenPair,
     getSecondScreenFsmState,
     stopSecondScreenFallback,

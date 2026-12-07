@@ -17,7 +17,11 @@ export function computeMobileControllerDisplaySpec({
   dpr = 1,
   hiDPI = true,
   coarsePointer = false,
+  sizeFactor = 1,
 } = {}) {
+  // Display-size step shared with the iOS controller and the wireless second screen: 0.889 / 1 / 1.2 give a phone
+  // 480 / 540 / 648 pt on its short side (larger text / default / more space). 1 keeps the original sizing.
+  const factor = Math.min(2, Math.max(0.5, Number(sizeFactor) || 1))
   const cssW = Math.max(320, Math.round(Number(cssWidth) || 0) || 1280)
   const cssH = Math.max(320, Math.round(Number(cssHeight) || 0) || 720)
   const safeDpr = Math.max(1, Number(dpr) || 1)
@@ -49,16 +53,17 @@ export function computeMobileControllerDisplaySpec({
     }
   }
 
+  const minShort = Math.min(540, Math.round(540 * factor) & ~1)
   let shortLogical = isPhone
-    ? 540
-    : Math.max(600, Math.min(1200, Math.round(shortCss) & ~1))
+    ? Math.round(540 * factor) & ~1
+    : Math.max(600, Math.min(1200, Math.round(shortCss * factor) & ~1))
   let longLogical = Math.round(shortLogical * aspect) & ~1
   if (longLogical > 2048) {
     longLogical = 2048
-    shortLogical = Math.max(540, Math.round(longLogical / aspect) & ~1)
+    shortLogical = Math.max(minShort, Math.round(longLogical / aspect) & ~1)
   }
-  shortLogical = Math.max(540, shortLogical & ~1)
-  longLogical = Math.max(540, longLogical & ~1)
+  shortLogical = Math.max(minShort, shortLogical & ~1)
+  longLogical = Math.max(minShort, longLogical & ~1)
 
   const logicalWidth = (isLandscape ? longLogical : shortLogical) & ~1
   const logicalHeight = (isLandscape ? shortLogical : longLogical) & ~1

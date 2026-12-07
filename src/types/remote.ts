@@ -66,6 +66,12 @@ export interface ControlledSessionBannerState {
   mode: 'control' | 'view'
   sameAccount: boolean
   startedAt: number
+  /** Y1: identity level of the controller, as this host bound it. */
+  identityLevel?: 'verified' | 'session' | 'unverified'
+  e2eVerificationCode?: string
+  /** D4b: 'tv' = a paired TV controlling the main screen over TV remote (no signaling session). */
+  kind?: 'peer' | 'tv'
+  fingerprint?: string
 }
 
 export interface Device {
@@ -97,7 +103,8 @@ export interface Device {
   status: DeviceStatus
   controlledBy?: string
   controlledByClientId?: string
-  controlledMinutes?: number
+  /** ms epoch the current controller was accepted, when the hub reports it. */
+  controlledSince?: number
   wallpaper: string
   specs: DeviceSpecs
   monitors: MonitorInfo[]
@@ -139,7 +146,7 @@ export interface PasteFileTransferState {
   errorDetail?: string
 }
 
-export type TransportPath = 'p2p-lan' | 'p2p-ice' | 'relay-turn' | 'relay-tcp' | 'native-hw' | 'loopback'
+export type TransportPath = 'p2p-lan' | 'p2p-ice' | 'relay-turn' | 'relay-tcp' | 'native-hw'
 
 export interface LiveStreamStats {
   iceProtocol?: string
@@ -162,7 +169,6 @@ export interface RemoteSessionConfig {
   deviceId: string
   remoteClientId?: string
   isRealStream?: boolean
-  isLoopback?: boolean
   deviceName: string
   deviceOs: DeviceOS
   isPartnerAssist?: boolean
@@ -210,6 +216,16 @@ export interface RemoteSessionConfig {
   touchInputMode?: TouchInputMode
   touchPointerSpeed?: number
   autoRotateMobileDisplay?: boolean
+  /**
+   * Y1 (networking.md D7): how sure we are the other end is the device it claims to be. verified: its key is in the
+   * trust list or a certificate checked here, and the session is bound; session: bound to the key this session's
+   * signed handshake named (first contact); unverified: an older peer, no binding.
+   */
+  identityLevel?: 'verified' | 'session' | 'unverified'
+  /** Y1: six digits both screens show for a first-contact session, to compare out loud. */
+  e2eVerificationCode?: string
+  /** Y1: false while the fast relay tunnel carries media without the end-to-end record layer (older host). */
+  tunnelEncrypted?: boolean
 }
 
 export interface RemoteCursorShape {
@@ -268,6 +284,25 @@ export interface TransferTask {
   isRealTransfer?: boolean
 }
 
+/** A NAS remembered from a scan, so it can be woken or opened later without scanning (it may be off). */
+export interface SavedNas {
+  id: string
+  /** The controlled device whose LAN the NAS is on. */
+  hostDeviceId: string
+  hostName: string
+  ip: string
+  mac: string
+  brand: string
+  name: string
+  adminPort: number
+  adminTls: boolean
+  subnetId?: string
+  /** NAS P2: last SMB user name and share used for file access (never the password). */
+  smbUsername?: string
+  lastShare?: string
+  savedAt: number
+}
+
 export interface PortMappingRule {
   id: string
   deviceId: string
@@ -317,6 +352,11 @@ export interface SecondScreenState {
   lanUrl?: string
   publicUrl?: string
   virtualDisplayId?: number
+  /**
+   * True once a receiver has joined and the virtual display (or main-screen capture on platforms without one)
+   * is live. An active session without it only shows the QR code: the host's displays are untouched.
+   */
+  displayAttached?: boolean
   width?: number
   height?: number
   pixelWidth?: number
@@ -332,6 +372,17 @@ export interface SecondScreenState {
   lastError?: string
   /** Token-less receivers (TV / PWA) waiting for this host's approval on the local LAN hub. */
   pairRequests?: SecondScreenPairRequest[]
+  /** P7: whether the connected receiver's stream is sealed (v2) or a plaintext legacy receiver. */
+  receiverSecurity?: SecondScreenReceiverSecurity
+}
+
+export interface SecondScreenReceiverSecurity {
+  encrypted: boolean
+  legacy: boolean
+  runtime?: 'web' | 'tv'
+  keyProtection?: 'webcrypto' | 'keystore' | 'software'
+  fingerprint?: string
+  name?: string
 }
 
 export interface SecondScreenPairRequest {
@@ -340,6 +391,13 @@ export interface SecondScreenPairRequest {
   receiverIp: string
   deviceLabel: string
   expiresAt: number
+  /** P7: 2 for a receiver that proved a P-256 key (six-digit code from the handshake); absent for legacy. */
+  v?: number
+  runtime?: 'web' | 'tv'
+  fingerprint?: string
+  keyProtection?: 'webcrypto' | 'keystore' | 'software'
+  /** Pre-P7 receiver: the stream will not be encrypted. */
+  legacy?: boolean
 }
 
 export type SettingCategory = 'general' | 'keyboard' | 'shortcut' | 'security' | 'network' | 'about'
@@ -374,6 +432,18 @@ export interface AppSettings {
   cycleDisplayShortcut: string
   // 安全
   allowSameAccountControl: boolean
+  /** NAS control: NAS devices remembered on other devices' LANs. */
+  savedNas?: SavedNas[]
+  /**
+   * P6: auto-accept same-account control only with a verified device certificate. Off for one release so controllers
+   * without certificates still connect (with a notice); P8 turns it on.
+   */
+  requireDeviceCert?: boolean
+  /**
+   * Y1: refuse sessions with peers that cannot bind their identity end to end (older versions). Off for one release;
+   * peers that proved binding once are pinned regardless. P8 turns it on.
+   */
+  requireE2eBinding?: boolean
   clientSecurityLockEnabled: boolean
   clientSecurityLockPassword: string
   clientSecurityLockUnlocked: boolean
@@ -401,6 +471,10 @@ export interface AppSettings {
   activeBackboneNodeId?: string
   customRelayServers?: CustomRelayServer[]
   preferCustomRelayFirst?: boolean
+  /** Zero-UDP (TUN proxy) handling: 'auto' detects, the others force it. Default 'auto'. */
+  udpPolicyOverride?: 'auto' | 'normal' | 'zero-udp'
+  /** TURN relay for media when P2P fails (D3). Default true. */
+  turnRelayEnabled?: boolean
   proxyMode: 'none' | 'system' | 'manual'
   proxyHost: string
   proxyPort: string
@@ -443,6 +517,11 @@ export interface PeerPoolEntrySummary {
   rttMs: number
   hostClientId?: string
   hostName?: string
+  /** The endpoint's own status for its device (LAN endpoints push it; P5). */
+  hostStatus?: DeviceStatus
+  hostControlledBy?: string
+  hostControlledByClientId?: string
+  hostControlledSince?: number
   lastUsedAt: number
 }
 

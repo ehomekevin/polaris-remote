@@ -20,6 +20,9 @@ import {
 } from 'lucide-react'
 import type { UpdateViewModel } from '../../types/native'
 import { useApp } from '../../context/AppContext'
+import { AccountDeviceKeysPanel } from './AccountDevicePrompts'
+import { NasLanAccessSetting } from './NasLanAccessSetting'
+import { TvRemoteSetting } from './TvRemoteSetting'
 import { DEFAULT_SETTINGS } from '../../data/mockData'
 import { fetchHealth } from '../../services/apiClient'
 import { API_PATHS } from '../../../shared/protocol.mjs'
@@ -32,6 +35,7 @@ import { PrivacyPermissionsChecklist } from '../common/PrivacyPermissionsCheckli
 import { NetworkMeshSettings } from './NetworkMeshSettings'
 import { ShortcutKeyChip, ShortcutRecorder } from './ShortcutRecorder'
 import { compressImageToDataUrl } from '../../utils/wallpaperCompress'
+import { IS_MAC_UI } from '../../utils/platformKeys'
 
 export const SettingsModal: React.FC = () => {
   const {
@@ -505,6 +509,12 @@ export const SettingsModal: React.FC = () => {
                       />
                     </div>
 
+                    {isElectronRuntime && <TvRemoteSetting />}
+
+                    {isElectronRuntime && <AccountDeviceKeysPanel />}
+
+                    {isElectronRuntime && <NasLanAccessSetting />}
+
                     <div className="flex items-center justify-between border-t border-[var(--er-border)] pt-4">
                       <div>
                         <div className="font-medium text-[var(--er-text)]">默认防窥模式</div>
@@ -790,7 +800,7 @@ export const SettingsModal: React.FC = () => {
                                       const res = await window.easyRemoteNative?.updateInstall?.()
                                       if (!res?.ok) {
                                         pushToast('error', res?.error || '安装更新失败')
-                                      } else if (res.mode === 'finder' && res.message) {
+                                      } else if ((res.mode === 'finder' || res.mode === 'installer') && res.message) {
                                         pushToast('info', res.message)
                                       }
                                     } finally {
@@ -806,11 +816,11 @@ export const SettingsModal: React.FC = () => {
                                   type="button"
                                   onClick={async () => {
                                     const res = await window.easyRemoteNative?.updateOpenDmg?.()
-                                    if (!res?.ok) pushToast('error', res?.error || '打开 DMG 失败')
+                                    if (!res?.ok) pushToast('error', res?.error || '打开安装包失败')
                                   }}
                                   className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--er-border)] bg-[var(--er-subtle)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--er-text)] hover:bg-[var(--er-hover)]"
                                 >
-                                  打开 DMG 手动安装
+                                  {IS_MAC_UI ? '打开 DMG 手动安装' : '手动运行安装包'}
                                 </button>
                               </>
                             ) : (

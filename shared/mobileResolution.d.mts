@@ -18,6 +18,8 @@ export function computeMobileControllerDisplaySpec(opts?: {
   dpr?: number
   hiDPI?: boolean
   coarsePointer?: boolean
+  /** Display-size step: 0.889 / 1 / 1.2 → a phone's short side is 480 / 540 / 648 pt. Defaults to 1. */
+  sizeFactor?: number
 }): MobileControllerDisplaySpec
 
 export function pickClosestDisplayMode<T extends { width: number; height: number }>(

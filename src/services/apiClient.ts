@@ -157,3 +157,56 @@ export function deleteSecondScreenSession(ctx: ApiClientContext, token: string) 
     { method: 'DELETE' }
   )
 }
+
+// P6 (D2): account device keys. The server signs this device's key once it is approved; the key never leaves.
+export interface DeviceKeySummary {
+  publicKeyHex: string
+  alg: 'ed25519'
+  name: string
+  os: string
+  status: 'pending' | 'active' | 'revoked'
+  approval?: { method: 'first-device' | 'device' | 'password'; approverPublicKeyHex?: string; at?: number } | null
+  /** Pending devices only: the 6-digit code the new device shows, for approving it later from the list. */
+  shortCode?: string
+  createdAt: number
+  updatedAt: number
+}
+
+export function deviceKeyEnroll(
+  ctx: ApiClientContext,
+  body: {
+    proof: { publicKeyHex: string; signatureHex: string; ts: number }
+    name: string
+    os: string
+    password?: string
+    /** A revoked device asking to join again (it becomes pending; never auto-activated). */
+    reapply?: boolean
+  }
+) {
+  return apiRequest<{
+    ok: boolean
+    status?: 'active' | 'pending'
+    cert?: any
+    ca?: { kid: string; alg: 'ed25519'; publicKeyHex: string }
+    shortCode?: string
+    approversOnline?: number
+    code?: string
+    message?: string
+  }>(ctx, API_PATHS.ACCOUNT_DEVICE_KEY_ENROLL, { method: 'POST', body: { ...body, accountToken: ctx.accountToken || '' } })
+}
+
+export function deviceKeyDecide(
+  ctx: ApiClientContext,
+  decision: 'approve' | 'revoke',
+  body: { devicePublicKeyHex: string; proof: { publicKeyHex: string; signatureHex: string; ts: number } }
+) {
+  return apiRequest<{ ok: boolean; devices?: DeviceKeySummary[]; code?: string; message?: string }>(
+    ctx,
+    decision === 'approve' ? API_PATHS.ACCOUNT_DEVICE_KEY_APPROVE : API_PATHS.ACCOUNT_DEVICE_KEY_REVOKE,
+    { method: 'POST', body: { ...body, accountToken: ctx.accountToken || '' } }
+  )
+}
+
+export function deviceKeysList(ctx: ApiClientContext) {
+  return apiRequest<{ ok: boolean; devices?: DeviceKeySummary[] }>(ctx, API_PATHS.ACCOUNT_DEVICE_KEYS, { method: 'GET' })
+}

@@ -1,0 +1,44 @@
+# XcodeGen spec for the Polaris iOS controller.  brew install xcodegen && xcodegen generate && open Polaris.xcodeproj
+name: Polaris
+options:
+  bundleIdPrefix: app.polaris
+  deploymentTarget:
+    iOS: "26.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    DEVELOPMENT_TEAM: ""   # set your team id for device builds
+packages:
+  PolarisCore:
+    path: ..
+  WebRTC:
+    url: https://github.com/stasel/WebRTC
+    from: "137.0.0"
+targets:
+  Polaris:
+    type: application
+    platform: iOS
+    sources: [Polaris]
+    info:
+      path: Polaris/Info.plist
+      properties:
+        CFBundleDisplayName: Polaris
+        UILaunchScreen: {}
+        UIRequiresFullScreen: false
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        NSLocalNetworkUsageDescription: Polaris 需要访问局域网来连接你的电脑。
+        NSBonjourServices: [_polaris._tcp]
+        NSCameraUsageDescription: 扫描电脑上的配对二维码。
+        CFBundleURLTypes:
+          - CFBundleURLName: app.polaris.pair
+            CFBundleURLSchemes: [polaris-pair]
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        UIApplicationSupportsIndirectInputEvents: true
+    dependencies:
+      - package: PolarisCore
+        product: PolarisCore
+      - package: WebRTC
+        product: WebRTC

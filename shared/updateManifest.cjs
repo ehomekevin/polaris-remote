@@ -15,6 +15,11 @@ function readBuildReleaseConfig() {
 
 const BUILD_CFG = readBuildReleaseConfig()
 const UPDATE_SIGNATURE_TAG = 'polaris-update-v1'
+// Installers for platforms other than macOS live beside the v1 payload, under their own signature. Clients
+// released before this only read `schema`, `payload` and `signature`, so adding entries never breaks them.
+const PLATFORMS_SIGNATURE_TAG = 'polaris-update-platforms-v1'
+const PLATFORM_KEY_RE = /^(win32|linux)-(x64|arm64)$/
+const PLATFORM_KINDS = new Set(['nsis'])
 const PRODUCTION_UPDATE_ED25519_PUBKEY_HEX = String(
   process.env.POLARIS_UPDATE_PUBKEY_HEX || BUILD_CFG.updatePublicKeyHex || ''
 )
@@ -74,6 +79,42 @@ function canonicalUpdateString(payload) {
     payload.downloadUrl,
     payload.dmgSha256,
     payload.publishedAt,
+  ])
+}
+
+/**
+ * Validates the per-platform installer map. Keys are `<platform>-<arch>`; macOS stays in the v1 payload.
+ * An absent or empty map is valid and normalizes to {}.
+ */
+function validatePlatforms(platforms, { allowHttpForTests = false } = {}) {
+  if (platforms === undefined || platforms === null) return { ok: true, platforms: {} }
+  if (typeof platforms !== 'object' || Array.isArray(platforms)) return { ok: false, reason: 'invalid-platforms' }
+  const out = {}
+  for (const key of Object.keys(platforms).sort()) {
+    const entry = platforms[key]
+    if (!PLATFORM_KEY_RE.test(key) || !entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      return { ok: false, reason: 'invalid-platform-entry' }
+    }
+    const downloadUrl = typeof entry.downloadUrl === 'string' ? entry.downloadUrl.trim() : ''
+    const sha256 = typeof entry.sha256 === 'string' ? entry.sha256.trim().toLowerCase() : ''
+    const kind = typeof entry.kind === 'string' ? entry.kind.trim() : ''
+    if (!isSafeHttpsUrl(downloadUrl, { allowHttpForTests })) return { ok: false, reason: 'unsafe-platform-url' }
+    if (!isValidSha256Hex(sha256)) return { ok: false, reason: 'invalid-platform-sha256' }
+    if (!PLATFORM_KINDS.has(kind)) return { ok: false, reason: 'invalid-platform-kind' }
+    out[key] = { downloadUrl, sha256, kind }
+  }
+  return { ok: true, platforms: out }
+}
+
+/** Serializes what the platforms signature covers: the release it belongs to plus every entry, key-sorted. */
+function canonicalPlatformsString(payload, platforms) {
+  return JSON.stringify([
+    PLATFORMS_SIGNATURE_TAG,
+    payload.latestVersion,
+    payload.publishedAt,
+    Object.keys(platforms)
+      .sort()
+      .map((key) => [key, platforms[key].kind, platforms[key].downloadUrl, platforms[key].sha256]),
   ])
 }
 
@@ -153,14 +194,24 @@ function signUpdateManifest(payload, privateKeyPem, opts = {}) {
   if (!checked.ok) {
     throw new Error(`Invalid update payload: ${checked.reason}`)
   }
+  const plat = validatePlatforms(opts.platforms, opts)
+  if (!plat.ok) {
+    throw new Error(`Invalid update platforms: ${plat.reason}`)
+  }
   const privKey = crypto.createPrivateKey(String(privateKeyPem || ''))
   const msg = Buffer.from(canonicalUpdateString(checked.payload), 'utf8')
   const sig = crypto.sign(null, msg, privKey)
-  return {
+  const manifest = {
     schema: 1,
     payload: checked.payload,
     signature: sig.toString('hex').toLowerCase(),
   }
+  if (Object.keys(plat.platforms).length > 0) {
+    const platMsg = Buffer.from(canonicalPlatformsString(checked.payload, plat.platforms), 'utf8')
+    manifest.platforms = plat.platforms
+    manifest.platformsSignature = crypto.sign(null, platMsg, privKey).toString('hex').toLowerCase()
+  }
+  return manifest
 }
 
 /** Fail-closed Ed25519 signature and schema verification for an update manifest. */
@@ -198,15 +249,65 @@ function verifyUpdateManifest(manifest, opts = {}) {
   if (!sigOk) {
     return { ok: false, reason: 'bad-signature' }
   }
+  // A platforms map that is present must verify too: a tampered Windows entry rejects the whole manifest.
+  let platforms = {}
+  let platformsSignature = ''
+  if (manifest.platforms !== undefined || manifest.platformsSignature !== undefined) {
+    const plat = validatePlatforms(manifest.platforms, opts)
+    if (!plat.ok) return { ok: false, reason: plat.reason }
+    platformsSignature =
+      typeof manifest.platformsSignature === 'string' ? manifest.platformsSignature.trim().toLowerCase() : ''
+    if (!/^[a-f0-9]{128}$/.test(platformsSignature)) {
+      return { ok: false, reason: 'invalid-platforms-signature-format' }
+    }
+    let platOk = false
+    try {
+      platOk = crypto.verify(
+        null,
+        Buffer.from(canonicalPlatformsString(checked.payload, plat.platforms), 'utf8'),
+        pubKeyObj,
+        Buffer.from(platformsSignature, 'hex')
+      )
+    } catch {
+      platOk = false
+    }
+    if (!platOk) return { ok: false, reason: 'bad-platforms-signature' }
+    platforms = plat.platforms
+  }
   return {
     ok: true,
     payload: checked.payload,
     signature: sigHex,
+    platforms,
+    platformsSignature,
   }
+}
+
+/**
+ * The installer a client on `platformKey` (e.g. 'darwin-arm64', 'win32-x64') should fetch from a verified
+ * manifest, or null when this release has none for it. macOS reads the v1 payload's DMG.
+ */
+function selectPlatformAsset(verified, platformKey) {
+  if (!verified || !verified.ok) return null
+  if (String(platformKey).startsWith('darwin-')) {
+    return { kind: 'dmg', downloadUrl: verified.payload.downloadUrl, sha256: verified.payload.dmgSha256 }
+  }
+  return (verified.platforms && verified.platforms[platformKey]) || null
+}
+
+/** The manifest exactly as verified, for storing or re-serving: unknown top-level fields are dropped. */
+function canonicalVerifiedManifest(verified) {
+  const out = { schema: 1, payload: verified.payload, signature: verified.signature }
+  if (verified.platformsSignature) {
+    out.platforms = verified.platforms
+    out.platformsSignature = verified.platformsSignature
+  }
+  return out
 }
 
 module.exports = {
   UPDATE_SIGNATURE_TAG,
+  PLATFORMS_SIGNATURE_TAG,
   PRODUCTION_UPDATE_ED25519_PUBKEY_HEX,
   POLARIS_BUNDLE_ID,
   POLARIS_TEAM_ID,
@@ -220,4 +321,8 @@ module.exports = {
   validateUpdatePayload,
   signUpdateManifest,
   verifyUpdateManifest,
+  validatePlatforms,
+  canonicalPlatformsString,
+  selectPlatformAsset,
+  canonicalVerifiedManifest,
 }

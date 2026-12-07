@@ -26,12 +26,39 @@ const { IPC_EVENTS } = require('../shared/ipcChannels.cjs')
 const { registerIpcHandlers } = require('./ipc/registerIpcHandlers.cjs')
 const { createPolarisUpdater } = require('./updater.cjs')
 const { resolvePowerSaveBlockerMode } = require('./powerPolicy.cjs')
+const { listScreenSourcesGated } = require('./displayReconfigGate.cjs')
 
 if (process.platform === 'darwin') {
   app.commandLine.appendSwitch(
     'disable-features',
     'ScreenCaptureKitPickerScreen,ScreenCaptureKitStreamPickerSonoma'
   )
+}
+
+// Windows has no LaunchServices to fold a second launch into the running app: a second instance would race the
+// first for the LAN Hub port 9446 and the data directory. Keep one instance and surface its window instead. The
+// AppUserModelID groups taskbar entries and lets toast notifications show the app's name.
+// Windows foreground lock: a process started in the background (the NSIS installer's --force-run after an
+// update, a scheduled task) may not take the foreground, so its new window opens behind whatever is in front.
+// Briefly making it topmost raises it without needing foreground rights.
+function raiseWindowWin(win) {
+  if (!win || win.isDestroyed()) return
+  if (win.isMinimized()) win.restore()
+  win.show()
+  win.setAlwaysOnTop(true)
+  win.focus()
+  win.setAlwaysOnTop(false)
+}
+
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.polaris.remote')
+  if (!app.requestSingleInstanceLock()) {
+    app.exit(0)
+  }
+  app.on('second-instance', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    raiseWindowWin(mainWindow)
+  })
 }
 
 let mainWindow = null
@@ -154,6 +181,9 @@ let updatePeriodicTimer = null
 let privacyWindows = []
 let privacyWindowsByDisplayId = new Map()
 let privacyLevelGuardTimer = null
+/** True while a macOS system prompt (TCC / capture consent) is on screen; the curtain then sits below it. */
+let privacySystemPromptVisible = false
+let privacyPromptCheckBusy = false
 let privacyDisplaySyncTimer = null
 let drawOverlayWin = null
 const terminalWindows = new Map()
@@ -354,6 +384,37 @@ function sendClipboardEvent(payload) {
   }
 }
 
+/**
+ * The curtain normally sits at screen-saver level so no app can draw over it. macOS permission prompts (TCC, the
+ * ScreenCaptureKit consent alert) are drawn by UserNotificationCenter at the modal-panel level (8), so while one is up
+ * the curtain drops to just below it (floating + 4 = 7): the prompt stays visible and clickable on the host itself,
+ * and remote clicks reach it because the curtain ignores the mouse. Normal and floating app windows stay hidden.
+ */
+function setPrivacyCurtainLevel(win) {
+  if (privacySystemPromptVisible) win.setAlwaysOnTop(true, 'floating', 4)
+  else win.setAlwaysOnTop(true, 'screen-saver', 1)
+}
+
+// Counts UserNotificationCenter's on-screen windows through CoreGraphics (JXA): needs no Accessibility or Screen
+// Recording permission and, unlike ScreenCaptureKit, cannot raise a capture prompt of its own.
+const SYSTEM_PROMPT_WINDOWS_JXA = `ObjC.import('CoreGraphics');
+const l = ObjC.castRefToObject($.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0));
+let n = 0;
+for (let i = 0; i < l.count; i++) if (ObjC.unwrap(l.objectAtIndex(i).objectForKey('kCGWindowOwnerName')) === 'UserNotificationCenter') n++;
+n`
+
+function checkSystemPromptVisible(done) {
+  if (process.platform !== 'darwin') return done(false)
+  // UserNotificationCenter is launched on demand for system alerts but may linger after the last one closes, so a
+  // running process is only the cheap first gate; the prompt counts as up while it has a window on screen.
+  execFile('/usr/bin/pgrep', ['-x', 'UserNotificationCenter'], { timeout: 1000 }, (err) => {
+    if (err) return done(false)
+    execFile('/usr/bin/osascript', ['-l', 'JavaScript', '-e', SYSTEM_PROMPT_WINDOWS_JXA], { timeout: 2000 }, (e2, out) =>
+      done(!e2 && Number(String(out || '').trim()) > 0)
+    )
+  })
+}
+
 function closePrivacyCurtain() {
   if (privacyLevelGuardTimer) {
     clearInterval(privacyLevelGuardTimer)
@@ -431,7 +492,7 @@ function showPrivacyCurtain({ mode = 'blank', screensaverPreset = 'preset-brand'
     if (existing && !existing.isDestroyed()) {
       try {
         existing.setBounds(disp.bounds, false)
-        existing.setAlwaysOnTop(true, 'screen-saver', 1)
+        setPrivacyCurtainLevel(existing)
         existing.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
         existing.setContentProtection(true)
         existing.moveTop()
@@ -473,7 +534,7 @@ function showPrivacyCurtain({ mode = 'blank', screensaverPreset = 'preset-brand'
         nodeIntegration: false,
       },
     })
-    win.setAlwaysOnTop(true, 'screen-saver', 1)
+    setPrivacyCurtainLevel(win)
     win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
     win.setIgnoreMouseEvents(true)
     win.setContentProtection(true)
@@ -498,12 +559,19 @@ function showPrivacyCurtain({ mode = 'blank', screensaverPreset = 'preset-brand'
         privacyLevelGuardTimer = null
         return
       }
-      for (const win of privacyWindowsByDisplayId.values()) {
-        if (win && !win.isDestroyed()) {
-          win.setAlwaysOnTop(true, 'screen-saver', 1)
-          win.moveTop()
+      if (privacyPromptCheckBusy) return
+      privacyPromptCheckBusy = true
+      checkSystemPromptVisible((visible) => {
+        privacyPromptCheckBusy = false
+        privacySystemPromptVisible = visible
+        if (!mainState.privacyConfig || mainState.privacyConfig.mode === 'off') return
+        for (const win of privacyWindowsByDisplayId.values()) {
+          if (win && !win.isDestroyed()) {
+            setPrivacyCurtainLevel(win)
+            if (!visible) win.moveTop()
+          }
         }
-      }
+      })
     }, 1200)
   }
 
@@ -820,6 +888,11 @@ function createWindow() {
     },
   })
 
+  if (process.platform === 'win32') {
+    const win = mainWindow
+    win.once('ready-to-show', () => raiseWindowWin(win))
+  }
+
   mainWindow.on('hide', () => {
     mainState.powerState.hidden = true
     syncPowerMode()
@@ -869,10 +942,7 @@ function createWindow() {
 
   const mediaHandler = async (_request, callback) => {
     try {
-      const sources = await desktopCapturer.getSources({
-        types: ['screen'],
-        thumbnailSize: { width: 1, height: 1 },
-      })
+      const sources = await listScreenSourcesGated({ desktopCapturer, screen })
       const target = sources[mainState.selectedMonitorIndex] || sources[0]
       if (target) {
         if (process.platform === 'win32') {
@@ -975,6 +1045,9 @@ app.whenReady().then(async () => {
     onLanPairCompleted: (info) => {
       broadcastToRenderers(IPC_EVENTS.LAN_PAIR_COMPLETED, info)
     },
+    onTvControlChanged: (info) => {
+      broadcastToRenderers(IPC_EVENTS.TV_CONTROL_CHANGED, info)
+    },
     onPortData: (connId, base64) => {
       broadcastToRenderers(IPC_EVENTS.REMOTE_PORT_DATA, { connId, base64 })
     },
@@ -989,6 +1062,10 @@ app.whenReady().then(async () => {
   await bootMultiTierServices()
   createTray()
   createWindow()
+  // NAS P2: unmount shares a crashed previous run left behind (once things have settled).
+  setTimeout(() => {
+    void hostAgent?.nasCleanupLeftovers?.().catch(() => {})
+  }, 8000)
 
   polarisUpdater = createPolarisUpdater({
     app,

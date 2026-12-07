@@ -39,6 +39,7 @@ import {
   isGuideDismissed,
   markGuideDismissed,
 } from '../common/InteractiveGuideToast'
+import { modShortcut } from '../../utils/platformKeys'
 
 function extractModifiers(e: {
   metaKey: boolean
@@ -399,7 +400,7 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
     nativeDecoderRef.current = decoder
     audioPlayerRef.current = audio
     decoder.attachCanvas(nativeCanvasRef.current)
-    audio.setConfig(Boolean(session.playRemoteAudio && !session.isLoopback), session.volume)
+    audio.setConfig(Boolean(session.playRemoteAudio), session.volume)
 
     const unsub = subscribeNativeMediaPackets((pkt) => {
       if (pkt.packetType === 4) {
@@ -431,10 +432,10 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
 
   useEffect(() => {
     audioPlayerRef.current?.setConfig(
-      Boolean(session.playRemoteAudio && !session.isLoopback),
+      Boolean(session.playRemoteAudio),
       session.volume
     )
-  }, [session.isLoopback, session.playRemoteAudio, session.volume])
+  }, [session.playRemoteAudio, session.volume])
 
   // Game Mouse Pointer Lock sync (releasing Esc exits gameMouseMode cleanly so mouse can click toolbar)
   useEffect(() => {
@@ -597,7 +598,6 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
         nextOrientation !== lastOrientationRef.current &&
         session.autoRotateMobileDisplay !== false &&
         session.isRealStream &&
-        !session.isLoopback &&
         session.deviceOs === 'macos'
       ) {
         lastOrientationRef.current = nextOrientation
@@ -661,7 +661,6 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
     session.customBitrateMbps,
     session.deviceOs,
     session.fps,
-    session.isLoopback,
     session.isRealStream,
     session.windowMode,
   ])
@@ -792,9 +791,9 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
   useEffect(() => {
     const el = videoRef.current
     if (!el) return
-    el.muted = Boolean(session.isLoopback || !session.playRemoteAudio)
+    el.muted = !session.playRemoteAudio
     el.volume = Math.max(0, Math.min(1, (session.volume ?? 75) / 100))
-  }, [session.volume, session.playRemoteAudio, session.isLoopback, stream])
+  }, [session.volume, session.playRemoteAudio, stream])
 
   useEffect(() => {
     if (!relayFrame || !relayCanvasRef.current) return
@@ -2093,7 +2092,7 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
                 autoPlay
                 playsInline
                 onLoadedData={() => markFirstFrameRendered()}
-                muted={session.isLoopback || !session.playRemoteAudio}
+                muted={!session.playRemoteAudio}
                 className={mediaClass}
               />
             )}
@@ -2216,21 +2215,21 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
               )}
               <button
                 onClick={() => applyZoomWithAnchor(viewZoom - 0.25)}
-                title="缩小 (⌘-)"
+                title={`缩小 (${modShortcut('-')})`}
                 className="rounded-full p-1 text-white/80 hover:bg-white/10"
               >
                 <ZoomOut className="h-3.5 w-3.5" />
               </button>
               <button
                 onClick={() => applyZoomWithAnchor(1)}
-                title="重置缩放 (⌘0)"
+                title={`重置缩放 (${modShortcut('0')})`}
                 className="font-metric min-w-[42px] text-center font-medium text-[#10B981]"
               >
                 {Math.round(viewZoom * 100)}%
               </button>
               <button
                 onClick={() => applyZoomWithAnchor(viewZoom + 0.25)}
-                title="放大 (⌘=)"
+                title={`放大 (${modShortcut('=')})`}
                 className="rounded-full p-1 text-white/80 hover:bg-white/10"
               >
                 <ZoomIn className="h-3.5 w-3.5" />
@@ -2743,12 +2742,6 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
                   <span className="[writing-mode:vertical-rl]">传回</span>
                 </button>
               )}
-            </div>
-          )}
-          {session.isLoopback && (
-            <div className="pointer-events-none absolute bottom-3 right-4 flex transform-gpu items-center gap-1.5 rounded-full border border-white/[0.10] bg-[#0C0D10]/92 px-3 py-1 text-[11px] text-[#9DA3B0]">
-              <ShieldAlert className="h-3.5 w-3.5 text-[#5E97FF]" />
-              <span>已启用窗口隔离防止递归闪屏</span>
             </div>
           )}
         </>

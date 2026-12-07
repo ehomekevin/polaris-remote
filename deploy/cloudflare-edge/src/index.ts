@@ -1,9 +1,10 @@
 import { DurableObject } from 'cloudflare:workers'
 import { getDefaultIceServers } from '../../../shared/endpoints.mjs'
+import { withTurnTlsUrls } from '../../../shared/turnUrls.mjs'
 import { API_PATHS, ERROR_CODES, WS_TYPES } from '../../../shared/protocol.mjs'
 import { maskPhone, parseAccountIdentifier } from '../../../shared/accountIdentity.mjs'
 import { sanitizeWorkspaceId } from '../../../shared/tailscale.mjs'
-import { SECOND_SCREEN_HTML } from './secondScreenHtml'
+import { SECOND_SCREEN_HTML, SECOND_SCREEN_SOFT_CRYPTO_JS, SECOND_SCREEN_TRUST_JS } from './secondScreenHtml'
 
 const PBKDF2_ITERATIONS = 100_000
 
@@ -85,6 +86,10 @@ export interface Env {
   EASYREMOTE_ACCOUNT_SECRET?: string
   EASYREMOTE_TURN_URL?: string
   EASYREMOTE_TURN_SECRET?: string
+  /** TLS listening port of the same TURN server (coturn tls-listening-port, e.g. 5349 or 443). */
+  EASYREMOTE_TURN_TLS_PORT?: string
+  /** Host name on the TURN TLS certificate, when EASYREMOTE_TURN_URL uses a bare IP. */
+  EASYREMOTE_TURN_TLS_HOST?: string
 }
 
 function toBase64Url(bytes: Uint8Array): string {
@@ -245,7 +250,11 @@ export class EasyRemoteSignalHub extends DurableObject<Env> {
       bin += String.fromCharCode(bytes[i])
     }
     return {
-      urls: [turnUrl],
+      // With a TLS port configured, also hand out turn:?transport=tcp and turns: so zero-UDP clients can relay.
+      urls: withTurnTlsUrls(turnUrl, {
+        tlsPort: this.env.EASYREMOTE_TURN_TLS_PORT,
+        tlsHost: this.env.EASYREMOTE_TURN_TLS_HOST,
+      }),
       username,
       credential: btoa(bin),
     }
@@ -388,9 +397,15 @@ export class EasyRemoteSignalHub extends DurableObject<Env> {
       })
     }
 
+    if ((url.pathname === '/second-screen-trust.js' || url.pathname === '/second-screen-soft-crypto.js') && request.method === 'GET') {
+      return new Response(url.pathname === '/second-screen-trust.js' ? SECOND_SCREEN_TRUST_JS : SECOND_SCREEN_SOFT_CRYPTO_JS, {
+        status: 200,
+        headers: { ...corsHeaders(), 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-cache' },
+      })
+    }
     if (url.pathname === '/second-screen-manifest.json' && request.method === 'GET') {
-      const authQ = url.searchParams.get('auth') || ''
-      const startUrl = authQ ? `/second-screen?auth=${encodeURIComponent(authQ)}` : '/second-screen'
+      // Never echo credentials into the installable manifest (same as the Node hub).
+      const startUrl = '/second-screen'
       return new Response(
         JSON.stringify({
           name: 'EasyRemote 无线副屏',
@@ -1189,9 +1204,15 @@ export default {
         },
       })
     }
+    if ((url.pathname === '/second-screen-trust.js' || url.pathname === '/second-screen-soft-crypto.js') && request.method === 'GET') {
+      return new Response(url.pathname === '/second-screen-trust.js' ? SECOND_SCREEN_TRUST_JS : SECOND_SCREEN_SOFT_CRYPTO_JS, {
+        status: 200,
+        headers: { ...corsHeaders(), 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-cache' },
+      })
+    }
     if (url.pathname === '/second-screen-manifest.json' && request.method === 'GET') {
-      const authQ = url.searchParams.get('auth') || ''
-      const startUrl = authQ ? `/second-screen?auth=${encodeURIComponent(authQ)}` : '/second-screen'
+      // Never echo credentials into the installable manifest (same as the Node hub).
+      const startUrl = '/second-screen'
       return new Response(
         JSON.stringify({
           name: 'EasyRemote 无线副屏',

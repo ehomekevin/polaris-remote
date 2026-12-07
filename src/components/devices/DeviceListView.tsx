@@ -36,7 +36,6 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
     selectedDeviceId,
     setSelectedDeviceId,
     startSession,
-    startLocalLoopbackStream,
     openDesktopInNewWindow,
     openFileTransfer,
     openTerminal,
@@ -140,11 +139,7 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
       return
     }
     if (dev.isLocal) {
-      if (launchMode === 'view') {
-        void startLocalLoopbackStream()
-      } else {
-        pushToast('info', '当前为本机设备，不支持远程控制自己；如需自测画面请切换「只读观看」')
-      }
+      pushToast('info', '当前为本机设备，不支持远程控制自己')
       return
     }
     if (launchMode === 'window') {
@@ -165,7 +160,7 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
       return '点击接管会话'
     }
     if (activeDevice.isLocal) {
-      return launchMode === 'view' ? '本机只读采集预览' : '当前本机（不支持自控）'
+      return '当前本机（不支持自控）'
     }
     if (launchMode === 'window') return '独立窗口打开'
     if (launchMode === 'view') return '只读观看画面'

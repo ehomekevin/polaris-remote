@@ -6,6 +6,7 @@ export interface DeviceIdentityRecord {
 }
 
 export interface TrustedPeerRecord {
+  alg?: 'ed25519' | 'p256'
   publicKeyHex: string
   fingerprint: string
   name: string
@@ -14,6 +15,19 @@ export interface TrustedPeerRecord {
   directUrl: string
   trustedAt: number
   lastSeenAt: number
+  e2eSeenAt?: number
+  runtime?: string
+  permission?: string
+  source?: string
+  remember?: boolean
+  keyProtection?: string
+  controlGrant?: ReceiverControlGrant
+}
+
+export interface ReceiverControlGrant {
+  mode: 'control' | 'view'
+  source: 'host' | 'account'
+  grantedAt: number
 }
 
 export interface DeviceCertificateEnvelope {
@@ -95,7 +109,23 @@ export interface PeerEndpointRecord {
 }
 
 export function normalizePublicKeyHex(publicKeyHex: string): string
+export function normalizeTrustKey(alg: unknown, publicKeyHex: unknown): { alg: 'ed25519' | 'p256'; publicKeyHex: string } | null
+export function normalizeAnyPublicKeyHex(publicKeyHex: unknown): string
 export function computePublicKeyFingerprint(publicKeyHex: string): string
+export function loadOrCreateReceiverHostKey(options?: {
+  baseDir?: string
+  encryptSecret?: (plain: string) => string
+  decryptSecret?: (sealed: string) => string
+  deviceIdentity?: { publicKeyHex: string; privateKeyPem: string } | null
+}): {
+  alg: 'p256'
+  publicKeyHex: string
+  privateKeyPem: string
+  fingerprint: string
+  createdAt: number
+  deviceLink: { alg: 'ed25519'; publicKeyHex: string; sig: string } | null
+}
+export function touchTrustedPeer(publicKeyHex: string, options?: { baseDir?: string; nowMs?: number; e2e?: boolean }): TrustedPeerRecord | null
 export function computeWorkspaceId(rootPublicKeyHex: string): string
 export function generateDeviceIdentity(): DeviceIdentityRecord
 export function loadOrCreateDeviceIdentity(options?: {
@@ -126,10 +156,18 @@ export function verifyPeerChallenge(params: {
   nowMs?: number
   maxSkewMs?: number
 }): { ok: true; fingerprint: string } | { ok: false; reason: string }
+export function markPeerE2eSeen(publicKeyHex: string, options?: { baseDir?: string; nowMs?: number }): boolean
 export function listTrustedPeers(options?: { baseDir?: string }): TrustedPeerRecord[]
 export function isPeerTrusted(publicKeyHex: string, options?: { baseDir?: string }): boolean
 export function trustPeer(
   peer: {
+    alg?: 'ed25519' | 'p256'
+    keyProtection?: string
+    runtime?: string
+    permission?: string
+    source?: string
+    remember?: boolean
+    accountId?: string
     publicKeyHex: string
     name?: string
     os?: string
@@ -138,6 +176,15 @@ export function trustPeer(
   },
   options?: { baseDir?: string }
 ): TrustedPeerRecord
+export function normalizeControlGrant(
+  grant: unknown,
+  key?: { alg?: string; runtime?: string }
+): ReceiverControlGrant | null
+export function setReceiverControlGrant(
+  publicKeyHex: string,
+  grant: { mode: 'control' | 'view'; source?: 'host' | 'account' } | null,
+  options?: { baseDir?: string; nowMs?: number }
+): TrustedPeerRecord | null
 export function revokeTrustedPeer(publicKeyHex: string, options?: { baseDir?: string }): {
   ok: boolean
   removed: boolean

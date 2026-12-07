@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import { getDefaultIceServers } from '../../shared/endpoints.mjs'
 import { RelayHealthTracker } from '../../shared/relayScheduler.mjs'
+import { withTurnTlsUrls } from '../../shared/turnUrls.mjs'
 
 /**
  * Generates time-limited HMAC-SHA1 coturn credentials (RFC 5389 / coturn use-auth-secret).
@@ -103,6 +104,8 @@ export function createRelayPoolService(env = process.env, { fetchImpl = fetch } 
       region: String(env.EASYREMOTE_TURN_REGION || 'CN').trim(),
       urls: env.EASYREMOTE_TURN_URL,
       secret: env.EASYREMOTE_TURN_SECRET,
+      tlsPort: env.EASYREMOTE_TURN_TLS_PORT,
+      tlsHost: env.EASYREMOTE_TURN_TLS_HOST,
     })
   }
   if (env.EASYREMOTE_CN2_TURN_URL && env.EASYREMOTE_CN2_TURN_SECRET) {
@@ -112,6 +115,8 @@ export function createRelayPoolService(env = process.env, { fetchImpl = fetch } 
       region: String(env.EASYREMOTE_CN2_TURN_REGION || 'CN2-GIA').trim(),
       urls: env.EASYREMOTE_CN2_TURN_URL,
       secret: env.EASYREMOTE_CN2_TURN_SECRET,
+      tlsPort: env.EASYREMOTE_CN2_TURN_TLS_PORT,
+      tlsHost: env.EASYREMOTE_CN2_TURN_TLS_HOST,
     })
   }
   for (const extra of parseExtraRelaysJson(env.EASYREMOTE_EXTRA_RELAYS_JSON)) {
@@ -121,6 +126,8 @@ export function createRelayPoolService(env = process.env, { fetchImpl = fetch } 
       region: String(extra.region || 'Custom'),
       urls: extra.urls,
       secret: extra.secret,
+      tlsPort: extra.tlsPort,
+      tlsHost: extra.tlsHost,
     })
   }
 
@@ -171,16 +178,17 @@ export function createRelayPoolService(env = process.env, { fetchImpl = fetch } 
       })
     }
 
-    for (const r of staticRelays) {
+    for (const { tlsPort, tlsHost, ...r } of staticRelays) {
+      // The protocol label (relay ranking) follows the URLs the operator configured; the TCP/TLS variants added for
+      // zero-UDP clients are a fallback, not the node's primary transport.
+      const urlsList = Array.isArray(r.urls) ? r.urls : [r.urls]
       const built = createStaticTurnServer({
         ...r,
+        urls: withTurnTlsUrls(r.urls, { tlsPort, tlsHost }),
         userId,
         ttlSeconds,
       })
       if (built) {
-        const urlsList = Array.isArray(built.iceServer.urls)
-          ? built.iceServer.urls
-          : [built.iceServer.urls]
         const protocol = urlsList.some((u) => String(u).includes('quic'))
           ? 'quic'
           : urlsList.some((u) => String(u).startsWith('turns:'))

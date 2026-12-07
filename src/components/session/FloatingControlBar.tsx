@@ -111,6 +111,25 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
   const [conflictModal, setConflictModal] = useState<null | 'enableTrueColor' | 'enableHdr'>(null)
   const [confirmDisconnect, setConfirmDisconnect] = useState(false)
   const [syncHostDisplay, setSyncHostDisplay] = useState<boolean>(true)
+  // Y1 (networking.md D7): what the session can actually claim about who is on the other end and the channel.
+  const identity = (() => {
+    const level = session.identityLevel || 'unverified'
+    const bound = level !== 'unverified'
+    const viaRelay = session.transportPath === 'relay-tcp' || Boolean(session.nativeDirectMedia)
+    const encrypted = viaRelay ? bound && session.tunnelEncrypted !== false : true
+    return {
+      level,
+      label: level === 'verified' ? '已验证身份' : level === 'session' ? '本次会话已绑定' : '未验证身份（对方版本较旧）',
+      encrypted,
+      channel: viaRelay
+        ? encrypted
+          ? 'AES-256-GCM 端到端（经中转）'
+          : '中转未加密'
+        : bound
+          ? 'DTLS 端到端，已绑定设备密钥'
+          : 'DTLS 加密，未验证对端身份',
+    }
+  })()
   const [liveLatency, setLiveLatency] = useState(device.latencyMs || 11)
   const [peakLatency, setPeakLatency] = useState(device.latencyMs || 11)
   const [elapsedSec, setElapsedSec] = useState(0)
@@ -567,6 +586,13 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
           }`}
         >
           <span className="h-2 w-2 shrink-0 rounded-full bg-[#34D399] shadow-[0_0_6px_#34D399]" />
+          {identity.level === 'verified' ? (
+            <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#34D399]" aria-label={identity.label} />
+          ) : identity.level === 'session' ? (
+            <Shield className="h-3.5 w-3.5 shrink-0 text-[#93C5FD]" aria-label={identity.label} />
+          ) : (
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-[#FBBF24]" aria-label={identity.label} />
+          )}
           <span className="hidden max-w-[96px] truncate font-medium sm:inline">{session.deviceName}</span>
           <span className="font-metric shrink-0 text-[11px] font-semibold text-[#34D399]">
             {liveLatency}ms · {liveStats ? liveStats.fps : session.fps}fps
@@ -724,8 +750,18 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
           </div>
           <div className="space-y-1.5 text-white/80">
             <div className="flex justify-between">
+              <span className="text-white/55">对端身份</span>
+              <span className={identity.level === 'unverified' ? 'text-[#FBBF24]' : 'text-[#34D399]'}>{identity.label}</span>
+            </div>
+            {identity.level === 'session' && session.e2eVerificationCode && (
+              <div className="flex justify-between">
+                <span className="text-white/55">核验码（与对方屏幕比对）</span>
+                <span className="font-metric tracking-[0.2em]">{session.e2eVerificationCode}</span>
+              </div>
+            )}
+            <div className="flex justify-between">
               <span className="text-white/55">加密通道</span>
-              <span>AES-256-GCM 端到端</span>
+              <span className={identity.encrypted ? '' : 'text-[#FBBF24]'}>{identity.channel}</span>
             </div>
             <div className="flex justify-between">
               <span className="text-white/55">连接方式</span>

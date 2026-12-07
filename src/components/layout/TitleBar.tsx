@@ -2,10 +2,12 @@ import React, { useEffect, useState } from 'react'
 import { ArrowUpCircle, Globe, Lock, MonitorPlay, Moon, RefreshCw, Search, ShieldCheck, Sun, Wifi } from 'lucide-react'
 import { useApp } from '../../context/AppContext'
 import type { UpdateViewModel } from '../../types/native'
+import { MOD_KEY, modShortcut } from '../../utils/platformKeys'
 
 export const TitleBar: React.FC = () => {
   const {
     serverStatus,
+    signalingAuthRejected,
     reconnectServer,
     activeSession,
     restoreSession,
@@ -48,13 +50,21 @@ export const TitleBar: React.FC = () => {
     !settings.account?.loggedIn &&
     !settings.signalingToken
 
+  // The hub refused us (4001) without any credentials: say so instead of an endless "reconnecting".
+  const cloudLoginRequired = serverStatus !== 'connected' && signalingAuthRejected === 'missing_credentials'
+  const cloudCredentialsRejected = serverStatus !== 'connected' && signalingAuthRejected === 'invalid_credentials'
+
   const statusText = awaitingCloudLogin
     ? '云端就绪 · 待登录'
-    : serverStatus === 'connected'
-      ? isCloudUrl
-        ? '云端已连接'
-        : '本地节点就绪'
-      : '重连中...'
+    : cloudLoginRequired
+      ? '云端需要登录'
+      : cloudCredentialsRejected
+        ? '云端凭据失效 · 请重新登录'
+        : serverStatus === 'connected'
+          ? isCloudUrl
+            ? '云端已连接'
+            : '本地节点就绪'
+          : '重连中...'
 
   const overlayActive = Boolean(activeSession && !activeSession.minimized)
 
@@ -100,13 +110,13 @@ export const TitleBar: React.FC = () => {
         <button
           type="button"
           onClick={() => window.dispatchEvent(new CustomEvent('easyremote:open-cmd'))}
-          title="全局搜索与命令面板 (⌘K)"
+          title={`全局搜索与命令面板 (${modShortcut('K')})`}
           className="inline-flex h-7 items-center gap-2 rounded-full border border-[var(--er-border)] bg-[var(--er-surface)] px-2.5 text-[12px] text-[var(--er-text-2)] shadow-[var(--er-btn-shadow)] transition hover:bg-[var(--er-hover)] hover:text-[var(--er-text)]"
         >
           <Search className="h-3 w-3 text-[var(--er-text-3)]" />
           <span className="hidden sm:inline">搜索与命令</span>
           <span className="inline-flex items-center gap-0.5">
-            <kbd className="er-kbd">⌘</kbd>
+            <kbd className="er-kbd">{MOD_KEY}</kbd>
             <kbd className="er-kbd">K</kbd>
           </span>
         </button>

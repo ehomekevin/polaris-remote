@@ -4,6 +4,8 @@
 # 2) 运行：docker compose -f docker-compose.coturn.yml up -d
 # 3) 放行防火墙端口：UDP/TCP 3478 与 UDP 49152-50152
 # 4) 在主控端 .env 填入 EASYREMOTE_CN2_TURN_URL=turn:<服务器IP>:3478 和 EASYREMOTE_CN2_TURN_SECRET=<同上密钥>
+# 5) 可选 TURN over TLS（零 UDP 客户端需要）：给下方命令加 --tls-listening-port=5349、--cert=、--pkey= 并挂载证书，
+#    放行 TCP 5349，再在主控端 .env 填 EASYREMOTE_CN2_TURN_TLS_PORT=5349（裸 IP 时加 EASYREMOTE_CN2_TURN_TLS_HOST=<证书域名>）
 
 services:
   coturn-relay:

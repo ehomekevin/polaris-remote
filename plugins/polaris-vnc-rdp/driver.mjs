@@ -471,9 +471,13 @@ const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity 
 rl.on('line', async (line) => {
   const trimmed = line.trim()
   if (!trimmed) return
+  let req = null
   try {
-    await handleRequest(JSON.parse(trimmed))
+    req = JSON.parse(trimmed)
+    await handleRequest(req)
   } catch (err) {
     process.stderr.write(`[polaris.protocol.vnc] error: ${err?.message || err}\n`)
+    // Answer the request anyway: without a reply the host waits out its RPC timeout and reports only that.
+    if (req?.id !== undefined && req?.id !== null) sendError(req.id, err?.message || String(err))
   }
 })

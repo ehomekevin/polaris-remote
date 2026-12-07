@@ -496,8 +496,8 @@ async function startNativeWindowSession({ sessionId, targetId, windowId, pid, ap
             stopSession(sessionId, st.error || 'capture_error')
             reject(new Error(st.error || '单窗口采集启动失败'))
           }
-        } else if (packetType === 4 || packetType === 1) {
-          // PacketType 4 = JPEG image payload
+        } else if (packetType === 3) {
+          // Media engine packet types: 1 key, 2 delta, 3 JPEG, 4 audio (see src/services/nativeMediaDecoder.ts)
           seq += 1
           sendNotification('session.frame', {
             sessionId,
@@ -770,9 +770,13 @@ const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity 
 rl.on('line', async (line) => {
   const trimmed = line.trim()
   if (!trimmed) return
+  let req = null
   try {
-    await handleRequest(JSON.parse(trimmed))
+    req = JSON.parse(trimmed)
+    await handleRequest(req)
   } catch (err) {
     process.stderr.write(`[polaris.app.remote] error: ${err?.message || err}\n`)
+    // Answer the request anyway: without a reply the host waits out its RPC timeout and reports only that.
+    if (req?.id !== undefined && req?.id !== null) sendError(req.id, err?.message || String(err))
   }
 })

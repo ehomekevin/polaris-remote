@@ -23,6 +23,7 @@ export const RemoteSessionOverlay: React.FC<{ standaloneMode?: boolean; pipMode?
     activeSession,
     openSessions,
     devices,
+    findDevice,
     settings,
     startSession,
     switchActiveSession,
@@ -262,7 +263,7 @@ export const RemoteSessionOverlay: React.FC<{ standaloneMode?: boolean; pipMode?
       if (settings.cycleDisplayShortcut && matchesShortcut(e, settings.cycleDisplayShortcut)) {
         e.preventDefault()
         e.stopPropagation()
-        const dev = devices.find((d) => d.id === activeSession.deviceId)
+        const dev = findDevice(activeSession.deviceId)
         const mons = dev?.monitors || []
         if (mons.length <= 1) {
           pushToast('info', '当前远程窗口仅有 1 个屏幕，无需切换')
@@ -276,7 +277,7 @@ export const RemoteSessionOverlay: React.FC<{ standaloneMode?: boolean; pipMode?
         return
       }
       if (!(e.ctrlKey && e.altKey && !e.metaKey && !e.shiftKey)) return
-      const dev = devices.find((d) => d.id === activeSession.deviceId)
+      const dev = findDevice(activeSession.deviceId)
       const mons = dev?.monitors || []
 
       if (e.code === 'Enter') {
@@ -338,7 +339,7 @@ export const RemoteSessionOverlay: React.FC<{ standaloneMode?: boolean; pipMode?
   }, [
     activeSession,
     clearAnnotations,
-    devices,
+    findDevice,
     pushToast,
     settings.cycleDisplayShortcut,
     settings.toggleFullscreenShortcut,
@@ -371,7 +372,7 @@ export const RemoteSessionOverlay: React.FC<{ standaloneMode?: boolean; pipMode?
 
   if (!activeSession || activeSession.minimized) return null
 
-  const device: Device = devices.find((d) => d.id === activeSession.deviceId) ?? {
+  const device: Device = findDevice(activeSession.deviceId) ?? {
     id: activeSession.deviceId,
     codeId: '412 889 310',
     name: activeSession.deviceName,
@@ -518,7 +519,7 @@ export const RemoteSessionOverlay: React.FC<{ standaloneMode?: boolean; pipMode?
           <div className="er-no-drag flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
             {(openSessions.length > 0 ? openSessions : [activeSession]).map((sess) => {
               const isActiveTab = sess.sessionId === activeSession.sessionId
-              const tabDev = devices.find((d) => d.id === sess.deviceId)
+              const tabDev = findDevice(sess.deviceId)
               const tabLatency = tabDev?.latencyMs || device.latencyMs || 11
               if (isActiveTab) {
                 return (

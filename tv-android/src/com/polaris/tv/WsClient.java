@@ -21,7 +21,8 @@ public final class WsClient {
         void onOpen();
         void onTextMessage(String text);
         void onBinaryMessage(byte[] data);
-        void onClosed(String reason);
+        /** code: the server's close code (1006 when the socket just ended). */
+        void onClosed(int code, String reason);
         void onError(Exception err);
     }
 
@@ -125,7 +126,10 @@ public final class WsClient {
                 }
 
                 if (opcode == 0x8) {
-                    listener.onClosed("server_close");
+                    int code = payload.length >= 2 ? (((payload[0] & 0xFF) << 8) | (payload[1] & 0xFF)) : 1005;
+                    String why = payload.length > 2 ? new String(payload, 2, payload.length - 2, StandardCharsets.UTF_8) : "server_close";
+                    closed = true;
+                    listener.onClosed(code, why);
                     break;
                 } else if (opcode == 0x9) {
                     sendFrame(0xA, payload);
@@ -158,7 +162,7 @@ public final class WsClient {
                 }
             }
             if (!closed) {
-                listener.onClosed("eof");
+                listener.onClosed(1006, "eof");
             }
         } catch (Exception e) {
             if (!closed) {

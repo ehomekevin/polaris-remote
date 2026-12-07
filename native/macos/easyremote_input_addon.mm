@@ -15,6 +15,18 @@
 #include <vector>
 
 static NSMutableDictionary<NSNumber*, id>* gVirtualDisplays = nil;
+// The virtual display the rest of the desktop currently mirrors (0 = none) and the displays mirroring it.
+static CGDirectDisplayID gMirrorMaster = 0;
+static std::vector<CGDirectDisplayID> gMirroredDisplays;
+
+// CGVirtualDisplay* is private SPI. Declaring its selectors lets ARC see the init family: an initializer consumes the
+// receiver and may return nil after freeing it. Calling them through a cast objc_msgSend hid that from ARC, which then
+// released the already-freed receiver whenever creation failed (SIGSEGV in objc_release).
+@interface NSObject (PolarisCGVirtualDisplaySPI)
+- (instancetype)initWithDescriptor:(id)descriptor;
+- (instancetype)initWithWidth:(unsigned int)width height:(unsigned int)height refreshRate:(double)refreshRate;
+- (BOOL)applySettings:(id)settings;
+@end
 static double gLastMouseX = -1.0;
 static double gLastMouseY = -1.0;
 static uint32_t gPressedButtonsMask = 0;
@@ -106,6 +118,39 @@ static void initVirtualDisplayStore() {
   dispatch_once(&onceToken, ^{
     gVirtualDisplays = [NSMutableDictionary dictionary];
   });
+}
+
+// Points every other display at `master` (on=true) or back to itself. Only displays this call mirrored are undone.
+static CGError configureMirrorsOfVirtualDisplay(CGDirectDisplayID master, bool on, std::vector<CGDirectDisplayID>* changed) {
+  std::vector<CGDirectDisplayID> targets;
+  if (on) {
+    uint32_t n = 0;
+    CGGetOnlineDisplayList(0, nullptr, &n);
+    std::vector<CGDirectDisplayID> online(n);
+    if (n > 0) CGGetOnlineDisplayList(n, online.data(), &n);
+    for (uint32_t i = 0; i < n; i++) {
+      CGDirectDisplayID d = online[i];
+      if (d == master) continue;
+      // Leave other virtual displays alone (second-screen displays, another Polaris instance's display).
+      if (CGDisplayVendorNumber(d) == 0x1337u || (gVirtualDisplays && gVirtualDisplays[@(d)])) continue;
+      targets.push_back(d);
+    }
+  } else {
+    targets = gMirroredDisplays;
+  }
+  if (targets.empty()) {
+    if (changed) changed->clear();
+    return kCGErrorSuccess;
+  }
+  CGDisplayConfigRef cfg = nullptr;
+  CGError err = CGBeginDisplayConfiguration(&cfg);
+  if (err != kCGErrorSuccess) return err;
+  for (CGDirectDisplayID d : targets) {
+    CGConfigureDisplayMirrorOfDisplay(cfg, d, on ? master : kCGNullDirectDisplay);
+  }
+  err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+  if (err == kCGErrorSuccess && changed) *changed = targets;
+  return err;
 }
 
 static CGDirectDisplayID pickDisplayID(int displayIndex, uint32_t explicitDisplayId = 0) {
@@ -280,9 +325,7 @@ static id buildVirtualDisplaySettings(int w, int h, double rr, BOOL hiDPI, NSArr
   for (NSArray* spec in modeSpecs) {
     unsigned int mw = (unsigned int)[spec[0] intValue];
     unsigned int mh = (unsigned int)[spec[1] intValue];
-    id mObj = ((id (*)(id, SEL, unsigned int, unsigned int, double))objc_msgSend)(
-      [modeCls alloc], NSSelectorFromString(@"initWithWidth:height:refreshRate:"), mw, mh, rr
-    );
+    id mObj = [[modeCls alloc] initWithWidth:mw height:mh refreshRate:rr];
     if (mObj) [modeObjs addObject:mObj];
   }
   id settings = [[settingsCls alloc] init];
@@ -968,8 +1011,27 @@ static std::string runCommandJson(const std::string& inputStr) {
       }
       CGSize physSize = CGSizeMake(physWmm, physHmm);
       [desc setValue:[NSValue valueWithSize:NSSizeFromCGSize(physSize)] forKey:@"sizeInMillimeters"];
-      static uint32_t sVirtualSerial = 1;
-      uint32_t nextSerial = sVirtualSerial++;
+      // macOS refuses a second virtual display with the same vendor/product/serial (initWithDescriptor: returns nil),
+      // and every process used to start at serial 1, so a second Polaris instance (or a restart while the old one is
+      // still alive) could never create one. Seed the serial per process and skip any identity already online.
+      static uint32_t sVirtualSerial = 0;
+      if (sVirtualSerial == 0) sVirtualSerial = 1 + ((((uint32_t)getpid()) * 7919u) % 100000u) * 16u;
+      uint32_t nextSerial = 0;
+      {
+        uint32_t onlineN = 0;
+        CGGetOnlineDisplayList(0, nullptr, &onlineN);
+        std::vector<CGDirectDisplayID> online(onlineN);
+        if (onlineN > 0) CGGetOnlineDisplayList(onlineN, online.data(), &onlineN);
+        for (int guard = 0; guard < 64; guard++) {
+          uint32_t cand = sVirtualSerial++;
+          bool taken = false;
+          for (uint32_t i = 0; i < onlineN; i++) {
+            if (CGDisplayVendorNumber(online[i]) == 0x1337u && CGDisplaySerialNumber(online[i]) == cand) taken = true;
+          }
+          if (!taken) { nextSerial = cand; break; }
+        }
+        if (nextSerial == 0) nextSerial = sVirtualSerial++;
+      }
       [desc setValue:@(0x1337u) forKey:@"vendorID"];
       [desc setValue:@(0x4460u + (nextSerial % 200u)) forKey:@"productID"];
       [desc setValue:@(nextSerial) forKey:@"serialNum"];
@@ -981,13 +1043,11 @@ static std::string runCommandJson(const std::string& inputStr) {
         return [toJsonString(@{ @"ok": @NO, @"supported": @NO, @"error": @"CGVirtualDisplayMode private SPI unavailable" }) UTF8String];
       }
 
-      id vdisp = ((id (*)(id, SEL, id))objc_msgSend)(
-        [dispCls alloc], NSSelectorFromString(@"initWithDescriptor:"), desc
-      );
+      id vdisp = [[dispCls alloc] initWithDescriptor:desc];
       if (!vdisp) {
         return [toJsonString(@{ @"ok": @NO, @"supported": @YES, @"error": @"CGVirtualDisplay creation failed (requires App entitlement or macOS permission)" }) UTF8String];
       }
-      ((BOOL (*)(id, SEL, id))objc_msgSend)(vdisp, NSSelectorFromString(@"applySettings:"), settings);
+      [vdisp applySettings:settings];
       NSNumber* didNum = [vdisp valueForKey:@"displayID"];
       unsigned int did = didNum ? [didNum unsignedIntValue] : 0;
       if (did > 0) {
@@ -1008,7 +1068,8 @@ static std::string runCommandJson(const std::string& inputStr) {
     if ([type isEqualToString:@"update_virtual_display_settings"]) {
       initVirtualDisplayStore();
       unsigned int did = [cmd[@"displayId"] respondsToSelector:@selector(unsignedIntValue)] ? [cmd[@"displayId"] unsignedIntValue] : 0;
-      if (did == 0 || did == CGMainDisplayID()) {
+      // The main display is refused unless it is one of ours: a mirrored controller display is the main display.
+      if (did == 0 || (did == CGMainDisplayID() && !(gVirtualDisplays && gVirtualDisplays[@(did)]))) {
         return [toJsonString(@{ @"ok": @NO, @"error": @"refuse_primary_display" }) UTF8String];
       }
       id vdisp = gVirtualDisplays[@(did)];
@@ -1028,7 +1089,7 @@ static std::string runCommandJson(const std::string& inputStr) {
       NSArray* extraModes = [cmd[@"extraModes"] isKindOfClass:[NSArray class]] ? cmd[@"extraModes"] : nil;
       id settings = buildVirtualDisplaySettings(w, h, rr, hiDPI, extraModes);
       BOOL applied = settings
-        ? ((BOOL (*)(id, SEL, id))objc_msgSend)(vdisp, NSSelectorFromString(@"applySettings:"), settings)
+        ? [vdisp applySettings:settings]
         : NO;
       return [toJsonString(@{
         @"ok": @(applied),
@@ -1045,7 +1106,8 @@ static std::string runCommandJson(const std::string& inputStr) {
       int h = [cmd[@"height"] respondsToSelector:@selector(intValue)] ? [cmd[@"height"] intValue] : 0;
       BOOL hiDPI = [cmd[@"hiDPI"] boolValue];
 
-      if (did == 0 || did == CGMainDisplayID()) {
+      // The main display is refused unless it is one of ours: a mirrored controller display is the main display.
+      if (did == 0 || (did == CGMainDisplayID() && !(gVirtualDisplays && gVirtualDisplays[@(did)]))) {
         return [toJsonString(@{ @"ok": @NO, @"error": @"refuse_primary_display" }) UTF8String];
       }
 
@@ -1151,11 +1213,60 @@ static std::string runCommandJson(const std::string& inputStr) {
       }) UTF8String];
     }
 
+    if ([type isEqualToString:@"mirror_to_virtual_display"]) {
+      // Yosei-style: the device-shaped virtual display becomes the whole desktop (main display, menu bar, every
+      // window) and the physical displays mirror it, so the controller sees the user's desktop without black bars.
+      // Undone by unmirror / remove_virtual_display; macOS also undoes it when the display goes away with the process.
+      initVirtualDisplayStore();
+      unsigned int did = [cmd[@"displayId"] respondsToSelector:@selector(unsignedIntValue)] ? [cmd[@"displayId"] unsignedIntValue] : 0;
+      if (did == 0 || !gVirtualDisplays[@(did)]) {
+        return [toJsonString(@{ @"ok": @NO, @"error": @"virtual_display_not_found" }) UTF8String];
+      }
+      if (gMirrorMaster != 0 && gMirrorMaster != did) {
+        std::vector<CGDirectDisplayID> undone;
+        configureMirrorsOfVirtualDisplay(gMirrorMaster, false, &undone);
+        gMirroredDisplays.clear();
+        gMirrorMaster = 0;
+      }
+      std::vector<CGDirectDisplayID> changed;
+      CGError err = configureMirrorsOfVirtualDisplay((CGDirectDisplayID)did, true, &changed);
+      if (err != kCGErrorSuccess) {
+        return [toJsonString(@{ @"ok": @NO, @"error": @"mirror_failed", @"cgError": @((int)err) }) UTF8String];
+      }
+      gMirrorMaster = (CGDirectDisplayID)did;
+      gMirroredDisplays = changed;
+      NSMutableArray* mirrored = [NSMutableArray array];
+      for (CGDirectDisplayID d : changed) [mirrored addObject:@(d)];
+      return [toJsonString(@{
+        @"ok": @YES,
+        @"displayId": @(did),
+        @"mirrored": mirrored,
+        @"mainDisplayId": @(CGMainDisplayID())
+      }) UTF8String];
+    }
+
+    if ([type isEqualToString:@"unmirror_virtual_display"]) {
+      if (gMirrorMaster == 0) return [toJsonString(@{ @"ok": @YES, @"mirrored": @[] }) UTF8String];
+      std::vector<CGDirectDisplayID> undone;
+      CGError err = configureMirrorsOfVirtualDisplay(gMirrorMaster, false, &undone);
+      gMirroredDisplays.clear();
+      gMirrorMaster = 0;
+      return [toJsonString(@{ @"ok": @(err == kCGErrorSuccess), @"mainDisplayId": @(CGMainDisplayID()) }) UTF8String];
+    }
+
     if ([type isEqualToString:@"remove_virtual_display"]) {
       initVirtualDisplayStore();
-      if ([cmd[@"displayId"] respondsToSelector:@selector(unsignedIntValue)]) {
-        unsigned int did = [cmd[@"displayId"] unsignedIntValue];
-        [gVirtualDisplays removeObjectForKey:@(did)];
+      BOOL removeAll = ![cmd[@"displayId"] respondsToSelector:@selector(unsignedIntValue)];
+      unsigned int removedDid = removeAll ? 0 : [cmd[@"displayId"] unsignedIntValue];
+      if (gMirrorMaster != 0 && (removeAll || removedDid == gMirrorMaster)) {
+        // Give the physical displays their own desktop back before the master disappears.
+        std::vector<CGDirectDisplayID> undone;
+        configureMirrorsOfVirtualDisplay(gMirrorMaster, false, &undone);
+        gMirroredDisplays.clear();
+        gMirrorMaster = 0;
+      }
+      if (!removeAll) {
+        [gVirtualDisplays removeObjectForKey:@(removedDid)];
       } else {
         [gVirtualDisplays removeAllObjects];
       }

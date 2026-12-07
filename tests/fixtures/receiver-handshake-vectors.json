@@ -1,0 +1,71 @@
+{
+  "description": "P7 receiver handshake (shared/receiverHandshake.mjs). Signatures are ECDSA with random k: verify them, do not compare. Everything else is deterministic. Scalars are sha256(label).",
+  "receiver": {
+    "d": "9884e1597d9c5261684207c0ace8242985808b2e288a92defeafa2c04529c4e3",
+    "publicKeyHex": "043ec7d9a33903f44cfc534caa335c65be00a402ed78466f116debd49f8f3365bb390d66d2ff54c6e34ca8e6d6c461c957913ef79d42cff576938a4ea5b35daf40"
+  },
+  "receiverEph": {
+    "d": "58563bf4c2dd557b5105a98dfdc36538dea999114d6f5901c4f9473aaeb72d05",
+    "publicKeyHex": "04a707ada68d38fc05e0742f8f2b6231d949b864fc4d8e066b878bd385df974b7204b507774331ebe787b02accad0e4b6d8592d9267d1db30e6a9b9db73f59e0f1"
+  },
+  "host": {
+    "d": "9ef1a687ba3b53ef1fc5c458da5111ce967e16a1aa4c96a69ed2f96a7b475e95",
+    "publicKeyHex": "04a9ea702ddde3ae3996348a3e28942d05ab734a734395cc64406386a6b5ec88275638e345f416b4da06d40c731fdbd5c13685f13d868d6c2b429b70f627b05736"
+  },
+  "hostEph": {
+    "d": "bbf941f09974a419db42b197276ed2a66d17f3bd9196e6272de4690ac7fd71ca",
+    "publicKeyHex": "048d183e051a550cdb759ba4dfdc00a7a5fb8b2ff27f9353ef3dc9694566399edcbe70cc2e68f1cb9e43bf6380457022848770863ed935f3c8fd85d0a1c555c264"
+  },
+  "nonceR": "d4527990e057c8c7a0a3addba6f9870e",
+  "nonceH": "82e8767e69b50c89cfaa7d04859be11d",
+  "commit": "01686810a09f08de13d4f6293e6ebef72fb83c58381001cd74635489a620f342",
+  "hostTranscript": "{\"commit\":\"01686810a09f08de13d4f6293e6ebef72fb83c58381001cd74635489a620f342\",\"hostAlg\":\"p256\",\"hostEphPub\":\"048d183e051a550cdb759ba4dfdc00a7a5fb8b2ff27f9353ef3dc9694566399edcbe70cc2e68f1cb9e43bf6380457022848770863ed935f3c8fd85d0a1c555c264\",\"hostPub\":\"04a9ea702ddde3ae3996348a3e28942d05ab734a734395cc64406386a6b5ec88275638e345f416b4da06d40c731fdbd5c13685f13d868d6c2b429b70f627b05736\",\"nonceH\":\"82e8767e69b50c89cfaa7d04859be11d\",\"p\":\"polaris-ss-hs-v1\",\"receiverAlg\":\"p256\",\"receiverEphPub\":\"04a707ada68d38fc05e0742f8f2b6231d949b864fc4d8e066b878bd385df974b7204b507774331ebe787b02accad0e4b6d8592d9267d1db30e6a9b9db73f59e0f1\",\"receiverPub\":\"043ec7d9a33903f44cfc534caa335c65be00a402ed78466f116debd49f8f3365bb390d66d2ff54c6e34ca8e6d6c461c957913ef79d42cff576938a4ea5b35daf40\",\"role\":\"host\"}",
+  "hostSig": "270f0f57aedf4f43cb7c447e28e3feb91b0af588459c48891a5322a67050f12fe385f9a537525698d85fd1b54d6ce3d302400ff34bc7dbe423c022eff77d8979",
+  "receiverTranscript": "{\"hostSigHash\":\"668dec25f073b86dbf36316e6d2060ec9577680f762ab46ac882feae447d4948\",\"hostT\":\"0e59919ebd2faa4f7fff0d40d81ec867744d049525b2a44173851e7d2ca91761\",\"nonceR\":\"d4527990e057c8c7a0a3addba6f9870e\",\"p\":\"polaris-ss-hs-v1\",\"role\":\"receiver\"}",
+  "receiverSig": "992dfed4abb42a977dbaeb7c53b309844dc73af6e21f76f93db27d130210e3fb92e334ace5fabc52c5bb8be1d5679a039e6e9ba204066aede6c30665168c4c9b",
+  "ecdhSecret": "7315dc7803f873b0f54cc5e04a52659a3eb3559c15a5a78921c168d835f65773",
+  "hs": "00c239fa18ae3a849db0425389381ee3d4d28b9015987e2259faf031de912fd2",
+  "K": "48f6fe515dae2ae392723efadbc767e32c053f6ddd65ea2fda6a5bba509a1f26",
+  "code": "299174",
+  "tunnelId": "ss|00c239fa18ae3a849db0425389381ee3",
+  "dirKeys": {
+    "c2h": {
+      "key": "38282bba6708ec8f10dd069916cc37871622c7d21bc7306ea8b269e66009704e",
+      "prefix": "4024dcce"
+    },
+    "h2c": {
+      "key": "a9f7d2d707e659cbce54ec071c56733a9e48e90be5db97a1cf10fce2ef160864",
+      "prefix": "cabff699"
+    }
+  },
+  "records": [
+    {
+      "dir": "c2h",
+      "counter": 0,
+      "type": 2,
+      "plaintextUtf8": "{\"type\":\"second_screen:joined\",\"ok\":true}",
+      "record": "02000000000000000010795fe930d8275e458fa0b89ecd82aa579a940490c16142926c1471283bb5365bc3681f9c361604b7984549fea5e93641d87eec509091c670"
+    },
+    {
+      "dir": "c2h",
+      "counter": 1,
+      "type": 1,
+      "plaintextHex": "ac",
+      "record": "0100000000000000010eb16b441946be9a0b25a8e9374f4d8cc5"
+    },
+    {
+      "dir": "h2c",
+      "counter": 0,
+      "type": 1,
+      "plaintextHex": "030300000001ffd8ffe0",
+      "record": "010000000000000000fedb6dafa3eaf21646ab440ee849396a35eb4139c8be2e81d0fa"
+    },
+    {
+      "dir": "h2c",
+      "counter": 1,
+      "type": 2,
+      "plaintextUtf8": "{\"type\":\"second_screen:joined\",\"ok\":true}",
+      "record": "020000000000000001569aefa50dc341e73e941d35bbc821fc449a36c226d3d9002943a350a4a27bb7ef31a65b4014acc8dd385891712bb80fd37b256bc2036b7095"
+    }
+  ]
+}

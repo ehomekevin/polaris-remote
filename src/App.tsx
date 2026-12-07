@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, ChevronUp, Loader2, Lock, MonitorCheck, PhoneOff, ShieldCheck } from 'lucide-react'
-import { AppProvider, StandaloneDesktopTarget, useApp } from './context/AppContext'
+import { AppProvider, resolveStoredHubCredentials, StandaloneDesktopTarget, useApp } from './context/AppContext'
 import { TitleBar } from './components/layout/TitleBar'
 import { Sidebar } from './components/layout/Sidebar'
 import { DeviceListView } from './components/devices/DeviceListView'
 import { SecondScreenView } from './components/secondscreen/SecondScreenView'
+import { SecondScreenPairDialog } from './components/secondscreen/SecondScreenPairDialog'
 import { RemoteAssistView } from './components/assist/RemoteAssistView'
 import { RemoteSessionOverlay } from './components/session/RemoteSessionOverlay'
 import { FileTransferModal } from './components/tools/FileTransferModal'
@@ -15,11 +16,26 @@ import { ChromeRpcFn, ChromeWorkspace } from './components/tools/ChromeWorkspace
 import { PluginCenterView } from './components/plugins/PluginCenterView'
 import { PluginSessionModal } from './components/plugins/PluginSessionModal'
 import { PortMappingModal } from './components/tools/PortMappingModal'
+import { NasControlModal } from './components/tools/NasControlModal'
 import { SettingsModal } from './components/settings/SettingsModal'
+import { AccountDeviceApprovalPrompt, DeviceEnrollmentPendingBanner } from './components/settings/AccountDevicePrompts'
 import { ToastContainer } from './components/common/BrandIcons'
 import { CommandPalette } from './components/common/CommandPalette'
 import { PasteFileProcessToast } from './components/common/PasteFileProcessToast'
 import { SignalingClient } from './services/signalingClient'
+
+const POP_OUT_LOGIN_REQUIRED = '云端信令需要登录：请在主窗口登录账号后重新打开此窗口'
+
+/**
+ * Signaling client for a pop-out terminal / Chrome window. The user's authority hub gets the account credentials the
+ * main window saved; any other hub gets none. With no credentials for the authority hub there is nothing to connect
+ * with (it would answer 4001 forever), so this returns null and the window asks for a login instead.
+ */
+function createPopOutSignalingClient(signalUrl: string): SignalingClient | null {
+  const creds = resolveStoredHubCredentials(signalUrl)
+  if (creds.authority && !creds.hubToken && !creds.accountToken) return null
+  return new SignalingClient(signalUrl, creds.hubToken, creds.accountToken)
+}
 
 const formatElapsed = (startedAt: number, nowMs: number) => {
   const sec = Math.max(0, Math.floor((nowMs - startedAt) / 1000))
@@ -82,7 +98,7 @@ const ControlledStatusBanner: React.FC = () => {
                           : 'bg-[var(--er-warn-tint)] text-[var(--er-warn)]'
                       }`}
                     >
-                      {sess.sameAccount ? '同账号设备' : '外部协助设备'}
+                      {sess.kind === 'tv' ? '电视 · 键盘鼠标' : sess.sameAccount ? '同账号设备' : '外部协助设备'}
                     </span>
                   </div>
                   <div className="font-metric mt-0.5 text-[11px] text-[var(--er-text-2)]">
@@ -207,6 +223,9 @@ const IncomingAssistModal: React.FC = () => {
               指纹：{incomingRequest.fromFingerprint}
             </div>
           )}
+          {!(incomingRequest.peerAuth as { e2e?: unknown } | null | undefined)?.e2e && (
+            <div className="text-[10.5px] text-[var(--er-warning,#B45309)]">对方版本较旧，无法验证身份；本次连接不能传送密码等敏感信息</div>
+          )}
         </div>
       </div>
 
@@ -322,10 +341,14 @@ const MainShell: React.FC = () => {
       <RemoteChromeModal />
       <PluginSessionModal />
       <PortMappingModal />
+      <NasControlModal />
       <SettingsModal />
       <CommandPalette />
       <ControlledStatusBanner />
       <IncomingAssistModal />
+      <AccountDeviceApprovalPrompt />
+      <DeviceEnrollmentPendingBanner />
+      <SecondScreenPairDialog />
       <ClientSecurityLockOverlay />
       <PasteFileProcessToast />
       <ToastContainer />
@@ -343,6 +366,7 @@ const StandaloneTerminalWindow: React.FC = () => {
   const initialSessionId = params.get('sessionId') || undefined
 
   const [ready, setReady] = useState(isLocal)
+  const [loginRequired, setLoginRequired] = useState(false)
   const clientRef = useRef<SignalingClient | null>(null)
   const outListenersRef = useRef<Set<(p: { termId: string; data: string }) => void>>(new Set())
   const exitListenersRef = useRef<Set<(p: { termId: string; code: number }) => void>>(new Set())
@@ -350,8 +374,13 @@ const StandaloneTerminalWindow: React.FC = () => {
   useEffect(() => {
     document.title = `远程终端 · ${targetName}`
     if (isLocal) return
-    const client = new SignalingClient(signalUrl)
+    const client = createPopOutSignalingClient(signalUrl)
+    if (!client) {
+      setLoginRequired(true)
+      return
+    }
     clientRef.current = client
+    const offAuth = client.onAuthRejected((rejection) => setLoginRequired(Boolean(rejection)))
     const ephId = `er_termwin_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
     client.setRegisterPayload({
       clientId: ephId,
@@ -392,6 +421,7 @@ const StandaloneTerminalWindow: React.FC = () => {
     client.connect()
     return () => {
       unsub()
+      offAuth()
       client.disconnect()
       clientRef.current = null
     }
@@ -463,7 +493,7 @@ const StandaloneTerminalWindow: React.FC = () => {
   if (!ready) {
     return (
       <div className="flex h-screen w-screen items-center justify-center bg-[#050608] text-[13px] text-white/70">
-        正在打通到「{targetName}」的独立终端 PTY 隧道...
+        {loginRequired ? POP_OUT_LOGIN_REQUIRED : `正在打通到「${targetName}」的独立终端 PTY 隧道...`}
       </div>
     )
   }
@@ -494,6 +524,7 @@ const StandaloneChromeWindow: React.FC = () => {
   const signalUrl = params.get('signal') || 'ws://127.0.0.1:9446'
 
   const [ready, setReady] = useState(isLocal)
+  const [loginRequired, setLoginRequired] = useState(false)
   const [cdpTunnel, setCdpTunnel] = useState<{ localPort: number; remotePort: number } | null>(null)
   const clientRef = useRef<SignalingClient | null>(null)
   const frameListenersRef = useRef<
@@ -521,7 +552,9 @@ const StandaloneChromeWindow: React.FC = () => {
 
   useEffect(() => {
     document.title = `远程 Chrome · ${targetName}`
-    const client = isLocal ? null : new SignalingClient(signalUrl)
+    const client = isLocal ? null : createPopOutSignalingClient(signalUrl)
+    if (!isLocal && !client) setLoginRequired(true)
+    const offAuth = client?.onAuthRejected((rejection) => setLoginRequired(Boolean(rejection)))
     if (client) {
       clientRef.current = client
       const ephId = `er_chromewin_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
@@ -621,6 +654,7 @@ const StandaloneChromeWindow: React.FC = () => {
       unsubData?.()
       unsubClosed?.()
       unsubMsg?.()
+      offAuth?.()
       client?.disconnect()
       clientRef.current = null
     }
@@ -654,6 +688,7 @@ const StandaloneChromeWindow: React.FC = () => {
             return window.easyRemoteNative.chromeResize(payload.targetId, payload.width, payload.height)
           case 'chrome:input':
             return window.easyRemoteNative.chromeInput(payload.targetId, payload.event || payload)
+          case 'chrome:ack_frame':
           case 'chrome:frame_ack':
             return (
               window.easyRemoteNative.chromeAckFrame?.(payload.targetId, payload as any) ?? {
@@ -737,7 +772,7 @@ const StandaloneChromeWindow: React.FC = () => {
   if (!ready) {
     return (
       <div className="flex h-screen w-screen items-center justify-center bg-[#050608] text-[13px] text-white/70">
-        正在打通到「{targetName}」的独立 Chrome CDP 隧道...
+        {loginRequired ? POP_OUT_LOGIN_REQUIRED : `正在打通到「${targetName}」的独立 Chrome CDP 隧道...`}
       </div>
     )
   }
@@ -783,6 +818,7 @@ const StandaloneDesktopShell: React.FC<{ targetName: string; pipMode?: boolean }
       <RemoteChromeModal />
       <PluginSessionModal />
       <PortMappingModal />
+      <NasControlModal />
       <ClientSecurityLockOverlay />
       <PasteFileProcessToast />
       <ToastContainer />

@@ -17,6 +17,7 @@ import {
 import { useApp } from '../../context/AppContext'
 import { buildDirectConnectUri, parseDirectConnectUri } from '../../../shared/directConnect.mjs'
 import { FavoriteAssistDevice } from '../../types/remote'
+import { modShortcut } from '../../utils/platformKeys'
 
 export function parseAssistPasteText(raw: string): { id?: string; code?: string } {
   const src = String(raw || '').trim()
@@ -125,7 +126,7 @@ export const RemoteAssistView: React.FC = () => {
       }
       pushToast('info', '可直接粘贴含设备 ID、验证码或 polaris:// 直连链接到下方输入框')
     } catch {
-      pushToast('info', '请直接在下方「伙伴设备 ID / 直连地址」框中按 ⌘V 粘贴')
+      pushToast('info', `请直接在下方「伙伴设备 ID / 直连地址」框中按 ${modShortcut('V')} 粘贴`)
     }
   }
 

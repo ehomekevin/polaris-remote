@@ -1,0 +1,38 @@
+# Windows installer only. macOS keeps scripts/pack-mac-app.sh + sign-notarize-mac.sh.
+# scripts/build-win-installer.mjs assembles the app with pack-win-app.mjs, writes the exe icon and version info,
+# signs Polaris.exe, then runs electron-builder on that directory (--prepackaged), so both platforms ship the
+# same file set.
+appId: com.polaris.remote
+productName: Polaris
+copyright: Copyright © Polaris
+# package.json has no author/description; these feed the Add/Remove Programs publisher and display name.
+extraMetadata:
+  description: Polaris remote desktop
+  author:
+    name: Polaris
+directories:
+  output: dist-app
+win:
+  target:
+    - target: nsis
+  icon: build/icon.ico
+  # Done by build-win-installer.mjs before packaging; electron-builder signs only the installer and uninstaller.
+  signAndEditExecutable: false
+  signtoolOptions:
+    sign: scripts/win-sign.cjs
+    signingHashAlgorithms:
+      - sha256
+nsis:
+  oneClick: true
+  perMachine: true
+  # Upgrades keep the same per-machine location; the updater runs `Setup.exe /S --force-run`.
+  allowElevation: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Polaris
+  uninstallDisplayName: Polaris
+  installerIcon: build/icon.ico
+  uninstallerIcon: build/icon.ico
+  include: build/installer.nsh
+  deleteAppDataOnUninstall: false
+  artifactName: Polaris-${version}-Setup-${arch}.${ext}

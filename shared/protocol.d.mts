@@ -24,6 +24,11 @@ export declare const API_PATHS: {
   readonly AUTH_VERIFY: '/api/v1/auth/verify'
   readonly ACCOUNT_KICK: '/api/v1/account/kick'
   readonly ACCOUNT_DEVICE: '/api/v1/account/device'
+  readonly AUTH_DEVICE_CA: '/api/v1/auth/device-ca'
+  readonly ACCOUNT_DEVICE_KEYS: '/api/v1/account/device-keys'
+  readonly ACCOUNT_DEVICE_KEY_ENROLL: '/api/v1/account/device-keys/enroll'
+  readonly ACCOUNT_DEVICE_KEY_APPROVE: '/api/v1/account/device-keys/approve'
+  readonly ACCOUNT_DEVICE_KEY_REVOKE: '/api/v1/account/device-keys/revoke'
   readonly DEVICE_LIST: '/api/v1/device/list'
   readonly DEVICE_PREFERENCES: '/api/v1/device/preferences'
   readonly DEVICE_WOL: '/api/v1/device/wake_on_lan'
@@ -33,6 +38,7 @@ export declare const API_PATHS: {
   readonly SECOND_SCREEN_MANIFEST: '/second-screen-manifest.json'
   readonly SECOND_SCREEN_SESSION: '/api/v1/second-screen/session'
   readonly SECOND_SCREEN_WS: '/second-screen-ws'
+  readonly TV_REMOTE_WS: '/tv-remote-ws'
   readonly SECOND_SCREEN_HOST_WS: '/second-screen-host-ws'
   readonly LOCAL_DEVICES: '/api/v1/local/devices'
   readonly LOCAL_OPEN_WINDOW: '/api/v1/local/open-window'
@@ -44,6 +50,8 @@ export declare const API_PATHS: {
 
 export declare const ERROR_CODES: {
   readonly UNAUTHORIZED: 'UNAUTHORIZED'
+  readonly E2E_BINDING_MISMATCH: 'E2E_BINDING_MISMATCH'
+  readonly E2E_REQUIRED: 'E2E_REQUIRED'
   readonly FORBIDDEN: 'FORBIDDEN'
   readonly INVALID_PASSWORD: 'INVALID_PASSWORD'
   readonly ACCOUNT_EXISTS: 'ACCOUNT_EXISTS'
@@ -57,6 +65,8 @@ export declare const ERROR_CODES: {
   readonly PORT_REFUSED: 'PORT_REFUSED'
   readonly LOCAL_ACTION_FAILED: 'LOCAL_ACTION_FAILED'
   readonly SELF_CONNECTION_FORBIDDEN: 'SELF_CONNECTION_FORBIDDEN'
+  readonly TARGET_UNAVAILABLE: 'TARGET_UNAVAILABLE'
+  readonly RATE_LIMITED: 'RATE_LIMITED'
 }
 
 export declare const WS_TYPES: Record<string, string>

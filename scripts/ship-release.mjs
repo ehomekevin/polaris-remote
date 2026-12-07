@@ -270,6 +270,11 @@ async function main() {
   const useOss = !useGithub && (storageFlag === 'oss' || (storageFlag === 'auto' && ossCfg.configured))
   const resolvedStorage = useGithub ? 'github' : useOss ? 'oss' : 'ecs'
   const executeLive = Boolean(flags.yes)
+  // Optional Windows NSIS installer built elsewhere (CI windows-latest or 103):
+  // uploaded next to the DMG and bound into the manifest's signed platforms map.
+  const winInstallerPath = flags['win-installer']
+    ? path.resolve(expandHome(String(flags['win-installer'])))
+    : ''
 
   if (storageFlag === 'oss' && !ossCfg.configured) {
     throw new Error(
@@ -319,6 +324,28 @@ async function main() {
     : useOss
       ? buildPublicObjectUrl(ossCfg, dmgAliasOssKey)
       : `${endpoint}/downloads/${dmgAliasName}`
+  const winName = winInstallerPath ? path.basename(winInstallerPath) : ''
+  let winSha = ''
+  if (winInstallerPath) {
+    if (!fs.existsSync(winInstallerPath)) throw new Error(`Windows installer missing: ${winInstallerPath}`)
+    if (!/\.exe$/i.test(winName) || !winName.includes(`-${version}-`)) {
+      throw new Error(`Windows installer name must be *-${version}-*.exe, got ${winName}`)
+    }
+    winSha = sha256FileSync(winInstallerPath)
+    const shaSidecar = `${winInstallerPath}.sha256`
+    if (fs.existsSync(shaSidecar)) {
+      const expected = fs.readFileSync(shaSidecar, 'utf8').trim().split(/\s+/)[0].toLowerCase()
+      if (expected !== winSha) throw new Error(`Windows installer SHA-256 mismatch with ${shaSidecar}`)
+    }
+  }
+  const winOssKey = winName ? `${ossCfg.releasePrefix}${winName}` : ''
+  const winDownloadUrl = !winName
+    ? ''
+    : useGithub
+      ? `https://github.com/${githubRepo}/releases/download/v${version}/${winName}`
+      : useOss
+        ? buildPublicObjectUrl(ossCfg, winOssKey)
+        : `${endpoint}/downloads/${winName}`
   const localDistApp = path.join(REPO_ROOT, 'dist-app')
   const localDmgPath = path.join(localDistApp, dmgName)
   const localZipPath = path.join(localDistApp, zipName)
@@ -334,6 +361,7 @@ async function main() {
     endpoint: endpoint || null,
     downloadUrl,
     aliasUrl,
+    ...(winName ? { winInstaller: winInstallerPath, winDownloadUrl, winSha256: winSha } : { winInstaller: null }),
     ...(useGithub ? { githubRepo } : {}),
     ...(useOss
       ? {
@@ -439,6 +467,7 @@ async function main() {
     keyPath,
     '--out',
     manifestOutPath,
+    ...(winName ? ['--win-installer', winInstallerPath, '--win-download-url', winDownloadUrl] : []),
   ])
 
   if (useGithub) {
@@ -459,6 +488,7 @@ async function main() {
         localDmgPath,
         localAliasPath,
         localZipPath,
+        ...(winName ? [winInstallerPath] : []),
         manifestOutPath,
       ])
       runOrThrow('gh', ['release', 'edit', releaseTag, '-R', githubRepo, '--latest', '--notes', relNotes])
@@ -477,6 +507,7 @@ async function main() {
         localDmgPath,
         localAliasPath,
         localZipPath,
+        ...(winName ? [winInstallerPath] : []),
         manifestOutPath,
       ])
     }
@@ -507,8 +538,27 @@ async function main() {
       cacheControl: 'no-cache',
       acl: artifactAcl,
     })
+    if (winName) {
+      await putObjectFile(ossCfg, {
+        key: winOssKey,
+        filePath: winInstallerPath,
+        contentType: 'application/vnd.microsoft.portable-executable',
+        contentDisposition: `attachment; filename="${winName}"`,
+        cacheControl: 'no-cache',
+        acl: artifactAcl,
+      })
+    }
   } else {
     console.log(`[ship-release] 5/6 Uploading artifacts to ECS ${ecsHost}...`)
+    if (winName) {
+      runOrThrow('scp', [winInstallerPath, `${buildHost}:${absRemoteDir}/dist-app/${winName}`])
+      runOrThrow('ssh', [
+        '-o',
+        'BatchMode=yes',
+        buildHost,
+        `scp ${shQuote(`${absRemoteDir}/dist-app/${winName}`)} ${shQuote(`${ecsHost}:/opt/easyremote/downloads/${winName}`)} && ssh ${shQuote(ecsHost)} ${shQuote(`chmod 644 /opt/easyremote/downloads/${winName}`)}`,
+      ])
+    }
     runOrThrow('ssh', [
       '-o',
       'BatchMode=yes',
@@ -558,6 +608,9 @@ async function main() {
     if (!finalVer.ok || finalVer.payload.dmgSha256 !== localSha) {
       throw new Error('Final live manifest verification failed')
     }
+    if (winName && finalVer.platforms?.['win32-x64']?.sha256 !== winSha) {
+      throw new Error('Final live manifest is missing the signed Windows installer entry')
+    }
   }
 
   const headRes = await fetch(downloadUrl, { method: 'HEAD' })
@@ -565,6 +618,13 @@ async function main() {
   const rangeRes = await fetch(downloadUrl, { headers: { Range: 'bytes=0-63' } })
   if (rangeRes.status !== 206) {
     throw new Error(`Expected Range 206 on DMG download, got ${rangeRes.status}`)
+  }
+
+  if (winName) {
+    const winRange = await fetch(winDownloadUrl, { headers: { Range: 'bytes=0-63' } })
+    if (winRange.status !== 206) {
+      throw new Error(`Expected Range 206 on Windows installer download, got ${winRange.status}`)
+    }
   }
 
   console.log(
@@ -578,6 +638,7 @@ async function main() {
         dmgUrl: downloadUrl,
         aliasUrl,
         dmgSha256: localSha,
+        ...(winName ? { winUrl: winDownloadUrl, winSha256: winSha } : {}),
         rangeStatus: rangeRes.status,
       },
       null,

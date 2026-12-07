@@ -20,9 +20,18 @@ function sendError(id, message, code = -32000) {
 function parseSshConfig() {
   const cfgPath = path.join(os.homedir(), '.ssh', 'config')
   if (!fs.existsSync(cfgPath)) return []
+  let text = ''
+  try {
+    text = fs.readFileSync(cfgPath, 'utf8')
+  } catch (err) {
+    // OpenSSH on Windows often leaves ~/.ssh/config readable only by Administrators and SYSTEM, which a
+    // non-elevated Polaris cannot open (EPERM). Custom hosts still work; the config is skipped.
+    process.stderr.write(`[polaris.machine.ssh] skipping ${cfgPath}: ${err?.message || err}\n`)
+    return []
+  }
   const out = []
   let current = null
-  for (const rawLine of fs.readFileSync(cfgPath, 'utf8').split(/\r?\n/)) {
+  for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim()
     if (!line || line.startsWith('#')) continue
     const m = line.match(/^Host\s+(.+)$/i)
@@ -165,9 +174,13 @@ const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity 
 rl.on('line', async (line) => {
   const trimmed = line.trim()
   if (!trimmed) return
+  let req = null
   try {
-    await handleRequest(JSON.parse(trimmed))
+    req = JSON.parse(trimmed)
+    await handleRequest(req)
   } catch (err) {
     process.stderr.write(`[polaris.machine.ssh] error: ${err?.message || err}\n`)
+    // Answer the request anyway: without a reply the host waits out its RPC timeout and reports only that.
+    if (req?.id !== undefined && req?.id !== null) sendError(req.id, err?.message || String(err))
   }
 })
