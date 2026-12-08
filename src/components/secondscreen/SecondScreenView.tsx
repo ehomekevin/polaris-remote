@@ -1,3 +1,4 @@
+import { cloudSecondScreenEnabled, deviceEndpointUnavailable } from '../../data/cloudSecondScreen'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, ChevronDown, ChevronRight, Copy, Monitor, ShieldAlert, Tv } from 'lucide-react'
 import { useApp } from '../../context/AppContext'
@@ -181,7 +182,6 @@ const SpecChip: React.FC<{ k?: string; children: React.ReactNode }> = ({ k, chil
 export const SecondScreenView: React.FC = () => {
   const {
     secondScreen,
-    accessibilityTrusted,
     setSecondScreen,
     startWirelessSecondScreen,
     stopWirelessSecondScreen,
@@ -228,6 +228,15 @@ export const SecondScreenView: React.FC = () => {
   useEffect(() => {
     if (phase !== 'connected') setShowQr(false)
   }, [phase])
+
+  if (!cloudSecondScreenEnabled && !window.easyRemoteNative?.lanSecondScreenSession) {
+    return (
+      <section className="p-6">
+        <h2 className="font-display text-xl font-bold">无线副屏</h2>
+        <p className="mt-2 text-sm">请在电脑的 Polaris 桌面端开启无线副屏，然后用此设备扫码或打开电脑提供的直连地址。</p>
+      </section>
+    )
+  }
 
   const preset = FIXED_PRESETS.find((p) => p.id === presetId) ?? FIXED_PRESETS[0]
   const startOpts = () => {
@@ -500,30 +509,18 @@ export const SecondScreenView: React.FC = () => {
           </div>
         </div>
 
-        {accessibilityTrusted === false && (
-          <div className="mb-3.5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--er-warn)]/30 bg-[var(--er-warn-tint)] px-4 py-2.5 text-[12px] text-[var(--er-warn)]">
-            <div className="flex items-center gap-2">
-              <ShieldAlert className="h-4 w-4 shrink-0" />
-              <span>本机尚未开启「辅助功能」权限，触控点击和拖拽会被 macOS 拦截（只能看画面）</span>
-            </div>
-            {window.easyRemoteNative?.openAccessibilitySettings && (
-              <button
-                onClick={() => window.easyRemoteNative?.openAccessibilitySettings()}
-                className="rounded-full bg-[var(--er-warn)] px-3 py-1 text-[11px] font-semibold text-white hover:opacity-90"
-              >
-                去开启辅助功能
-              </button>
-            )}
-          </div>
-        )}
-
         {secondScreen.lastError && (
           <div className="mb-3.5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--er-danger)]/30 bg-[var(--er-danger-tint)] px-4 py-2.5 text-[12px] text-[var(--er-danger)]">
             <div className="flex items-center gap-2">
               <ShieldAlert className="h-4 w-4 shrink-0" />
               <span>{secondScreen.lastError}</span>
             </div>
-            {window.easyRemoteNative?.openScreenRecordingSettings && (
+            {secondScreen.lastError === deviceEndpointUnavailable && (
+              <button onClick={start} disabled={secondScreen.connecting} className="rounded-full px-3 py-1 font-semibold">
+                重试设备直连
+              </button>
+            )}
+            {/屏幕录制|screen recording/i.test(secondScreen.lastError) && window.easyRemoteNative?.openScreenRecordingSettings && (
               <button
                 onClick={() => window.easyRemoteNative?.openScreenRecordingSettings()}
                 className="rounded-full bg-[var(--er-danger)] px-3 py-1 text-[11px] font-semibold text-white hover:opacity-90"

@@ -27,6 +27,7 @@ const { registerIpcHandlers } = require('./ipc/registerIpcHandlers.cjs')
 const { createPolarisUpdater } = require('./updater.cjs')
 const { resolvePowerSaveBlockerMode } = require('./powerPolicy.cjs')
 const { listScreenSourcesGated } = require('./displayReconfigGate.cjs')
+const { createExitCleanupController } = require('./exitCleanup.cjs')
 
 if (process.platform === 'darwin') {
   app.commandLine.appendSwitch(
@@ -923,8 +924,12 @@ function createWindow() {
       mainWindow.hide()
     }
   })
+  mainWindow.webContents.on('did-navigate', () => {
+    void hostAgent?.stopRendererMediaStreams?.().catch(() => {})
+  })
   mainWindow.webContents.on('render-process-gone', (_ev, details) => {
     console.warn(`[Polaris] render-process-gone: ${details?.reason || 'unknown'} (${details?.exitCode ?? -1})`)
+    void hostAgent?.stopRendererMediaStreams?.().catch(() => {})
     if (details?.reason === 'clean-exit') return
     const now = Date.now()
     while (renderCrashTimestamps.length > 0 && now - renderCrashTimestamps[0] > 60_000) {
@@ -1153,51 +1158,110 @@ app.whenReady().then(async () => {
   })
 })
 
-app.on('before-quit', async () => {
-  isQuitting = true
-  if (updateLaunchTimer) {
-    clearTimeout(updateLaunchTimer)
-    updateLaunchTimer = null
-  }
-  if (updatePeriodicTimer) {
-    clearInterval(updatePeriodicTimer)
-    updatePeriodicTimer = null
-  }
-  closePrivacyCurtain()
-  closeDrawOverlay()
-  for (const win of terminalWindows.values()) {
-    if (win && !win.isDestroyed()) win.destroy()
-  }
-  terminalWindows.clear()
-  for (const win of chromeWindows.values()) {
-    if (win && !win.isDestroyed()) win.destroy()
-  }
-  chromeWindows.clear()
-  for (const win of desktopWindows.values()) {
-    if (win && !win.isDestroyed()) win.destroy()
-  }
-  desktopWindows.clear()
-  for (const win of pipWindows.values()) {
-    if (win && !win.isDestroyed()) win.destroy()
-  }
-  pipWindows.clear()
-  clipboardSyncSubscribers.clear()
-  updateClipboardMonitor()
-  for (const vdId of Array.from(activeVirtualDisplayIds)) {
-    await hostAgent?.removeVirtualDisplay?.(vdId).catch(() => {})
-  }
-  activeVirtualDisplayIds.clear()
-  await hostAgent?.dispose()
-  embeddedService?.stop()
-  embeddedDaemon?.stop()
-  mainState.preventSleepRequested = false
-  syncPowerSaveBlocker()
-  if (mainState.sleepBlockerId !== null && powerSaveBlocker.isStarted(mainState.sleepBlockerId)) {
-    powerSaveBlocker.stop(mainState.sleepBlockerId)
-  }
-  mainState.sleepBlockerId = null
-  mainState.sleepBlockerMode = null
+// The exit controller gives up after EXIT_CLEANUP_TIMEOUT_MS. The asynchronous steps below share one earlier deadline
+// (EXIT_STEPS_BUDGET_MS) instead of each bringing its own timeout, so the last ones (stopping the embedded services,
+// releasing the power blocker) always get their turn before the controller's cut-off.
+const EXIT_CLEANUP_TIMEOUT_MS = 5000
+const EXIT_STEPS_BUDGET_MS = 4200
+const EXIT_DISPOSE_RESERVE_MS = 1200
+
+const exitCleanup = createExitCleanupController({
+  timeoutMs: EXIT_CLEANUP_TIMEOUT_MS,
+  runSteps: async () => {
+    const stepsDeadline = Date.now() + EXIT_STEPS_BUDGET_MS
+    const beforeDeadline = (promise, reserveMs = 0) => {
+      let timer = null
+      return Promise.race([
+        Promise.resolve(promise).catch(() => null),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, Math.max(0, stepsDeadline - reserveMs - Date.now()))
+        }),
+      ]).finally(() => clearTimeout(timer))
+    }
+    isQuitting = true
+    if (updateLaunchTimer) {
+      clearTimeout(updateLaunchTimer)
+      updateLaunchTimer = null
+    }
+    if (updatePeriodicTimer) {
+      clearInterval(updatePeriodicTimer)
+      updatePeriodicTimer = null
+    }
+    if (privacyDisplaySyncTimer) {
+      clearTimeout(privacyDisplaySyncTimer)
+      privacyDisplaySyncTimer = null
+    }
+    closePrivacyCurtain()
+    closeDrawOverlay()
+    for (const win of terminalWindows.values()) {
+      if (win && !win.isDestroyed()) win.destroy()
+    }
+    terminalWindows.clear()
+    for (const win of chromeWindows.values()) {
+      if (win && !win.isDestroyed()) win.destroy()
+    }
+    chromeWindows.clear()
+    for (const win of desktopWindows.values()) {
+      if (win && !win.isDestroyed()) win.destroy()
+    }
+    desktopWindows.clear()
+    for (const win of pipWindows.values()) {
+      if (win && !win.isDestroyed()) win.destroy()
+    }
+    pipWindows.clear()
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.destroy()
+      mainWindow = null
+    }
+    clipboardSyncSubscribers.clear()
+    updateClipboardMonitor()
+    // Stop capture engines before removing virtual displays so display reconfiguration
+    // never races an active ScreenCaptureKit / DXGI capture session.
+    // Display removal runs on the native addon's own queue (hostAgent.sendHelperCommand), so a window server that
+    // does not answer leaves these promises pending without blocking this thread, and the deadline still fires.
+    await beforeDeadline((async () => {
+      await hostAgent?.stopRendererMediaStreams?.().catch(() => {})
+      if (hostAgent?.tvControl) {
+        await hostAgent.tvControlEnd(hostAgent.tvControl.sid, 'app-quit', { lock: false }).catch(() => {})
+      }
+      for (const vdId of Array.from(activeVirtualDisplayIds)) {
+        await hostAgent?.removeVirtualDisplay?.(vdId).catch(() => {})
+      }
+    })(), EXIT_DISPOSE_RESERVE_MS)
+    activeVirtualDisplayIds.clear()
+    mainState.mirroredVirtualDisplayId = null
+    await hostAgent?.dispose?.({ timeoutMs: Math.max(0, stepsDeadline - Date.now()) }).catch(() => {})
+    embeddedService?.stop()
+    embeddedDaemon?.stop()
+    mainState.preventSleepRequested = false
+    syncPowerSaveBlocker()
+    if (mainState.sleepBlockerId !== null && powerSaveBlocker.isStarted(mainState.sleepBlockerId)) {
+      powerSaveBlocker.stop(mainState.sleepBlockerId)
+    }
+    mainState.sleepBlockerId = null
+    mainState.sleepBlockerMode = null
+  },
+  onComplete: (reason) => {
+    if (reason === 'before-quit') {
+      app.quit()
+    } else {
+      app.exit(0)
+    }
+  },
+  onForceExit: () => {
+    app.exit(1)
+  },
 })
+
+app.on('before-quit', (ev) => {
+  exitCleanup.handleBeforeQuit(ev)
+})
+
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => {
+    exitCleanup.handleSignal(sig)
+  })
+}
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit()

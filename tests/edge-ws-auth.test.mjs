@@ -125,10 +125,21 @@ async function checkRoutes(mod, secret) {
     await send(receiver, { type: 'second_screen:join', token: session.token })
     assert.equal(receiver.sent.at(-1).ok, true)
     const count = host.sent.length
-    for (const type of ['channel:rpc', 'second_screen:input', 'second_screen:frame']) {
+    const rxCount = receiver.sent.length
+    // After joining, a second-screen socket still cannot switch into a normal peer or relay targeted messages.
+    await send(receiver, { type: 'register', clientId: 'replacement-after-join' })
+    await send(receiver, { type: 'register', clientId: 'replacement-with-token', token: session.token })
+    await send(receiver, { type: 'update_peer', name: 'hijacked', token: session.token })
+    await send(receiver, { type: 'session:request', sessionId: 's_bad', targetClientId: 'display', token: session.token })
+    await send(receiver, { type: 'session:request', sessionId: 's_bad2', targetClientId: 'display' })
+    assert.equal(receiver.state.role, 'second_screen')
+    assert.equal(receiver.state.clientId, undefined)
+    for (const type of ['channel:rpc', 'webrtc:offer', 'second_screen:input', 'second_screen:frame']) {
       await send(receiver, { type, token: session.token, toClientId: 'display' })
+      await send(receiver, { type, toClientId: 'display' })
     }
     assert.equal(host.sent.length, count)
+    assert.equal(receiver.sent.length, rxCount)
     await send(receiver, { type: 'second_screen:rtc', signal: { kind: 'request' }, token: session.token })
     assert.equal(host.sent.at(-1).receiverId, receiver.state.receiverId)
     await send(host, { type: 'second_screen:frame', token: session.token, frame: 'sample' })

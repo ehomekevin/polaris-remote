@@ -8,6 +8,7 @@
     "easyremote-cli": "./cli/easyremote-cli.mjs"
   },
   "scripts": {
+    "sync:html": "npm --prefix deploy/cloudflare-edge run sync:html",
     "server": "node server/index.mjs",
     "daemon": "node runtime/daemon.mjs",
     "service": "node runtime/service.mjs",
@@ -27,7 +28,7 @@
     "electron:dev": "concurrently -k -n signal,web,app -c cyan,blue,green \"npm run server\" \"npm run dev:web\" \"wait-on http://localhost:5173 && ELECTRON_START_URL=http://localhost:5173 electron .\"",
     "electron:start": "npm run build && electron .",
     "build": "tsc -b && vite build",
-    "test:contracts": "node tests/protocol-contract.test.mjs && node tests/update-system.test.mjs && node tests/relay-pool.test.mjs && node tests/oss-backup-release.test.mjs && node tests/path-selector.test.mjs && node tests/signaling-reconnect.test.mjs && node tests/edge-ws-auth.test.mjs && node tests/display-reconfig-gate.test.mjs && node tests/cli-endpoint-host.test.mjs",
+    "test:contracts": "node tests/protocol-contract.test.mjs && node tests/update-system.test.mjs && node tests/relay-pool.test.mjs && node tests/oss-backup-release.test.mjs && node tests/path-selector.test.mjs && node tests/signaling-reconnect.test.mjs && node tests/edge-ws-auth.test.mjs && node tests/display-reconfig-gate.test.mjs && node tests/cli-endpoint-host.test.mjs && node tests/cloud-second-screen.test.mjs && node tests/exit-cleanup.test.mjs",
     "test:contracts:native-media": "EASYREMOTE_CONTRACT_ONLY=8,13 node tests/protocol-contract.test.mjs",
     "test:tv-vectors": "bash tv-android/test/run-vectors.sh",
     "release:keygen": "node scripts/release-update.mjs keygen",

@@ -11,7 +11,6 @@ import {
   verifyReceiverAuth,
 } from '../../shared/receiverHandshake.mjs'
 import { createTunnelCipher } from '../../shared/tunnelCrypto.mjs'
-import { sanitizeSecondScreenInput } from '../../shared/receiverControl.mjs'
 
 /** Messages only a joined receiver of that session may send. */
 const RECEIVER_ONLY_TYPES = new Set([
@@ -1126,23 +1125,15 @@ export function createSecondScreenHub({
       return true
     }
 
-    if (msg.type === WS_TYPES.SECOND_SCREEN_INPUT && msg.token) {
-      const sess = secondScreenSessions.get(msg.token)
-      if (!sess) return true
-      // Only mouse / keyboard / text commands with their own fields; keyboard and text only on the sealed channel.
-      const payload = sanitizeSecondScreenInput(msg.payload, { allowKeyboard: Boolean(ws.__erSsV2 && ctx.sealed) })
-      if (!payload) return true
-      const forwarded = {
-        type: WS_TYPES.SECOND_SCREEN_INPUT,
-        token: sess.token,
-        virtualDisplayId: sess.virtualDisplayId,
-        payload,
-      }
-      if (sess.hostStreamWs && sess.hostStreamWs.readyState === sess.hostStreamWs.OPEN) {
-        sendJson(sess.hostStreamWs, forwarded)
-      } else {
-        const hostPeer = peersByClientId.get(sess.hostClientId)
-        if (hostPeer) sendJson(hostPeer.ws, forwarded)
+    if (msg.type === WS_TYPES.SECOND_SCREEN_INPUT) {
+      // A second-screen connection is a display only: its input stops here for every receiver, on the sealed channel
+      // and on an old token link alike. The runtime a receiver names when it pairs ('web' / 'tv') is its own claim, so
+      // no trust record opens this path either; a TV controls the computer on its own channel (/tv-remote-ws).
+      const now = Date.now()
+      if (now - (ws.__erSsInputRefusedAt || 0) > 10_000) {
+        ws.__erSsInputRefusedAt = now
+        const pub = ws.__erSsV2 ? String(ws.__erSsV2.publicKeyHex || '') : ''
+        audit('second-screen-input-refused', { receiverIp: ws.__erSsIp || remoteIp || '', fingerprint: pub ? fingerprintOf(pub) : '' })
       }
       return true
     }

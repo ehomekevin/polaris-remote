@@ -4,6 +4,7 @@ import CoreGraphics
 import CoreImage
 import CoreMedia
 import CoreVideo
+import Darwin
 import Foundation
 import ScreenCaptureKit
 import VideoToolbox
@@ -112,11 +113,16 @@ final class FrameEmitter: @unchecked Sendable {
     withUnsafeBytes(of: &lenBE) { header.replaceSubrange(8..<12, with: $0) }
 
     lock.lock()
-    FileHandle.standardOutput.write(header)
-    if !payload.isEmpty {
-      FileHandle.standardOutput.write(payload)
+    defer { lock.unlock() }
+    do {
+      try FileHandle.standardOutput.write(contentsOf: header)
+      if !payload.isEmpty {
+        try FileHandle.standardOutput.write(contentsOf: payload)
+      }
+    } catch {
+      // Parent closed the stdout pipe (e.g. Electron crashed or exited): exit cleanly instead of looping.
+      exit(0)
     }
-    lock.unlock()
   }
 
   func emitStatus(_ dict: [String: Any]) {
@@ -1045,7 +1051,32 @@ struct EasyRemoteMediaEngineMain {
     }
   }
 
+  private static var parentExitSource: DispatchSourceProcess?
+
+  private static func installParentExitWatchdog() {
+    let ppid = getppid()
+    if ppid <= 1 {
+      // Already reparented to launchd before startup finished.
+      exit(0)
+    }
+    let src = DispatchSource.makeProcessSource(
+      identifier: ppid,
+      eventMask: .exit,
+      queue: DispatchQueue.global(qos: .utility)
+    )
+    src.setEventHandler {
+      // Parent host died (SIGKILL / native crash): exit immediately instead of remaining an orphan capture process.
+      exit(0)
+    }
+    parentExitSource = src
+    src.resume()
+  }
+
   static func main() async {
+    signal(SIGPIPE, SIG_IGN)
+    // Before CoreGraphics init and before every mode (one-shot screenshot / window listing included): if
+    // CGMainDisplayID() or ScreenCaptureKit hangs, a killed host must still reap this child.
+    installParentExitWatchdog()
     // Window capture (SCContentFilter(desktopIndependentWindow:)) asserts CGS_REQUIRE_INIT in a plain CLI unless
     // CoreGraphics has opened its window-server connection; the display path did that by accident via CGMainDisplayID.
     _ = CGMainDisplayID()
@@ -1326,12 +1357,13 @@ struct EasyRemoteMediaEngineMain {
             "showsCursor": cfg.showsCursor
           ])
         } else if cmd == "stop" {
-          try? await stream.stopCapture()
-          delegate.releaseCachedBuffers()
-          vtEncoder?.invalidate()
           break
         }
       }
+      // Always stop capture and release VideoToolbox resources whether exited via "stop" or stdin EOF.
+      try? await stream.stopCapture()
+      delegate.releaseCachedBuffers()
+      vtEncoder?.invalidate()
     } catch {
       emitter.emitStatus(["ok": false, "error": error.localizedDescription])
       exit(1)

@@ -89,7 +89,7 @@
       <ul>
         <li><strong>无头远程 Chrome（CDP）</strong>：独立浏览器控制 + Held-ACK 滑动窗口背压，不抢占宿主机光标。</li>
         <li><strong>二进制 TCP 端口隧道</strong>：自动扫描远端监听端口（Vite / Next.js / 服务端口），原生二进制 WebSocket 一键映射本地。</li>
-        <li><strong>持久化终端与无线副屏</strong>：Rust PTY 守护进程（兼容 <code>tmux</code> 回退）、端内文件互传，以及 iPad/手机触控无线副屏。</li>
+        <li><strong>持久化终端与无线副屏</strong>：Rust PTY 守护进程（兼容 <code>tmux</code> 回退）、端内文件互传，以及 iPad/手机无线副屏（只显示画面）。</li>
       </ul>
     </td>
     <td width="50%" valign="top">

@@ -10,14 +10,48 @@
 #import <objc/runtime.h>
 
 #include <cmath>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include "virtual_display_slots.h"
+
+// Everything about virtual displays (gVirtualDisplays, gDisplayRegistry, the mirror record below, and every
+// CoreGraphics call that creates, changes, mirrors or releases one) runs on this one serial queue: commands from any
+// N-API environment, the window server's termination callbacks, and environment-exit cleanup. Nothing else may read
+// or write that state.
+static dispatch_queue_t virtualDisplayQueue() {
+  static dispatch_queue_t queue;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    queue = dispatch_queue_create("com.polaris.virtual-display", DISPATCH_QUEUE_SERIAL);
+  });
+  return queue;
+}
+// Identity slot, registration generation and owning environment of each entry of gVirtualDisplays.
+static polaris_vd::DisplayRegistry gDisplayRegistry;
+// The N-API environment whose command is running on the queue right now (the owner of a display it creates).
+static const void* gCommandOwner = nullptr;
 
 static NSMutableDictionary<NSNumber*, id>* gVirtualDisplays = nil;
 // The virtual display the rest of the desktop currently mirrors (0 = none) and the displays mirroring it.
 static CGDirectDisplayID gMirrorMaster = 0;
 static std::vector<CGDirectDisplayID> gMirroredDisplays;
+
+// Test-only seam (enabled strictly by POLARIS_ADDON_TEST_HOOKS=1 + debug_mirror_test_state).
+// Lets contract tests inject a restore failure into mirror_to_virtual_display without touching real displays.
+struct MirrorTestHook {
+  bool active = false;
+  bool failRestore = false;
+  int restoreCalls = 0;
+  int mirrorOnCalls = 0;
+  CGDirectDisplayID lastMirrored = 0;
+};
+static MirrorTestHook gMirrorTestHook;
 
 // CGVirtualDisplay* is private SPI. Declaring its selectors lets ARC see the init family: an initializer consumes the
 // receiver and may return nil after freeing it. Calling them through a cast objc_msgSend hid that from ARC, which then
@@ -146,11 +180,29 @@ static CGError configureMirrorsOfVirtualDisplay(CGDirectDisplayID master, bool o
   CGError err = CGBeginDisplayConfiguration(&cfg);
   if (err != kCGErrorSuccess) return err;
   for (CGDirectDisplayID d : targets) {
-    CGConfigureDisplayMirrorOfDisplay(cfg, d, on ? master : kCGNullDirectDisplay);
+    err = CGConfigureDisplayMirrorOfDisplay(cfg, d, on ? master : kCGNullDirectDisplay);
+    if (err != kCGErrorSuccess) {
+      CGCancelDisplayConfiguration(cfg);
+      return err;
+    }
   }
   err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
   if (err == kCGErrorSuccess && changed) *changed = targets;
   return err;
+} // end configureMirrorsOfVirtualDisplay (PR #15 replaces this helper and restoreMirroredDisplays below)
+
+// Gives the displays mirroring gMirrorMaster their own desktop back and forgets the record ONLY when restore
+// succeeds (on failure, gMirrorMaster and gMirroredDisplays stay intact so the live host can retry). The termination
+// callback and env-exit cleanup undo mirroring only through this entry (PR #15 replaces this definition with one of
+// the same name and return type that restores the earlier topology and keeps the record until it is read back).
+static CGError restoreMirroredDisplays() {
+  if (gMirrorMaster == 0) return kCGErrorSuccess;
+  std::vector<CGDirectDisplayID> undone;
+  CGError err = configureMirrorsOfVirtualDisplay(gMirrorMaster, false, &undone);
+  if (err != kCGErrorSuccess) return err;
+  gMirroredDisplays.clear();
+  gMirrorMaster = 0;
+  return kCGErrorSuccess;
 }
 
 static CGDirectDisplayID pickDisplayID(int displayIndex, uint32_t explicitDisplayId = 0) {
@@ -355,7 +407,72 @@ static NSString* toJsonString(NSDictionary* dict) {
   return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
 }
 
-static std::string runCommandJson(const std::string& inputStr) {
+// Serials of the Polaris-identity displays the window server reports (any process, any build).
+static std::set<uint32_t> onlinePolarisDisplaySerials() {
+  std::set<uint32_t> serials;
+  uint32_t n = 0;
+  CGGetOnlineDisplayList(0, nullptr, &n);
+  std::vector<CGDirectDisplayID> online(n);
+  if (n > 0) CGGetOnlineDisplayList(n, online.data(), &n);
+  for (uint32_t i = 0; i < n; i++) {
+    if (CGDisplayVendorNumber(online[i]) == polaris_vd::kVendorId) serials.insert(CGDisplaySerialNumber(online[i]));
+  }
+  return serials;
+}
+
+// The reply for a display that could not get an identity slot. `reason` tells the three cases apart:
+// no_free_slot (all 64 in use), slot_contention (try again), and create_failed (reported where creation fails).
+static std::string virtualDisplaySlotError(polaris_vd::SlotResult result) {
+  NSString* reason = [NSString stringWithUTF8String:polaris_vd::slotResultName(result)];
+  NSString* error = @"virtual_display_slot_lease_unavailable";
+  BOOL retryable = NO;
+  if (result == polaris_vd::SlotResult::NoFreeSlot) {
+    error = @"virtual_display_no_free_slot";
+  } else if (result == polaris_vd::SlotResult::Contention) {
+    error = @"virtual_display_slot_contention";
+    retryable = YES;
+  }
+  return [toJsonString(@{ @"ok": @NO, @"supported": @YES, @"reason": reason, @"retryable": @(retryable), @"error": error }) UTF8String];
+}
+
+// Releases one display of ours and gives its identity slot back. Display queue only.
+static void forgetVirtualDisplay(CGDirectDisplayID did) {
+  [gVirtualDisplays removeObjectForKey:@(did)];
+  gDisplayRegistry.remove(did);
+}
+
+// Releases any displays kept behind by exited N-API environments after a mirror restore succeeds, matched by their
+// original registration generation. Display queue only.
+static void reclaimPendingVirtualDisplays() {
+  gDisplayRegistry.reclaimPending([](uint32_t did) { forgetVirtualDisplay((CGDirectDisplayID)did); });
+}
+
+// The window server ended the display registered under `generation`. Display queue only. Nothing happens when that
+// registration is gone already (we removed the display ourselves, or its id now belongs to a newer display). If
+// mirror restore fails, restoreMirroredDisplays() keeps the mirror record so the live host can retry, while the
+// already-terminated display and its slot lease are still forgotten.
+static void handleVirtualDisplayTerminated(uint64_t generation) {
+  polaris_vd::onDisplayTerminated(
+      gDisplayRegistry,
+      generation,
+      gMirrorMaster,
+      []() { return restoreMirroredDisplays() == kCGErrorSuccess; },
+      [](uint32_t did) { forgetVirtualDisplay((CGDirectDisplayID)did); });
+}
+
+// An N-API environment is going away: its displays go with it, other environments' displays stay. Display queue only.
+// If restoring the mirrored topology fails while the host process is still alive, the mirror master (with its lease
+// and mirror record) is kept so restore can be retried; non-master displays are still released.
+static void releaseVirtualDisplaysOwnedBy(const void* owner) {
+  polaris_vd::onOwnerRelease(
+      gDisplayRegistry,
+      owner,
+      gMirrorMaster,
+      []() { return restoreMirroredDisplays() == kCGErrorSuccess; },
+      [](uint32_t did) { forgetVirtualDisplay((CGDirectDisplayID)did); });
+}
+
+static std::string runCommandJsonOnCallingThread(const std::string& inputStr) {
   @autoreleasepool {
     NSData* data = [NSData dataWithBytes:inputStr.data() length:inputStr.size()];
     id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
@@ -939,6 +1056,53 @@ static std::string runCommandJson(const std::string& inputStr) {
       return [toJsonString(@{ @"ok": @YES, @"uuid": readHardwareUUID() }) UTF8String];
     }
 
+    if ([type isEqualToString:@"debug_block_display_queue"]) {
+      // Test stand-in for a window server that does not answer: holds the display queue. Off unless asked for.
+      const char* hooks = getenv("POLARIS_ADDON_TEST_HOOKS");
+      if (!hooks || strcmp(hooks, "1") != 0) return "{\"ok\":false,\"error\":\"unknown_command\"}";
+      int ms = [cmd[@"ms"] respondsToSelector:@selector(intValue)] ? [cmd[@"ms"] intValue] : 0;
+      usleep((useconds_t)std::min(120000, std::max(0, ms)) * 1000);
+      return "{\"ok\":true}";
+    }
+
+    if ([type isEqualToString:@"debug_mirror_test_state"]) {
+      // Test-only seam for driving mirror_to_virtual_display's real A->B switch / restore-failure retry path
+      // without touching WindowServer or creating real displays. Off unless POLARIS_ADDON_TEST_HOOKS=1.
+      const char* hooks = getenv("POLARIS_ADDON_TEST_HOOKS");
+      if (!hooks || strcmp(hooks, "1") != 0) return "{\"ok\":false,\"error\":\"unknown_command\"}";
+      initVirtualDisplayStore();
+      NSString* action = [cmd[@"action"] isKindOfClass:[NSString class]] ? cmd[@"action"] : @"inspect";
+      if ([action isEqualToString:@"seed"]) {
+        unsigned int a = [cmd[@"a"] respondsToSelector:@selector(unsignedIntValue)] ? [cmd[@"a"] unsignedIntValue] : 1001;
+        unsigned int b = [cmd[@"b"] respondsToSelector:@selector(unsignedIntValue)] ? [cmd[@"b"] unsignedIntValue] : 1002;
+        gMirrorTestHook = MirrorTestHook{};
+        gMirrorTestHook.active = true;
+        gMirrorTestHook.failRestore = [cmd[@"failRestore"] boolValue];
+        gVirtualDisplays[@(a)] = @YES;
+        gVirtualDisplays[@(b)] = @YES;
+        gDisplayRegistry.add(a, gDisplayRegistry.nextGeneration(), gCommandOwner, polaris_vd::SlotLease{});
+        gDisplayRegistry.add(b, gDisplayRegistry.nextGeneration(), gCommandOwner, polaris_vd::SlotLease{});
+        gMirrorMaster = (CGDirectDisplayID)a;
+        gMirroredDisplays = { (CGDirectDisplayID)1 };
+      } else if ([action isEqualToString:@"set_fail_restore"]) {
+        gMirrorTestHook.failRestore = [cmd[@"failRestore"] boolValue];
+      } else if ([action isEqualToString:@"reset"]) {
+        for (NSNumber* key in [gVirtualDisplays allKeys]) forgetVirtualDisplay((CGDirectDisplayID)[key unsignedIntValue]);
+        gMirroredDisplays.clear();
+        gMirrorMaster = 0;
+        gMirrorTestHook = MirrorTestHook{};
+      }
+      return [toJsonString(@{
+        @"ok": @YES,
+        @"mirrorMaster": @(gMirrorMaster),
+        @"mirroredCount": @(gMirroredDisplays.size()),
+        @"restoreCalls": @(gMirrorTestHook.restoreCalls),
+        @"mirrorOnCalls": @(gMirrorTestHook.mirrorOnCalls),
+        @"lastMirrored": @(gMirrorTestHook.lastMirrored),
+        @"virtualCount": @(gVirtualDisplays.count)
+      }) UTF8String];
+    }
+
     if ([type isEqualToString:@"list_virtual_displays"]) {
       initVirtualDisplayStore();
       NSMutableArray* items = [NSMutableArray array];
@@ -1011,47 +1175,87 @@ static std::string runCommandJson(const std::string& inputStr) {
       }
       CGSize physSize = CGSizeMake(physWmm, physHmm);
       [desc setValue:[NSValue valueWithSize:NSSizeFromCGSize(physSize)] forKey:@"sizeInMillimeters"];
-      // macOS refuses a second virtual display with the same vendor/product/serial (initWithDescriptor: returns nil),
-      // and every process used to start at serial 1, so a second Polaris instance (or a restart while the old one is
-      // still alive) could never create one. Seed the serial per process and skip any identity already online.
-      static uint32_t sVirtualSerial = 0;
-      if (sVirtualSerial == 0) sVirtualSerial = 1 + ((((uint32_t)getpid()) * 7919u) % 100000u) * 16u;
-      uint32_t nextSerial = 0;
-      {
-        uint32_t onlineN = 0;
-        CGGetOnlineDisplayList(0, nullptr, &onlineN);
-        std::vector<CGDirectDisplayID> online(onlineN);
-        if (onlineN > 0) CGGetOnlineDisplayList(onlineN, online.data(), &onlineN);
-        for (int guard = 0; guard < 64; guard++) {
-          uint32_t cand = sVirtualSerial++;
-          bool taken = false;
-          for (uint32_t i = 0; i < onlineN; i++) {
-            if (CGDisplayVendorNumber(online[i]) == 0x1337u && CGDisplaySerialNumber(online[i]) == cand) taken = true;
+      // Valid sRGB primaries and a D65 white point, so WindowServer / ColorSync do not build the display's profile
+      // from zeroed (0,0) colour attributes.
+      const polaris_vd::Chromaticity& chroma = polaris_vd::kSRGBD65;
+      [desc setValue:[NSValue valueWithPoint:NSMakePoint(chroma.redX, chroma.redY)] forKey:@"redPrimary"];
+      [desc setValue:[NSValue valueWithPoint:NSMakePoint(chroma.greenX, chroma.greenY)] forKey:@"greenPrimary"];
+      [desc setValue:[NSValue valueWithPoint:NSMakePoint(chroma.blueX, chroma.blueY)] forKey:@"bluePrimary"];
+      [desc setValue:[NSValue valueWithPoint:NSMakePoint(chroma.whiteX, chroma.whiteY)] forKey:@"whitePoint"];
+      [desc setValue:@(polaris_vd::kVendorId) forKey:@"vendorID"];
+      [desc setValue:@(polaris_vd::kProductId) forKey:@"productID"];
+      // The window server calls the termination handler on this queue. It is not our serial queue (the SPI may wait
+      // on it while we are inside a call on ours); the handler only hops onto ours. Which argument is the display is
+      // not something we rely on: the handler carries the generation this registration was made with instead.
+      const uint64_t generation = gDisplayRegistry.nextGeneration();
+      [desc setValue:dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0) forKey:@"queue"];
+      [desc setValue:^(__unsafe_unretained id first, __unsafe_unretained id second) {
+        (void)first;
+        (void)second;
+        dispatch_async(virtualDisplayQueue(), ^{
+          @autoreleasepool {
+            handleVirtualDisplayTerminated(generation);
           }
-          if (!taken) { nextSerial = cand; break; }
-        }
-        if (nextSerial == 0) nextSerial = sVirtualSerial++;
-      }
-      [desc setValue:@(0x1337u) forKey:@"vendorID"];
-      [desc setValue:@(0x4460u + (nextSerial % 200u)) forKey:@"productID"];
-      [desc setValue:@(nextSerial) forKey:@"serialNum"];
-      dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
-      [desc setValue:q forKey:@"queue"];
+        });
+      } forKey:@"terminationHandler"];
 
       id settings = buildVirtualDisplaySettings(w, h, rr, hiDPI, extraModes);
       if (!settings) {
         return [toJsonString(@{ @"ok": @NO, @"supported": @NO, @"error": @"CGVirtualDisplayMode private SPI unavailable" }) UTF8String];
       }
 
-      id vdisp = [[dispCls alloc] initWithDescriptor:desc];
+      // Identity: the constant vendor/product pair plus the lowest free serial slot (see virtual_display_slots.h for
+      // why identities are reused). The slot is leased across processes before the display is created, so two
+      // instances that see the same online displays cannot pick the same one.
+      polaris_vd::SlotLease lease;
+      std::set<uint32_t> lostSlots;
+      id vdisp = nil;
+      for (int attempt = 0; attempt < 4 && !vdisp; attempt++) {
+        polaris_vd::SlotAcquire acquired = polaris_vd::acquireSlot(polaris_vd::slotLeaseDir(), onlinePolarisDisplaySerials(), lostSlots);
+        if (acquired.result != polaris_vd::SlotResult::Acquired) {
+          return virtualDisplaySlotError(acquired.result);
+        }
+        lease = acquired.lease;
+        [desc setValue:@(lease.serial) forKey:@"serialNum"];
+        vdisp = [[dispCls alloc] initWithDescriptor:desc];
+        if (!vdisp) {
+          const uint32_t serial = lease.serial;
+          const bool takenByPeer = onlinePolarisDisplaySerials().count(serial) > 0;
+          polaris_vd::releaseSlot(lease);
+          if (!takenByPeer) {
+            // The slot was ours and free, and the system still refused: not a slot problem.
+            return [toJsonString(@{
+              @"ok": @NO,
+              @"supported": @YES,
+              @"reason": @"create_failed",
+              @"retryable": @NO,
+              @"error": @"CGVirtualDisplay creation failed (requires App entitlement or macOS permission)"
+            }) UTF8String];
+          }
+          // A holder that takes no lease (an older build) brought this identity online first: next slot.
+          lostSlots.insert(serial);
+        }
+      }
       if (!vdisp) {
-        return [toJsonString(@{ @"ok": @NO, @"supported": @YES, @"error": @"CGVirtualDisplay creation failed (requires App entitlement or macOS permission)" }) UTF8String];
+        return virtualDisplaySlotError(polaris_vd::SlotResult::Contention);
       }
       [vdisp applySettings:settings];
       NSNumber* didNum = [vdisp valueForKey:@"displayID"];
       unsigned int did = didNum ? [didNum unsignedIntValue] : 0;
       if (did > 0) {
         gVirtualDisplays[@(did)] = vdisp;
+        gDisplayRegistry.add(did, generation, gCommandOwner, lease);
+      } else {
+        polaris_vd::releaseSlot(lease);
+        return [toJsonString(@{
+          @"ok": @NO,
+          @"supported": @YES,
+          @"reason": @"create_failed",
+          @"retryable": @NO,
+          @"displayId": @(0),
+          @"error": @"CGVirtualDisplay returned invalid displayID 0",
+          @"virtualCount": @(gVirtualDisplays.count)
+        }) UTF8String];
       }
       return [toJsonString(@{
         @"ok": @(did > 0),
@@ -1222,16 +1426,50 @@ static std::string runCommandJson(const std::string& inputStr) {
       if (did == 0 || !gVirtualDisplays[@(did)]) {
         return [toJsonString(@{ @"ok": @NO, @"error": @"virtual_display_not_found" }) UTF8String];
       }
-      if (gMirrorMaster != 0 && gMirrorMaster != did) {
-        std::vector<CGDirectDisplayID> undone;
-        configureMirrorsOfVirtualDisplay(gMirrorMaster, false, &undone);
-        gMirroredDisplays.clear();
-        gMirrorMaster = 0;
-      }
+      CGError undoErr = kCGErrorSuccess;
+      CGError mirrorErr = kCGErrorSuccess;
       std::vector<CGDirectDisplayID> changed;
-      CGError err = configureMirrorsOfVirtualDisplay((CGDirectDisplayID)did, true, &changed);
-      if (err != kCGErrorSuccess) {
-        return [toJsonString(@{ @"ok": @NO, @"error": @"mirror_failed", @"cgError": @((int)err) }) UTF8String];
+      polaris_vd::MirrorSwitchResult sw = polaris_vd::switchMirrorPrimary(
+          gDisplayRegistry,
+          gMirrorMaster,
+          (CGDirectDisplayID)did,
+          [&]() {
+            if (gMirrorTestHook.active) {
+              gMirrorTestHook.restoreCalls++;
+              if (gMirrorTestHook.failRestore) {
+                undoErr = kCGErrorFailure;
+                return false;
+              }
+              gMirroredDisplays.clear();
+              gMirrorMaster = 0;
+              undoErr = kCGErrorSuccess;
+              return true;
+            }
+            undoErr = restoreMirroredDisplays();
+            return undoErr == kCGErrorSuccess;
+          },
+          [&](uint32_t nextDid) {
+            if (gMirrorTestHook.active) {
+              gMirrorTestHook.mirrorOnCalls++;
+              gMirrorTestHook.lastMirrored = (CGDirectDisplayID)nextDid;
+              changed = { (CGDirectDisplayID)1 };
+              mirrorErr = kCGErrorSuccess;
+              return true;
+            }
+            mirrorErr = configureMirrorsOfVirtualDisplay((CGDirectDisplayID)nextDid, true, &changed);
+            return mirrorErr == kCGErrorSuccess;
+          },
+          [](uint32_t pendingDid) { forgetVirtualDisplay((CGDirectDisplayID)pendingDid); });
+      if (sw == polaris_vd::MirrorSwitchResult::RestoreFailed) {
+        return [toJsonString(@{
+          @"ok": @NO,
+          @"error": @"mirror_restore_failed",
+          @"cgError": @((int)undoErr),
+          @"mirrorMaster": @(gMirrorMaster)
+        }) UTF8String];
+      }
+      if (sw == polaris_vd::MirrorSwitchResult::MirrorFailed) {
+        return [toJsonString(@{ @"ok": @NO, @"error": @"mirror_failed", @"cgError": @((int)mirrorErr) }) UTF8String];
       }
       gMirrorMaster = (CGDirectDisplayID)did;
       gMirroredDisplays = changed;
@@ -1241,34 +1479,68 @@ static std::string runCommandJson(const std::string& inputStr) {
         @"ok": @YES,
         @"displayId": @(did),
         @"mirrored": mirrored,
-        @"mainDisplayId": @(CGMainDisplayID())
+        @"mainDisplayId": @(gMirrorTestHook.active ? (CGDirectDisplayID)did : CGMainDisplayID())
       }) UTF8String];
     }
 
     if ([type isEqualToString:@"unmirror_virtual_display"]) {
-      if (gMirrorMaster == 0) return [toJsonString(@{ @"ok": @YES, @"mirrored": @[] }) UTF8String];
-      std::vector<CGDirectDisplayID> undone;
-      CGError err = configureMirrorsOfVirtualDisplay(gMirrorMaster, false, &undone);
-      gMirroredDisplays.clear();
-      gMirrorMaster = 0;
-      return [toJsonString(@{ @"ok": @(err == kCGErrorSuccess), @"mainDisplayId": @(CGMainDisplayID()) }) UTF8String];
+      if (gMirrorMaster == 0) {
+        reclaimPendingVirtualDisplays();
+        return [toJsonString(@{ @"ok": @YES, @"mirrored": @[] }) UTF8String];
+      }
+      CGError err = kCGErrorSuccess;
+      bool restored = polaris_vd::restoreMirrorAndReclaim(
+          gDisplayRegistry,
+          [&]() {
+            err = restoreMirroredDisplays();
+            return err == kCGErrorSuccess;
+          },
+          [](uint32_t pendingDid) { forgetVirtualDisplay((CGDirectDisplayID)pendingDid); });
+      if (!restored) {
+        return [toJsonString(@{ @"ok": @NO, @"error": @"mirror_restore_failed", @"cgError": @((int)err), @"mirrorMaster": @(gMirrorMaster) }) UTF8String];
+      }
+      return [toJsonString(@{ @"ok": @YES, @"mainDisplayId": @(CGMainDisplayID()) }) UTF8String];
     }
 
     if ([type isEqualToString:@"remove_virtual_display"]) {
       initVirtualDisplayStore();
       BOOL removeAll = ![cmd[@"displayId"] respondsToSelector:@selector(unsignedIntValue)];
       unsigned int removedDid = removeAll ? 0 : [cmd[@"displayId"] unsignedIntValue];
-      if (gMirrorMaster != 0 && (removeAll || removedDid == gMirrorMaster)) {
+      std::vector<uint32_t> targets = gDisplayRegistry.removalTargets(removedDid, removeAll == YES, gCommandOwner);
+      if (!removeAll && removedDid > 0 && gDisplayRegistry.find(removedDid) != nullptr && targets.empty()) {
+        return [toJsonString(@{ @"ok": @NO, @"error": @"not_display_owner", @"virtualCount": @(gVirtualDisplays.count) }) UTF8String];
+      }
+      bool targetsMirror = false;
+      for (uint32_t did : targets) {
+        if (did == gMirrorMaster) {
+          targetsMirror = true;
+          break;
+        }
+      }
+      if (gMirrorMaster != 0 && targetsMirror) {
         // Give the physical displays their own desktop back before the master disappears.
         std::vector<CGDirectDisplayID> undone;
-        configureMirrorsOfVirtualDisplay(gMirrorMaster, false, &undone);
+        CGError undoErr = configureMirrorsOfVirtualDisplay(gMirrorMaster, false, &undone);
+        if (undoErr != kCGErrorSuccess) {
+          return [toJsonString(@{
+            @"ok": @NO,
+            @"error": @"mirror_restore_failed",
+            @"cgError": @((int)undoErr),
+            @"mirrorMaster": @(gMirrorMaster),
+            @"virtualCount": @(gVirtualDisplays.count)
+          }) UTF8String];
+        }
         gMirroredDisplays.clear();
         gMirrorMaster = 0;
+        reclaimPendingVirtualDisplays();
       }
       if (!removeAll) {
-        [gVirtualDisplays removeObjectForKey:@(removedDid)];
+        if (!targets.empty()) {
+          [gVirtualDisplays removeObjectForKey:@(removedDid)];
+          gDisplayRegistry.remove((CGDirectDisplayID)removedDid);
+        }
       } else {
-        [gVirtualDisplays removeAllObjects];
+        for (uint32_t did : targets) forgetVirtualDisplay((CGDirectDisplayID)did);
       }
       return [toJsonString(@{ @"ok": @YES, @"virtualCount": @(gVirtualDisplays.count) }) UTF8String];
     }
@@ -1470,29 +1742,203 @@ static std::string runCommandJson(const std::string& inputStr) {
   }
 }
 
-static napi_value ExecuteCommand(napi_env env, napi_callback_info info) {
+// Display commands touch state shared with termination callbacks and other environments, and can wait on the window
+// server: they run on the display queue. Everything else (input, audio, permissions) stays on the calling thread.
+static std::string extractCommandType(const std::string& inputStr) {
+  @autoreleasepool {
+    NSData* data = [NSData dataWithBytes:inputStr.data() length:inputStr.size()];
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![obj isKindOfClass:[NSDictionary class]]) return "";
+    id type = ((NSDictionary*)obj)[@"type"];
+    if (![type isKindOfClass:[NSString class]]) return "";
+    return [(NSString*)type UTF8String];
+  }
+}
+
+static bool isDisplayQueueCommandType(const std::string& type) {
+  return type == "list_virtual_displays" ||
+         type == "create_virtual_display" ||
+         type == "update_virtual_display_settings" ||
+         type == "activate_virtual_display_hidpi" ||
+         type == "mirror_to_virtual_display" ||
+         type == "unmirror_virtual_display" ||
+         type == "remove_virtual_display" ||
+         type == "debug_block_display_queue" ||
+         type == "debug_mirror_test_state";
+}
+
+// Stateless display-mode commands may also be run off the JS thread (they commit a display configuration too).
+static bool isAsyncCapableCommandType(const std::string& type) {
+  return isDisplayQueueCommandType(type) || type == "list_display_modes" || type == "set_display_mode";
+}
+
+static bool isDisplayQueueCommand(const std::string& inputStr) {
+  return isDisplayQueueCommandType(extractCommandType(inputStr));
+}
+
+static bool isAsyncCapableCommand(const std::string& inputStr) {
+  return isAsyncCapableCommandType(extractCommandType(inputStr));
+}
+
+static std::string runDisplayCommandOnQueue(const std::string& inputStr, const void* owner) {
+  std::string out;
+  @autoreleasepool {
+    gCommandOwner = owner;
+    out = runCommandJsonOnCallingThread(inputStr);
+    gCommandOwner = nullptr;
+  }
+  return out;
+}
+
+static std::string runCommandJson(const std::string& inputStr, const void* owner) {
+  if (!isDisplayQueueCommand(inputStr)) return runCommandJsonOnCallingThread(inputStr);
+  __block std::string out;
+  dispatch_sync(virtualDisplayQueue(), ^{
+    out = runDisplayCommandOnQueue(inputStr, owner);
+  });
+  return out;
+}
+
+static bool readCommandArg(napi_env env, napi_callback_info info, std::string* input, void** owner) {
   size_t argc = 1;
   napi_value args[1];
-  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-  if (argc < 1) {
+  napi_get_cb_info(env, info, &argc, args, nullptr, owner);
+  if (argc < 1) return false;
+  size_t strLen = 0;
+  if (napi_get_value_string_utf8(env, args[0], nullptr, 0, &strLen) != napi_ok) return false;
+  input->assign(strLen, '\0');
+  napi_get_value_string_utf8(env, args[0], input->data(), strLen + 1, &strLen);
+  return true;
+}
+
+static napi_value ExecuteCommand(napi_env env, napi_callback_info info) {
+  std::string input;
+  void* owner = nullptr;
+  if (!readCommandArg(env, info, &input, &owner)) {
     napi_value out;
     napi_create_string_utf8(env, "{\"ok\":false,\"error\":\"missing_arg\"}", NAPI_AUTO_LENGTH, &out);
     return out;
   }
-  size_t strLen = 0;
-  napi_get_value_string_utf8(env, args[0], nullptr, 0, &strLen);
-  std::string input(strLen, '\0');
-  napi_get_value_string_utf8(env, args[0], input.data(), strLen + 1, &strLen);
-  std::string result = runCommandJson(input);
+  std::string result = runCommandJson(input, owner);
   napi_value out;
   napi_create_string_utf8(env, result.c_str(), result.size(), &out);
   return out;
 }
 
+// executeCommandAsync(json) -> Promise<json>: the command runs on the display queue and the JS thread stays free, so
+// a window server that does not answer cannot stop the host's timers (its shutdown deadline in particular).
+//
+// The reply travels back through a thread-safe function. When the environment is torn down first, Node deletes that
+// function while the queue may still be busy with the command, so the worker never touches it without `mu`, and the
+// finalizer clears the pointer under the same lock.
+struct AsyncCommandRequest {
+  std::mutex mu;
+  napi_threadsafe_function tsfn = nullptr;
+  napi_deferred deferred = nullptr;
+  std::string result;
+};
+typedef std::shared_ptr<AsyncCommandRequest> AsyncCommandRef;
+
+static void asyncCommandDeliver(napi_env env, napi_value jsCallback, void* context, void* data) {
+  (void)jsCallback;
+  (void)context;
+  AsyncCommandRef* holder = static_cast<AsyncCommandRef*>(data);
+  if (env) {
+    napi_value text;
+    if (napi_create_string_utf8(env, (*holder)->result.c_str(), (*holder)->result.size(), &text) == napi_ok) {
+      napi_resolve_deferred(env, (*holder)->deferred, text);
+    }
+  }
+  delete holder;
+}
+
+static void asyncCommandFinalize(napi_env env, void* finalizeData, void* hint) {
+  (void)env;
+  (void)hint;
+  AsyncCommandRef* holder = static_cast<AsyncCommandRef*>(finalizeData);
+  {
+    std::lock_guard<std::mutex> lock((*holder)->mu);
+    (*holder)->tsfn = nullptr;
+  }
+  delete holder;
+}
+
+static napi_value ExecuteCommandAsync(napi_env env, napi_callback_info info) {
+  napi_deferred deferred = nullptr;
+  napi_value promise = nullptr;
+  napi_create_promise(env, &deferred, &promise);
+  auto settleNow = [&](const char* json) {
+    napi_value text;
+    napi_create_string_utf8(env, json, NAPI_AUTO_LENGTH, &text);
+    napi_resolve_deferred(env, deferred, text);
+    return promise;
+  };
+  std::string input;
+  void* owner = nullptr;
+  if (!readCommandArg(env, info, &input, &owner)) return settleNow("{\"ok\":false,\"error\":\"missing_arg\"}");
+  if (!isAsyncCapableCommand(input)) return settleNow("{\"ok\":false,\"error\":\"async_unsupported_command\"}");
+
+  AsyncCommandRef req = std::make_shared<AsyncCommandRequest>();
+  req->deferred = deferred;
+  napi_value resourceName;
+  napi_create_string_utf8(env, "polarisDisplayCommand", NAPI_AUTO_LENGTH, &resourceName);
+  AsyncCommandRef* finalizeHolder = new AsyncCommandRef(req);
+  if (napi_create_threadsafe_function(env, nullptr, nullptr, resourceName, 0, 1, finalizeHolder, asyncCommandFinalize,
+                                      nullptr, asyncCommandDeliver, &req->tsfn) != napi_ok) {
+    delete finalizeHolder;
+    return settleNow("{\"ok\":false,\"error\":\"async_unavailable\"}");
+  }
+  const void* ownerToken = owner;
+  dispatch_async(virtualDisplayQueue(), ^{
+    std::string out = runDisplayCommandOnQueue(input, ownerToken);
+    std::lock_guard<std::mutex> lock(req->mu);
+    if (!req->tsfn) return;  // the environment is gone
+    req->result = out;
+    AsyncCommandRef* holder = new AsyncCommandRef(req);
+    polaris_vd::completeTsfnDelivery(
+        req->tsfn,
+        [holder](napi_threadsafe_function fn) {
+          napi_status st = napi_call_threadsafe_function(fn, holder, napi_tsfn_nonblocking);
+          if (st == napi_ok) return polaris_vd::TsfnCallOutcome::Ok;
+          if (st == napi_closing) return polaris_vd::TsfnCallOutcome::Closing;
+          return polaris_vd::TsfnCallOutcome::OtherError;
+        },
+        [](napi_threadsafe_function fn) {
+          napi_release_threadsafe_function(fn, napi_tsfn_release);
+        },
+        [holder]() {
+          delete holder;
+        });
+  });
+  return promise;
+}
+
+// Runs when an N-API environment exits without JS having removed its displays. The work is queued behind whatever
+// the display queue still holds (commands, termination callbacks), so it sees the final registrations, and it only
+// takes this environment's displays. The wait is bounded: when the queue is stuck in the window server the process
+// goes on exiting, and the displays die with it.
+static void cleanupVirtualDisplaysOnEnvExit(void* arg) {
+  const void* owner = arg;
+  dispatch_semaphore_t done = dispatch_semaphore_create(0);
+  dispatch_async(virtualDisplayQueue(), ^{
+    @autoreleasepool {
+      releaseVirtualDisplaysOwnedBy(owner);
+    }
+    dispatch_semaphore_signal(done);
+  });
+  dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)));
+}
+
 static napi_value Init(napi_env env, napi_value exports) {
+  // One token per environment (never freed: a queued cleanup may still compare against it).
+  void* owner = new char(0);
+  napi_add_env_cleanup_hook(env, cleanupVirtualDisplaysOnEnvExit, owner);
   napi_value fn;
-  napi_create_function(env, "executeCommand", NAPI_AUTO_LENGTH, ExecuteCommand, nullptr, &fn);
+  napi_create_function(env, "executeCommand", NAPI_AUTO_LENGTH, ExecuteCommand, owner, &fn);
   napi_set_named_property(env, exports, "executeCommand", fn);
+  napi_value asyncFn;
+  napi_create_function(env, "executeCommandAsync", NAPI_AUTO_LENGTH, ExecuteCommandAsync, owner, &asyncFn);
+  napi_set_named_property(env, exports, "executeCommandAsync", asyncFn);
   return exports;
 }
 

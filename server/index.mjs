@@ -592,7 +592,7 @@ function isRelayAllowed(selfPeer, msg) {
   return Boolean(selfPeer.verifiedPublicKeyHex)
 }
 
-const server = http.createServer(async (req, res) => {
+async function handleHttpRequest(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*')
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
   res.setHeader(
@@ -810,6 +810,19 @@ const server = http.createServer(async (req, res) => {
   }
 
   return sendHttpJson(res, 404, { error: 'Not found' })
+}
+
+const server = http.createServer((req, res) => {
+  handleHttpRequest(req, res).catch(() => {
+    // Request data and arbitrary error messages can contain credentials.
+    console.error('[EasyRemote] HTTP request handler failed')
+    if (res.destroyed || res.writableEnded) return
+    if (res.headersSent) {
+      res.destroy()
+      return
+    }
+    sendHttpJson(res, 500, { ok: false, error: 'Internal server error' })
+  })
 })
 
 const wss = new WebSocketServer({

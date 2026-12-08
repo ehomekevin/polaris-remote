@@ -1,11 +1,10 @@
 import crypto from 'node:crypto'
 
 /**
- * Constant-time string comparison for bearer tokens.
+ * Compares non-empty token strings in constant time when their UTF-8 lengths match.
  */
 export function safeTokenEquals(a, b) {
-  const sA = String(a || '')
-  const sB = String(b || '')
-  if (!sA || !sB || sA.length !== sB.length) return false
-  return crypto.timingSafeEqual(Buffer.from(sA), Buffer.from(sB))
+  const first = Buffer.from(String(a || ''), 'utf8')
+  const second = Buffer.from(String(b || ''), 'utf8')
+  return first.length > 0 && first.length === second.length && crypto.timingSafeEqual(first, second)
 }

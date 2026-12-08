@@ -17,6 +17,7 @@ import signal
 import struct
 import sys
 import termios
+import time
 
 
 def clamp_int(val, lo, hi, default):
@@ -120,6 +121,9 @@ def main():
 
     stdin_buf = b""
     stdin_open = True
+    stdin_eof_at = None
+    eof_term_sent = False
+    eof_kill_sent = False
     master_open = True
     exit_code = None
 
@@ -161,6 +165,7 @@ def main():
                     raw = b""
                 if not raw:
                     stdin_open = False
+                    stdin_eof_at = time.monotonic()
                     signal_child(pid, signal.SIGHUP)
                     break
                 stdin_buf += raw
@@ -189,6 +194,15 @@ def main():
                 elif t == "k":
                     sig = clamp_int(msg.get("sig", 15), 1, 31, signal.SIGTERM)
                     signal_child(pid, sig)
+
+        if stdin_eof_at is not None and exit_code is None:
+            elapsed = time.monotonic() - stdin_eof_at
+            if not eof_term_sent and elapsed >= 1.0:
+                eof_term_sent = True
+                signal_child(pid, signal.SIGTERM)
+            elif not eof_kill_sent and elapsed >= 2.0:
+                eof_kill_sent = True
+                signal_child(pid, signal.SIGKILL)
 
         if exit_code is None:
             try:

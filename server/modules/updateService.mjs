@@ -1,22 +1,15 @@
-import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { API_PATHS } from '../../shared/protocol.mjs'
 import { canonicalVerifiedManifest, verifyUpdateManifest } from '../../shared/updateManifest.mjs'
+import { safeTokenEquals } from './tokenUtils.mjs'
 
 function getDbPath() {
   const baseDir = process.env.EASYREMOTE_HOME || path.join(os.homedir(), '.easyremote')
   fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 })
   return path.join(baseDir, 'polaris.sqlite')
-}
-
-function safeTokenEquals(a, b) {
-  const sA = String(a || '')
-  const sB = String(b || '')
-  if (!sA || !sB || sA.length !== sB.length) return false
-  return crypto.timingSafeEqual(Buffer.from(sA), Buffer.from(sB))
 }
 
 function parseBearerToken(req) {
@@ -128,8 +121,7 @@ export function createUpdateService({ authToken = '', readBodyJson, sendHttpJson
 
     if (pathname === API_PATHS.ADMIN_UPDATE_PUBLISH && req.method === 'POST') {
       if (!isAdminAuthorized(req)) {
-        const status = authToken ? 401 : 403
-        sendHttpJson(res, status, {
+        sendHttpJson(res, 401, {
           ok: false,
           error: authToken ? 'Unauthorized' : 'Admin publish token not configured',
         })

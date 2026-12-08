@@ -61,6 +61,15 @@ jobs:
             console.log(`Verified required private commercial files: ${required.join(", ")}`);
           '
 
+      - name: Test independent TURN pilot
+        if: hashFiles('private/ops/turn-tls/test-leases.py') != ''
+        run: |
+          python3 -B private/ops/turn-tls/test-scope.py
+          python3 -B private/ops/turn-tls/test-host-inventory.py
+          bash private/ops/turn-tls/test-fail-closed.sh
+          bash private/ops/turn-tls/test-lifecycle.sh
+          python3 -B private/ops/turn-tls/test-leases.py
+
       - name: Run contract & regression suite
         run: npm run test:contracts
 
@@ -105,3 +114,7 @@ jobs:
       - name: Verify isolated Durable Object room routing
         working-directory: deploy/cloudflare-edge
         run: npm run test:room-routing
+
+      - name: Check receiver flags in final Wrangler bundles
+        working-directory: deploy/cloudflare-edge
+        run: npm run test:receiver-bundle

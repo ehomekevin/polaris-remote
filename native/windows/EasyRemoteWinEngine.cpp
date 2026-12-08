@@ -370,6 +370,8 @@ void stdinControlLoop() {
       g_forceKeyframe.store(true);
     }
   }
+  // Parent closed stdin (crash / kill / exit): stop the capture loop instead of becoming an orphan.
+  g_running.store(false);
 }
 
 EngineConfig parseCliArgs(int argc, char** argv) {

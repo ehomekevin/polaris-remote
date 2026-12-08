@@ -162,18 +162,82 @@ async function onHostMessage(msg) {
 }
 
 const pair = lanHost.createPairingCode()
-const keyFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'polaris-probe-')), 'key')
+const keyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'polaris-probe-'))
+const keyFile = path.join(keyDir, 'key')
 const probeArgs = ['run', '--package-path', path.join(root, 'ios-native'), 'polaris-probe',
   `ws://127.0.0.1:${lanHost.port}`, '--pair', pair.code.toLowerCase(), '--key', keyFile, '--name', 'Harness iPhone']
 
+let probeChild = null
+let probeClosed = null
+const PROBE_TERM_GRACE_MS = 500
+const PROBE_KILL_WAIT_MS = 2000
+
+// SIGTERM, then SIGKILL after the grace period, and in both cases wait for the child's `close` (bounded, in case
+// the kill cannot be delivered) before returning: the harness never exits ahead of the probe it started.
+async function stopProbeChild() {
+  const child = probeChild
+  if (!child || !probeClosed) return
+  const alive = () => child.exitCode === null && child.signalCode === null
+  const closedWithin = (ms) => {
+    let timer = null
+    return Promise.race([
+      probeClosed.then(() => true),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(false), ms)
+      }),
+    ]).finally(() => clearTimeout(timer))
+  }
+  if (alive()) {
+    try { child.kill('SIGTERM') } catch {}
+  }
+  if (await closedWithin(PROBE_TERM_GRACE_MS)) return
+  if (alive()) {
+    try { child.kill('SIGKILL') } catch {}
+  }
+  await closedWithin(PROBE_KILL_WAIT_MS)
+}
+
+// One cleanup, however many times and from wherever it is asked for: every caller gets the same promise.
+let harnessCleanup = null
+function cleanupHarness() {
+  if (!harnessCleanup) {
+    harnessCleanup = (async () => {
+      await stopProbeChild()
+      try {
+        await lanHost.stop?.()
+      } catch {}
+      try {
+        lanHost.dispose?.()
+      } catch {}
+      try {
+        fs.rmSync(keyDir, { recursive: true, force: true })
+      } catch {}
+    })()
+  }
+  return harnessCleanup
+}
+
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => {
+    // A repeated signal waits for the cleanup already running instead of exiting past it.
+    void cleanupHarness().finally(() => process.exit(130))
+  })
+}
+
 const exitCode = await new Promise((resolve) => {
-  const child = spawn('swift', probeArgs, { stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn(process.env.POLARIS_PROBE_COMMAND || 'swift', probeArgs, { stdio: ['ignore', 'pipe', 'pipe'] })
+  probeChild = child
+  probeClosed = new Promise((closed) => {
+    child.once('close', closed)
+    child.once('error', closed)
+  })
   child.stdout.on('data', (d) => process.stdout.write(d))
   child.stderr.on('data', (d) => {
     const text = String(d)
     if (!/^\[\d+\/\d+\]|Building|Compiling|Build of product|Write swift|Planning build|Emitting/.test(text)) process.stderr.write(text)
   })
-  child.on('close', resolve)
+  child.on('error', () => resolve(1))
+  child.on('close', (code) => resolve(code))
 })
 
 await new Promise((r) => setTimeout(r, 200))
@@ -203,7 +267,6 @@ try {
   assert.deepEqual(seen.rejectedSeal, [], 'no sealed message was rejected')
   console.log('ios-probe-harness: PASS')
 } finally {
-  await lanHost.stop?.()
-  fs.rmSync(path.dirname(keyFile), { recursive: true, force: true })
+  await cleanupHarness()
 }
 process.exit(0)

@@ -53,6 +53,14 @@ const hostAgent = {
   sendHelperCommand: async (cmd) => JSON.parse(addon.executeCommand(JSON.stringify(cmd))),
 }
 
+const FOREIGN_START_TIMEOUT_MS = Math.max(50, Number(process.env.POLARIS_REPRO_FOREIGN_TIMEOUT_MS) || 10000)
+const REMOVE_DISPLAY_TIMEOUT_MS = 3000
+const FOREIGN_TERM_GRACE_MS = 500
+const FOREIGN_KILL_WAIT_MS = 2000
+
+let activeForeignChild = null
+let activeForeignClosed = null
+
 function holdForeignVirtualDisplay() {
   // A second "host" process with its own Polaris virtual display, alive for the whole run.
   const code = `
@@ -62,12 +70,45 @@ function holdForeignVirtualDisplay() {
     process.stdin.on('data', () => {}); process.stdin.on('end', () => process.exit(0))
     setTimeout(() => process.exit(0), 10 * 60 * 1000)`
   const child = spawn(process.env.NODE_BINARY || 'node', ['-e', code], { stdio: ['pipe', 'pipe', 'inherit'] })
+  // Register the child immediately after spawn so a signal during startup still reaps it.
+  activeForeignChild = child
+  activeForeignClosed = new Promise((closed) => {
+    child.once('close', closed)
+    child.once('error', closed)
+  })
   return new Promise((resolve) => {
-    child.stdout.once('data', (d) => {
-      log('foreign virtual display:', String(d).trim())
-      resolve(child)
+    let settled = false
+    let buf = ''
+    const finish = (val) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(val)
+    }
+    const timer = setTimeout(() => {
+      log(`foreign virtual display startup timed out after ${FOREIGN_START_TIMEOUT_MS}ms`)
+      finish({ ok: false, error: 'foreign_startup_timeout' })
+    }, FOREIGN_START_TIMEOUT_MS)
+    child.stdout.on('data', (d) => {
+      if (settled) return
+      buf += String(d)
+      const nl = buf.indexOf('\n')
+      if (nl < 0) return
+      const line = buf.slice(0, nl).trim()
+      log('foreign virtual display:', line)
+      try {
+        const parsed = JSON.parse(line)
+        if (parsed && parsed.ok === true && Number(parsed.displayId) > 0) {
+          finish({ ok: true, child, result: parsed })
+        } else {
+          finish({ ok: false, error: 'foreign_create_failed', result: parsed })
+        }
+      } catch (err) {
+        finish({ ok: false, error: `foreign_invalid_json: ${err?.message || err}`, raw: line })
+      }
     })
-    child.on('error', () => resolve(null))
+    child.once('close', (code, signal) => finish({ ok: false, error: `foreign_exited_${code ?? signal ?? 'unknown'}` }))
+    child.once('error', (err) => finish({ ok: false, error: err?.message || String(err) }))
   })
 }
 
@@ -113,6 +154,72 @@ const PAGE = `<!doctype html><meta charset="utf-8"><body><script>
   }
 </script>`
 
+async function stopForeignChild() {
+  const child = activeForeignChild
+  const closed = activeForeignClosed
+  activeForeignChild = null
+  activeForeignClosed = null
+  if (!child || !closed) return
+  const alive = () => child.exitCode === null && child.signalCode === null
+  const closedWithin = (ms) => {
+    let timer = null
+    return Promise.race([
+      closed.then(() => true),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(false), ms)
+      }),
+    ]).finally(() => clearTimeout(timer))
+  }
+  try { child.stdin?.end?.() } catch {}
+  if (alive()) {
+    try { child.kill('SIGTERM') } catch {}
+  }
+  if (await closedWithin(FOREIGN_TERM_GRACE_MS)) return
+  if (alive()) {
+    try { child.kill('SIGKILL') } catch {}
+  }
+  await closedWithin(FOREIGN_KILL_WAIT_MS)
+}
+
+async function removeReproVirtualDisplayBounded() {
+  const cmd = JSON.stringify({ type: 'remove_virtual_display' })
+  if (typeof addon.executeCommandAsync === 'function') {
+    let timer = null
+    await Promise.race([
+      Promise.resolve(addon.executeCommandAsync(cmd)).catch(() => null),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, REMOVE_DISPLAY_TIMEOUT_MS)
+      }),
+    ]).finally(() => clearTimeout(timer))
+    return
+  }
+  try {
+    addon.executeCommand(cmd)
+  } catch {
+    // ignore
+  }
+}
+
+let reproCleanupPromise = null
+function cleanupReproResources() {
+  if (!reproCleanupPromise) {
+    reproCleanupPromise = (async () => {
+      await Promise.allSettled([removeReproVirtualDisplayBounded(), stopForeignChild()])
+      try {
+        fs.rmSync(userData, { recursive: true, force: true })
+      } catch {
+        // ignore
+      }
+    })()
+  }
+  return reproCleanupPromise
+}
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => {
+    void cleanupReproResources().finally(() => app.exit(130))
+  })
+}
+
 async function main() {
   const { registerIpcHandlers } = require(path.join(ROOT, 'electron', 'ipc', 'registerIpcHandlers.cjs'))
   const activeVirtualDisplayIds = new Set()
@@ -142,8 +249,14 @@ async function main() {
     updater: null,
   })
 
-  const foreign = await holdForeignVirtualDisplay()
-  const win = new BrowserWindow({
+  let failures = 0
+  try {
+    const foreign = await holdForeignVirtualDisplay()
+    if (!foreign?.ok) {
+      log('two-instance setup failed:', JSON.stringify(foreign))
+      throw new Error(`two_instance_setup_failed: ${foreign?.error || 'unknown'}`)
+    }
+    const win = new BrowserWindow({
     show: false,
     webPreferences: { preload: path.join(ROOT, 'electron', 'preload.cjs'), contextIsolation: true },
   })
@@ -156,7 +269,6 @@ async function main() {
   // The page is the "renderer": invoke the same IPC channels hostRpcHandler.ts does for the controller's RPCs.
   const invoke = (channel, ...args) =>
     page(`window.easyRemoteNative.${channel}(${args.map((a) => JSON.stringify(a)).join(',')})`)
-  let failures = 0
   const mainBefore = screen.getPrimaryDisplay().id
   for (let s = 1; s <= SESSIONS; s++) {
     const vd = await invoke('createVirtualDisplay', {
@@ -225,13 +337,16 @@ async function main() {
   }
   const captures = await page('window.captures')
   log(`done: ${SESSIONS} sessions, ${captures} churn captures, ${failures} failures, still alive`)
-  foreign?.stdin.end()
+  } finally {
+    await cleanupReproResources()
+  }
   app.exit(failures ? 1 : 0)
 }
 
 app.whenReady().then(() =>
-  main().catch((err) => {
+  main().catch(async (err) => {
     console.error('[vd-repro] failed:', err)
+    await cleanupReproResources()
     app.exit(2)
   })
 )

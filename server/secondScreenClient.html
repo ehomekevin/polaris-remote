@@ -68,26 +68,6 @@
       touch-action: none;
     }
     #floatBall .dot { width: 9px; height: 9px; }
-    #dragBadge {
-      position: fixed;
-      top: calc(12px + env(safe-area-inset-top, 0px));
-      left: calc(10px + env(safe-area-inset-left, 0px));
-      z-index: 24;
-      display: none; align-items: center; gap: 6px; padding: 5px 10px;
-      border-radius: 999px; background: rgba(6, 78, 59, 0.9);
-      border: 1px solid rgba(16, 185, 129, 0.55);
-      color: #ecfdf5; font-size: 11px; font-weight: 600;
-      backdrop-filter: blur(10px); pointer-events: none;
-    }
-    #dragBadge .pulse {
-      width: 8px; height: 8px; border-radius: 50%; background: #34d399;
-      box-shadow: 0 0 8px #34d399;
-      animation: pulseGlow 1s ease-in-out infinite;
-    }
-    @keyframes pulseGlow {
-      0%, 100% { opacity: 1; transform: scale(1); }
-      50% { opacity: 0.45; transform: scale(0.8); }
-    }
     #waitMsg {
       font-size: 13px; color: #9ca3af; max-width: min(88vw, 440px);
       line-height: 1.55; white-space: pre-line;
@@ -101,7 +81,6 @@
     button:active { transform: scale(0.95); }
     button.sec { background: rgba(255,255,255,0.13); color: #f3f4f6; }
     button.active { background: #10b981; color: #042f2e; }
-    button.held { background: #2563eb; box-shadow: 0 0 0 2px rgba(96,165,250,0.55); }
     button.iconBtn { padding: 5px 8px; font-size: 12px; }
     #zoomResetBtn { display: none; background: rgba(245, 158, 11, 0.92); color: #111827; }
     #zoomHud {
@@ -124,30 +103,6 @@
       overflow: hidden; text-overflow: ellipsis; pointer-events: none;
     }
     #toast.warn { background: rgba(180, 83, 9, 0.94); border-color: rgba(251, 191, 36, 0.5); }
-    .ripple {
-      position: fixed; width: 28px; height: 28px; margin-left: -14px; margin-top: -14px;
-      border-radius: 50%; border: 2px solid #0effaf; background: rgba(14, 255, 175, 0.22);
-      pointer-events: none; z-index: 35; transform: scale(0.6); opacity: 0.95;
-      transition: transform 0.24s ease-out, opacity 0.24s ease-out;
-    }
-    .ripple.right { border-color: #f59e0b; background: rgba(245, 158, 11, 0.24); }
-    .ripple.dbl { border-color: #38bdf8; background: rgba(56, 189, 248, 0.25); }
-    .lp-ring {
-      position: fixed; width: 46px; height: 46px; margin-left: -23px; margin-top: -23px;
-      border-radius: 50%; border: 2.5px solid rgba(14, 255, 175, 0.85);
-      background: rgba(14, 255, 175, 0.12);
-      pointer-events: none; z-index: 34;
-      animation: lpGrow 0.36s ease-out forwards;
-    }
-    .lp-ring.right {
-      border-color: rgba(245, 158, 11, 0.9);
-      background: rgba(245, 158, 11, 0.14);
-      animation-duration: 0.42s;
-    }
-    @keyframes lpGrow {
-      0% { transform: scale(0.45); opacity: 0.3; }
-      100% { transform: scale(1.05); opacity: 0.95; }
-    }
     #toolDock {
       position: fixed;
       left: 50%;
@@ -168,17 +123,6 @@
       overflow-x: auto; scrollbar-width: none;
     }
     .dock-row::-webkit-scrollbar { display: none; }
-    .shortcut-btn {
-      background: rgba(255,255,255,0.09); color: #e5e7eb;
-      padding: 5px 9px; border-radius: 8px; font-size: 11px; font-weight: 600;
-      border: 1px solid rgba(255,255,255,0.08);
-    }
-    #kbRow { display: none; align-items: center; gap: 6px; }
-    #kbInput {
-      flex: 1; min-width: 0; background: rgba(255,255,255,0.09);
-      border: 1px solid rgba(255,255,255,0.16);
-      border-radius: 10px; padding: 7px 10px; color: #fff; font-size: 14px; outline: none;
-    }
     #iosFsModal {
       position: fixed; inset: 0; z-index: 50; display: none;
       align-items: center; justify-content: center; padding: 20px;
@@ -204,7 +148,6 @@
   <div id="hud">
     <span class="dot" id="dot"></span>
     <span id="stat">连接中</span>
-    <button id="modeBtn">触控板</button>
     <button id="zoomResetBtn">1.0× 复位</button>
     <button class="sec" id="scaleBtn">比例:大字</button>
     <button class="sec" id="fsBtn">全屏</button>
@@ -212,7 +155,6 @@
     <button class="sec iconBtn" id="collapseHudBtn" title="收起为悬浮球">—</button>
   </div>
   <div id="floatBall" title="展开控制条"><span class="dot" id="ballDot"></span></div>
-  <div id="dragBadge"><span class="pulse"></span><span id="dragBadgeText">左键拖拽中</span></div>
   <div id="zoomHud">1.0×</div>
   <div id="toast"></div>
   <video id="wakeVideo" playsinline webkit-playsinline muted loop preload="auto"
@@ -251,40 +193,37 @@
 
   <div id="toolDock">
     <div class="dock-row">
-      <button class="sec" id="vLeftBtn">左键</button>
-      <button class="sec" id="vRightBtn">右键</button>
-      <button class="sec" id="dragLockBtn">拖拽锁</button>
       <button class="sec" id="fitBtn">铺满</button>
       <button class="sec" id="wakeBtn">常亮:开</button>
-      <button class="sec" id="sensBtn">灵敏度:适中</button>
-      <button class="sec" id="kbBtn">键盘</button>
       <button class="sec" id="refreshBtn">刷新</button>
-    </div>
-    <div class="dock-row" id="shortcutRow">
-      <button class="shortcut-btn" data-key="Escape">ESC</button>
-      <button class="shortcut-btn" data-key="KeyC" data-mods="meta">⌘C</button>
-      <button class="shortcut-btn" data-key="KeyV" data-mods="meta">⌘V</button>
-      <button class="shortcut-btn" data-key="KeyZ" data-mods="meta">⌘Z</button>
-      <button class="shortcut-btn" data-key="KeyA" data-mods="meta">⌘A</button>
-      <button class="shortcut-btn" data-key="KeyW" data-mods="meta">⌘W</button>
-      <button class="shortcut-btn" data-key="Tab">Tab</button>
-      <button class="shortcut-btn" data-key="Backspace">⌫</button>
-      <button class="shortcut-btn" data-key="Enter">↵</button>
-      <button class="shortcut-btn" data-key="ArrowLeft">←</button>
-      <button class="shortcut-btn" data-key="ArrowUp">↑</button>
-      <button class="shortcut-btn" data-key="ArrowDown">↓</button>
-      <button class="shortcut-btn" data-key="ArrowRight">→</button>
-    </div>
-    <div id="kbRow">
-      <input id="kbInput" type="text" placeholder="在此输入文字并发送至扩展屏焦点..." autocomplete="off" />
-      <button id="kbSend">发送</button>
-      <button class="sec" id="kbClose">收起</button>
     </div>
   </div>
 
   <script src="/second-screen-soft-crypto.js"></script>
   <script src="/second-screen-trust.js"></script>
   <script>
+  async function startSecondScreenReceiver() {
+    const cloudSecondScreenEnabled = false; // VITE_CLOUD_SECOND_SCREEN
+    if (!cloudSecondScreenEnabled) {
+      // A public address can also point straight to a device. Ask the endpoint for its role.
+      const abort = new AbortController();
+      const timeout = setTimeout(() => abort.abort(), 5000);
+      let isDevice = false;
+      try {
+        const response = await fetch('/health', { signal: abort.signal, cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer' });
+        isDevice = response.ok && (await response.json()).service === 'polaris-local-lan';
+      } catch {
+        // An offline or unrecognized endpoint cannot start a receiver session.
+      } finally {
+        clearTimeout(timeout);
+      }
+      if (!isDevice) {
+        document.getElementById('hud').style.display = 'none';
+        document.getElementById('waitMsg').textContent = '此地址未连接到设备端点。请在电脑的 Polaris 桌面端开启无线副屏，在同一局域网或 Tailscale 网络中重新扫码，或打开电脑提供的直连地址。';
+        return;
+      }
+    }
+
     const params = new URLSearchParams(location.search);
     // P7: a link without ?token= uses the device-key handshake (second-screen-trust.js): the page keeps a P-256 key,
     // shows a six-digit code on first contact, and after the computer approves it reconnects by itself. A link with
@@ -317,11 +256,7 @@
     const ballDotEl = document.getElementById('ballDot');
     const hudEl = document.getElementById('hud');
     const floatBallEl = document.getElementById('floatBall');
-    const dragBadgeEl = document.getElementById('dragBadge');
-    const dragBadgeText = document.getElementById('dragBadgeText');
     const toolDockEl = document.getElementById('toolDock');
-    const kbRowEl = document.getElementById('kbRow');
-    const kbInput = document.getElementById('kbInput');
     const toastEl = document.getElementById('toast');
 
     let ws = null;
@@ -346,35 +281,11 @@
     const scaleBtn = document.getElementById('scaleBtn');
     scaleBtn.textContent = SCALE_LABEL[currentScaleMode];
 
-    const SENS_LEVELS = [
-      { key: 'slow', label: '灵敏度:慢', mult: 0.75 },
-      { key: 'medium', label: '灵敏度:适中', mult: 1.25 },
-      { key: 'fast', label: '灵敏度:快', mult: 1.90 },
-    ];
-    let touchMode = 'trackpad';
-    try {
-      const savedMode = localStorage.getItem('er_ss_touch_mode');
-      if (savedMode === 'trackpad' || savedMode === 'touch') {
-        touchMode = savedMode;
-      }
-    } catch {}
-    let sensIdx = 1;
-    try {
-      const savedSens = localStorage.getItem('er_ss_trackpad_sens');
-      const foundIdx = SENS_LEVELS.findIndex((s) => s.key === savedSens);
-      if (foundIdx >= 0) sensIdx = foundIdx;
-    } catch {}
-
-    const modeBtn = document.getElementById('modeBtn');
     const zoomResetBtn = document.getElementById('zoomResetBtn');
     const zoomHudEl = document.getElementById('zoomHud');
     const dockBtn = document.getElementById('dockBtn');
-    const vLeftBtn = document.getElementById('vLeftBtn');
-    const vRightBtn = document.getElementById('vRightBtn');
-    const dragLockBtn = document.getElementById('dragLockBtn');
     const fitBtn = document.getElementById('fitBtn');
     const wakeBtn = document.getElementById('wakeBtn');
-    const sensBtn = document.getElementById('sensBtn');
     const fsBtn = document.getElementById('fsBtn');
     const wakeVideo = document.getElementById('wakeVideo');
 
@@ -400,13 +311,6 @@
     wakeVideo.setAttribute('webkit-playsinline', '');
     wakeVideo.src = 'data:video/mp4;base64,' + KEEP_AWAKE_MP4_B64;
 
-    // Input & drag states
-    let trackpadDragActive = false;
-    let directDragging = false;
-    let dragLockActive = false;
-    let heldVirtualBtn = '';
-    let lpRingEl = null;
-
     function showToast(text, level = 'info', durationMs = 2400) {
       toastEl.textContent = text;
       toastEl.classList.toggle('warn', level === 'warn');
@@ -419,59 +323,6 @@
       try { navigator.vibrate?.(ms); } catch {}
     }
 
-    function spawnRipple(clientX, clientY, kind = 'left') {
-      const el = document.createElement('div');
-      el.className = kind === 'right' ? 'ripple right' : (kind === 'dbl' ? 'ripple dbl' : 'ripple');
-      el.style.left = clientX + 'px';
-      el.style.top = clientY + 'px';
-      document.body.appendChild(el);
-      requestAnimationFrame(() => {
-        el.style.transform = 'scale(1.45)';
-        el.style.opacity = '0';
-      });
-      setTimeout(() => el.remove(), 260);
-    }
-
-    function showLpRing(clientX, clientY, isRight = false) {
-      hideLpRing();
-      const el = document.createElement('div');
-      el.className = isRight ? 'lp-ring right' : 'lp-ring';
-      el.style.left = clientX + 'px';
-      el.style.top = clientY + 'px';
-      document.body.appendChild(el);
-      lpRingEl = el;
-    }
-
-    function hideLpRing() {
-      if (lpRingEl) {
-        lpRingEl.remove();
-        lpRingEl = null;
-      }
-    }
-
-    function updateDragUi() {
-      const isLeftHeld = trackpadDragActive || directDragging || dragLockActive || heldVirtualBtn === 'left';
-      dragLockBtn.classList.toggle('active', dragLockActive);
-      vLeftBtn.classList.toggle('held', heldVirtualBtn === 'left');
-      if (isLeftHeld) {
-        dragBadgeText.textContent = dragLockActive ? '拖拽锁已锁定' : '左键拖拽中';
-        dragBadgeEl.style.display = 'flex';
-      } else {
-        dragBadgeEl.style.display = 'none';
-      }
-    }
-
-    function syncControlLabels() {
-      modeBtn.textContent = touchMode === 'trackpad' ? '触控板' : '直点';
-      modeBtn.classList.toggle('sec', touchMode !== 'trackpad');
-      sensBtn.textContent = SENS_LEVELS[sensIdx].label;
-      sensBtn.style.display = touchMode === 'trackpad' ? 'inline-flex' : 'none';
-      dragLockBtn.style.display = touchMode === 'trackpad' ? 'inline-flex' : 'none';
-      vLeftBtn.style.display = touchMode === 'trackpad' ? 'inline-flex' : 'none';
-      vRightBtn.style.display = touchMode === 'trackpad' ? 'inline-flex' : 'none';
-    }
-    syncControlLabels();
-
     function showZoomHud(zoomVal, autoHide = true) {
       zoomHudEl.textContent = `${zoomVal.toFixed(1)}×`;
       zoomHudEl.style.display = 'block';
@@ -482,7 +333,6 @@
     }
 
     let rtcPc = null;
-    let rtcInputDc = null;
     let rtcActive = false;
     let rtcFallbackTimer = null;
     let rtcVfcHandle = 0;
@@ -771,21 +621,6 @@
     }
     dockBtn.onclick = () => toggleToolDock();
 
-    modeBtn.onclick = () => {
-      releaseAllHeldButtons();
-      touchMode = touchMode === 'trackpad' ? 'touch' : 'trackpad';
-      try { localStorage.setItem('er_ss_touch_mode', touchMode); } catch {}
-      syncControlLabels();
-      updateDragUi();
-      showToast(
-        touchMode === 'trackpad'
-          ? '已切换：触控板模式（单指移光标 · 轻点左键 · 双指轻点右键）'
-          : '已切换：触屏直点模式（点哪按哪 · 长按右键 · 双指滚动/捏合缩放）',
-        'info',
-        2600
-      );
-    };
-
     zoomResetBtn.onclick = () => resetZoom(false);
 
     scaleBtn.onclick = () => {
@@ -800,70 +635,6 @@
         ws.send(JSON.stringify({ type: 'second_screen:resize', token, screen: info }));
       }
     };
-
-    sensBtn.onclick = () => {
-      sensIdx = (sensIdx + 1) % SENS_LEVELS.length;
-      try { localStorage.setItem('er_ss_trackpad_sens', SENS_LEVELS[sensIdx].key); } catch {}
-      syncControlLabels();
-      showToast(`触控板${SENS_LEVELS[sensIdx].label}`, 'info', 1500);
-    };
-
-    vLeftBtn.addEventListener('touchstart', (e) => {
-      e.preventDefault();
-      if (dragLockActive) {
-        dragLockActive = false;
-        sendInput({ type: 'mouse_up', button: 'left', useCurrentPos: true });
-      }
-      heldVirtualBtn = 'left';
-      sendInput({ type: 'mouse_down', button: 'left', useCurrentPos: true, clickCount: 1 });
-      updateDragUi();
-      buzz(10);
-    }, { passive: false });
-    const releaseVirtualLeft = (e) => {
-      e.preventDefault();
-      if (heldVirtualBtn === 'left') {
-        heldVirtualBtn = '';
-        sendInput({ type: 'mouse_up', button: 'left', useCurrentPos: true });
-        updateDragUi();
-      }
-    };
-    vLeftBtn.addEventListener('touchend', releaseVirtualLeft, { passive: false });
-    vLeftBtn.addEventListener('touchcancel', releaseVirtualLeft, { passive: false });
-    vLeftBtn.addEventListener('click', () => {
-      if (heldVirtualBtn) return;
-      sendInput({ type: 'mouse_down', button: 'left', useCurrentPos: true, clickCount: 1 });
-      sendInput({ type: 'mouse_up', button: 'left', useCurrentPos: true });
-    });
-
-    vRightBtn.onclick = () => {
-      sendInput({ type: 'mouse_down', button: 'right', useCurrentPos: true, clickCount: 1 });
-      sendInput({ type: 'mouse_up', button: 'right', useCurrentPos: true });
-      buzz(10);
-    };
-
-    dragLockBtn.onclick = () => {
-      if (!dragLockActive) {
-        dragLockActive = true;
-        sendInput({ type: 'mouse_down', button: 'left', useCurrentPos: true, clickCount: 1 });
-        showToast('拖拽锁已开启：单指滑动即可拖拽，轻点画面释放', 'info', 2200);
-      } else {
-        dragLockActive = false;
-        sendInput({ type: 'mouse_up', button: 'left', useCurrentPos: true });
-        showToast('拖拽锁已释放', 'info', 1400);
-      }
-      updateDragUi();
-    };
-
-    document.querySelectorAll('#shortcutRow .shortcut-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const code = btn.dataset.key;
-        const mods = btn.dataset.mods ? btn.dataset.mods.split(',').filter(Boolean) : [];
-        if (!code) return;
-        sendInput({ type: 'key_event', action: 'down', code, modifiers: mods });
-        sendInput({ type: 'key_event', action: 'up', code, modifiers: mods });
-        buzz(8);
-      });
-    });
 
     const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent || '') ||
       (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
@@ -1004,30 +775,6 @@
       }
     };
 
-    document.getElementById('kbBtn').onclick = () => {
-      const open = kbRowEl.style.display !== 'flex';
-      kbRowEl.style.display = open ? 'flex' : 'none';
-      if (open) kbInput.focus();
-    };
-    document.getElementById('kbClose').onclick = () => { kbRowEl.style.display = 'none'; };
-    document.getElementById('kbSend').onclick = () => {
-      if (kbInput.value) {
-        sendInput({ type: 'text_input', text: kbInput.value });
-        kbInput.value = '';
-      }
-    };
-    kbInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        if (kbInput.value) {
-          sendInput({ type: 'text_input', text: kbInput.value });
-          kbInput.value = '';
-        }
-        sendInput({ type: 'key_event', action: 'down', code: 'Enter', modifiers: [] });
-        sendInput({ type: 'key_event', action: 'up', code: 'Enter', modifiers: [] });
-      }
-    });
-
     function b64ToBytes(b64) {
       const bin = atob(b64);
       const out = new Uint8Array(bin.length);
@@ -1073,13 +820,7 @@
         hasReceivedFrame = true;
         if (!shownIntroHint) {
           shownIntroHint = true;
-          showToast(
-            touchMode === 'trackpad'
-              ? '触控板模式：单指移光标/轻点左键 · 双指轻点右键 · 捏合放大 · 三指工具栏'
-              : '直点模式：轻点左键 · 长按右键 · 捏合放大 · 三指工具栏',
-            'info',
-            3600
-          );
+          showToast('只显示画面，不会操作电脑 · 双指捏合放大 · 三指轻点打开工具栏', 'info', 3600);
         }
       }
     }
@@ -1176,155 +917,16 @@
       drawJpegNow(src);
     }
 
-    function sendInput(payload) {
-      if (rtcInputDc && rtcInputDc.readyState === 'open') {
-        try {
-          rtcInputDc.send(JSON.stringify(payload));
-          return;
-        } catch {}
-      }
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'second_screen:input', token, payload }));
-      }
-    }
-
-    function normPoint(clientX, clientY) {
-      const rect = mediaWrap.getBoundingClientRect();
-      const dims = activeMediaDims();
-      const vw = dims.w || rect.width;
-      const vh = dims.h || rect.height;
-      const er = rect.width / Math.max(1, rect.height);
-      const vr = vw / Math.max(1, vh);
-      let rw = rect.width, rh = rect.height, ox = 0, oy = 0;
-      if (vr > er) {
-        rh = rect.width / vr;
-        oy = (rect.height - rh) / 2;
-      } else {
-        rw = rect.height * vr;
-        ox = (rect.width - rw) / 2;
-      }
-      return {
-        nx: Math.min(1, Math.max(0, (clientX - rect.left - ox) / Math.max(1, rw))),
-        ny: Math.min(1, Math.max(0, (clientY - rect.top - oy) / Math.max(1, rh))),
-      };
-    }
-
-    // ==================== UU Remote Gesture Engine ====================
+    // ==================== Local view gestures ====================
+    // The page is a display only: touches, the mouse and the keyboard are never sent to the computer. The gestures
+    // below change this page's own view (pinch to zoom and pan, three-finger tap for the tool dock).
     let gestureMaxFingers = 0;
     let gestureStartTs = 0;
-    let oneFingerActive = false;
-    let oneStartX = 0, oneStartY = 0;
-    let onePrevX = 0, onePrevY = 0, onePrevTs = 0;
-    let oneMovedBeyondTap = false;
-    let isSecondTapCandidate = false;
-    let lastTapTs = 0, lastTapX = 0, lastTapY = 0;
-    let longPressTimer = null;
-    let touchRightTriggered = false;
-
-    // Relative trackpad delta coalescer
-    let pendingRelDx = 0, pendingRelDy = 0, remDx = 0, remDy = 0, relMoveRaf = 0;
-
-    // Direct-touch drag coalescer
-    let queuedDirectPt = null, directMoveRaf = 0;
-
-    // Multi-touch (2F scroll / pinch / tap, 3F dock toggle)
-    let tfStartMidX = 0, tfStartMidY = 0, tfPrevMidX = 0, tfPrevMidY = 0;
-    let tfStartDist = 0, tfMaxDistDelta = 0;
+    let tfStartMidX = 0, tfStartMidY = 0;
+    let tfStartDist = 0;
     let tfStartZoom = 1, tfStartTx = 0, tfStartTy = 0;
-    let tfIntent = 'undecided'; // 'undecided' | 'scroll' | 'pinch'
-    let scrollVx = 0, scrollVy = 0, scrollLastTs = 0, inertiaRaf = 0;
-
+    let tfPinching = false;
     let threeStartMidX = 0, threeStartMidY = 0;
-
-    function cancelScrollInertia() {
-      if (inertiaRaf) {
-        cancelAnimationFrame(inertiaRaf);
-        inertiaRaf = 0;
-      }
-      scrollVx = 0;
-      scrollVy = 0;
-    }
-
-    function cancelMoveRafs() {
-      if (relMoveRaf) {
-        cancelAnimationFrame(relMoveRaf);
-        relMoveRaf = 0;
-      }
-      if (directMoveRaf) {
-        cancelAnimationFrame(directMoveRaf);
-        directMoveRaf = 0;
-      }
-      pendingRelDx = 0;
-      pendingRelDy = 0;
-      queuedDirectPt = null;
-    }
-
-    function startScrollInertia(pt) {
-      cancelScrollInertia();
-      if (Math.hypot(scrollVx, scrollVy) < 2.2) return;
-      const step = () => {
-        scrollVx *= 0.88;
-        scrollVy *= 0.88;
-        if (Math.hypot(scrollVx, scrollVy) < 1.2) {
-          inertiaRaf = 0;
-          return;
-        }
-        const msg = { type: 'mouse_wheel', dx: Math.round(scrollVx), dy: Math.round(scrollVy) };
-        if (touchMode === 'trackpad') {
-          msg.useCurrentPos = true;
-        } else {
-          msg.nx = pt.nx;
-          msg.ny = pt.ny;
-        }
-        sendInput(msg);
-        inertiaRaf = requestAnimationFrame(step);
-      };
-      inertiaRaf = requestAnimationFrame(step);
-    }
-
-    function flushRelativeMove() {
-      relMoveRaf = 0;
-      const dx = Math.trunc(pendingRelDx);
-      const dy = Math.trunc(pendingRelDy);
-      if (dx === 0 && dy === 0) return;
-      pendingRelDx -= dx;
-      pendingRelDy -= dy;
-      const draggingBtn = (trackpadDragActive || dragLockActive || heldVirtualBtn === 'left') ? 'left' : undefined;
-      const msg = { type: 'mouse_move_relative', dx, dy };
-      if (draggingBtn) msg.dragging = draggingBtn;
-      sendInput(msg);
-    }
-
-    function releaseAllHeldButtons() {
-      clearTimeout(longPressTimer);
-      hideLpRing();
-      cancelMoveRafs();
-      cancelScrollInertia();
-      if (trackpadDragActive || dragLockActive || heldVirtualBtn === 'left') {
-        sendInput({ type: 'mouse_up', button: 'left', useCurrentPos: true });
-      } else if (directDragging) {
-        const pt = normPoint(onePrevX || oneStartX, onePrevY || oneStartY);
-        sendInput({ type: 'mouse_up', button: 'left', nx: pt.nx, ny: pt.ny });
-      }
-      trackpadDragActive = false;
-      directDragging = false;
-      dragLockActive = false;
-      heldVirtualBtn = '';
-      oneFingerActive = false;
-      updateDragUi();
-    }
-
-    function activeTrackpadGain(speedCssPerMs) {
-      const dims = activeMediaDims();
-      const baseDesktopSpan = dims.w > 0 ? (dims.w / 2) : 960;
-      const cssSpan = Math.max(320, window.innerWidth || 390);
-      const resRatio = Math.min(2.2, Math.max(0.85, baseDesktopSpan / cssSpan));
-      const sensMult = SENS_LEVELS[sensIdx].mult;
-      const accel = speedCssPerMs < 0.25
-        ? 0.68
-        : (1.0 + Math.min(2.1, (speedCssPerMs - 0.25) * 0.95));
-      return (resRatio * sensMult * accel) / Math.max(1, viewZoom);
-    }
 
     ['gesturestart', 'gesturechange', 'gestureend'].forEach((evt) => {
       document.addEventListener(evt, (e) => e.preventDefault(), { passive: false });
@@ -1333,79 +935,27 @@
     function initTwoFingerState(t0, t1) {
       tfStartMidX = (t0.clientX + t1.clientX) / 2;
       tfStartMidY = (t0.clientY + t1.clientY) / 2;
-      tfPrevMidX = tfStartMidX;
-      tfPrevMidY = tfStartMidY;
       tfStartDist = Math.max(1, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
-      tfMaxDistDelta = 0;
       tfStartZoom = viewZoom;
       tfStartTx = viewTx;
       tfStartTy = viewTy;
-      tfIntent = 'undecided';
-      scrollVx = 0;
-      scrollVy = 0;
-      scrollLastTs = performance.now();
+      tfPinching = false;
+    }
+
+    function resetGesture() {
+      gestureMaxFingers = 0;
+      gestureStartTs = 0;
+      tfPinching = false;
     }
 
     stage.addEventListener('touchstart', (e) => {
       e.preventDefault();
-      cancelScrollInertia();
       const count = e.touches.length;
-      if (count === 1 && gestureMaxFingers === 0) {
-        gestureMaxFingers = 1;
-        gestureStartTs = performance.now();
-        const t = e.touches[0];
-        oneFingerActive = true;
-        oneStartX = onePrevX = t.clientX;
-        oneStartY = onePrevY = t.clientY;
-        onePrevTs = gestureStartTs;
-        oneMovedBeyondTap = false;
-        touchRightTriggered = false;
-        remDx = 0;
-        remDy = 0;
-
-        isSecondTapCandidate = (gestureStartTs - lastTapTs < 280) &&
-          Math.hypot(t.clientX - lastTapX, t.clientY - lastTapY) < 36;
-
-        clearTimeout(longPressTimer);
-        if (touchMode === 'trackpad') {
-          if (!dragLockActive && heldVirtualBtn !== 'left') {
-            longPressTimer = setTimeout(() => {
-              if (!oneFingerActive || oneMovedBeyondTap || gestureMaxFingers !== 1) return;
-              trackpadDragActive = true;
-              oneMovedBeyondTap = true;
-              sendInput({ type: 'mouse_down', button: 'left', useCurrentPos: true, clickCount: 1 });
-              updateDragUi();
-              showLpRing(oneStartX, oneStartY, false);
-              buzz(15);
-            }, 360);
-          }
-        } else {
-          showLpRing(t.clientX, t.clientY, true);
-          longPressTimer = setTimeout(() => {
-            if (!oneFingerActive || oneMovedBeyondTap || gestureMaxFingers !== 1) return;
-            hideLpRing();
-            touchRightTriggered = true;
-            const pt = normPoint(oneStartX, oneStartY);
-            sendInput({ type: 'mouse_down', button: 'right', nx: pt.nx, ny: pt.ny, clickCount: 1 });
-            sendInput({ type: 'mouse_up', button: 'right', nx: pt.nx, ny: pt.ny });
-            spawnRipple(oneStartX, oneStartY, 'right');
-            buzz(15);
-          }, 420);
-        }
-        return;
-      }
-
-      // Escalating to multi-touch: cancel single-finger timers without stray clicks
-      clearTimeout(longPressTimer);
-      hideLpRing();
-      oneFingerActive = false;
-
+      if (gestureStartTs === 0) gestureStartTs = performance.now();
+      gestureMaxFingers = Math.max(gestureMaxFingers, count);
       if (count === 2) {
-        gestureMaxFingers = Math.max(gestureMaxFingers, 2);
-        if (gestureStartTs === 0) gestureStartTs = performance.now();
         initTwoFingerState(e.touches[0], e.touches[1]);
       } else if (count >= 3) {
-        gestureMaxFingers = Math.max(gestureMaxFingers, count);
         let sx = 0, sy = 0;
         for (let i = 0; i < count; i++) {
           sx += e.touches[i].clientX;
@@ -1418,168 +968,42 @@
 
     stage.addEventListener('touchmove', (e) => {
       e.preventDefault();
-      const count = e.touches.length;
-      const now = performance.now();
+      if (e.touches.length !== 2 || gestureMaxFingers !== 2) return;
+      const t0 = e.touches[0], t1 = e.touches[1];
+      const midX = (t0.clientX + t1.clientX) / 2;
+      const midY = (t0.clientY + t1.clientY) / 2;
+      const dist = Math.max(1, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
+      const distDelta = Math.abs(dist - tfStartDist);
+      const scaleRatioDelta = Math.abs(dist / tfStartDist - 1);
+      const midShift = Math.hypot(midX - tfStartMidX, midY - tfStartMidY);
 
-      if (count >= 3) {
-        return;
+      if (!tfPinching) {
+        const spreading = (distDelta > 9 || scaleRatioDelta > 0.06) && distDelta > midShift * 0.42;
+        // Two fingers sliding together pan the zoomed view; at 1.0× there is nothing to pan.
+        const panning = midShift > 16 && distDelta < 8 && viewZoom > 1.03;
+        if (!spreading && !panning) return;
+        tfPinching = true;
       }
 
-      if (count === 2) {
-        const t0 = e.touches[0], t1 = e.touches[1];
-        const midX = (t0.clientX + t1.clientX) / 2;
-        const midY = (t0.clientY + t1.clientY) / 2;
-        const dist = Math.max(1, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
-        const distDelta = Math.abs(dist - tfStartDist);
-        const scaleRatioDelta = Math.abs(dist / tfStartDist - 1);
-        tfMaxDistDelta = Math.max(tfMaxDistDelta, distDelta);
-        const midShift = Math.hypot(midX - tfStartMidX, midY - tfStartMidY);
-
-        if (tfIntent === 'undecided') {
-          if ((distDelta > 9 || scaleRatioDelta > 0.06) && distDelta > midShift * 0.42) {
-            tfIntent = 'pinch';
-          } else if (midShift > 16 && distDelta < 8) {
-            tfIntent = viewZoom > 1.03 ? 'pinch' : 'scroll';
-          } else {
-            return;
-          }
-        } else if (tfIntent === 'scroll' && (distDelta > 22 || scaleRatioDelta > 0.14)) {
-          // Dynamically upgrade two-finger scroll to pinch-to-zoom if fingers spread/pinch clearly
-          cancelScrollInertia();
-          tfIntent = 'pinch';
-          tfStartDist = dist;
-          tfStartMidX = midX;
-          tfStartMidY = midY;
-          tfStartZoom = viewZoom;
-          tfStartTx = viewTx;
-          tfStartTy = viewTy;
-        }
-
-        if (tfIntent === 'pinch') {
-          const nextZoom = Math.min(4.0, Math.max(1.0, tfStartZoom * (dist / tfStartDist)));
-          const rect = stage.getBoundingClientRect();
-          const anchorX = tfStartMidX - rect.left;
-          const anchorY = tfStartMidY - rect.top;
-          const ratio = nextZoom / Math.max(1, tfStartZoom);
-          viewZoom = nextZoom;
-          if (viewZoom < 1.01) fillMode = 'contain';
-          viewTx = (midX - rect.left) - (anchorX - tfStartTx) * ratio;
-          viewTy = (midY - rect.top) - (anchorY - tfStartTy) * ratio;
-          applyCanvasTransform();
-          syncFitUi();
-          showZoomHud(viewZoom, false);
-          tfPrevMidX = midX;
-          tfPrevMidY = midY;
-          return;
-        }
-
-        // Two-finger smooth scroll
-        const dMidX = midX - tfPrevMidX;
-        const dMidY = midY - tfPrevMidY;
-        const dx = Math.round(dMidX * 2.4);
-        const dy = Math.round(dMidY * 2.4);
-        if (dx !== 0 || dy !== 0) {
-          const msg = { type: 'mouse_wheel', dx, dy };
-          if (touchMode === 'trackpad') {
-            msg.useCurrentPos = true;
-          } else {
-            const pt = normPoint(midX, midY);
-            msg.nx = pt.nx;
-            msg.ny = pt.ny;
-          }
-          sendInput(msg);
-          const dt = Math.max(8, now - scrollLastTs);
-          const scaleVel = 16 / dt;
-          scrollVx = scrollVx * 0.45 + dx * scaleVel * 0.55;
-          scrollVy = scrollVy * 0.45 + dy * scaleVel * 0.55;
-          scrollLastTs = now;
-          tfPrevMidX = midX;
-          tfPrevMidY = midY;
-        }
-        return;
-      }
-
-      if (count === 1 && oneFingerActive && gestureMaxFingers === 1) {
-        const t = e.touches[0];
-        const totalDist = Math.hypot(t.clientX - oneStartX, t.clientY - oneStartY);
-        const dtMs = Math.max(8, now - onePrevTs);
-        const fdx = t.clientX - onePrevX;
-        const fdy = t.clientY - onePrevY;
-        onePrevX = t.clientX;
-        onePrevY = t.clientY;
-        onePrevTs = now;
-
-        if (touchMode === 'trackpad') {
-          if (!oneMovedBeyondTap && totalDist > (isSecondTapCandidate ? 6 : 4)) {
-            oneMovedBeyondTap = true;
-            clearTimeout(longPressTimer);
-            hideLpRing();
-            if (isSecondTapCandidate && !trackpadDragActive && !dragLockActive && heldVirtualBtn !== 'left') {
-              // Tap-and-half drag!
-              trackpadDragActive = true;
-              sendInput({ type: 'mouse_down', button: 'left', useCurrentPos: true, clickCount: 1 });
-              updateDragUi();
-              buzz(12);
-            }
-          }
-          if (oneMovedBeyondTap && (fdx !== 0 || fdy !== 0)) {
-            const speed = Math.hypot(fdx, fdy) / dtMs;
-            const gain = activeTrackpadGain(speed);
-            remDx += fdx * gain;
-            remDy += fdy * gain;
-            const stepX = Math.trunc(remDx);
-            const stepY = Math.trunc(remDy);
-            remDx -= stepX;
-            remDy -= stepY;
-            if (stepX !== 0 || stepY !== 0) {
-              pendingRelDx += stepX;
-              pendingRelDy += stepY;
-              if (!relMoveRaf) {
-                relMoveRaf = requestAnimationFrame(flushRelativeMove);
-              }
-            }
-          }
-        } else {
-          if (touchRightTriggered) return;
-          if (!oneMovedBeyondTap && totalDist > 9) {
-            oneMovedBeyondTap = true;
-            clearTimeout(longPressTimer);
-            hideLpRing();
-            directDragging = true;
-            const startPt = normPoint(oneStartX, oneStartY);
-            sendInput({ type: 'mouse_down', button: 'left', nx: startPt.nx, ny: startPt.ny, clickCount: 1 });
-            updateDragUi();
-          }
-          if (directDragging) {
-            queuedDirectPt = normPoint(t.clientX, t.clientY);
-            if (!directMoveRaf) {
-              directMoveRaf = requestAnimationFrame(() => {
-                directMoveRaf = 0;
-                if (queuedDirectPt && directDragging) {
-                  sendInput({ type: 'mouse_move', nx: queuedDirectPt.nx, ny: queuedDirectPt.ny, dragging: 'left' });
-                  queuedDirectPt = null;
-                }
-              });
-            }
-          }
-        }
-      }
+      const nextZoom = Math.min(4.0, Math.max(1.0, tfStartZoom * (dist / tfStartDist)));
+      const rect = stage.getBoundingClientRect();
+      const anchorX = tfStartMidX - rect.left;
+      const anchorY = tfStartMidY - rect.top;
+      const ratio = nextZoom / Math.max(1, tfStartZoom);
+      viewZoom = nextZoom;
+      if (viewZoom < 1.01) fillMode = 'contain';
+      viewTx = (midX - rect.left) - (anchorX - tfStartTx) * ratio;
+      viewTy = (midY - rect.top) - (anchorY - tfStartTy) * ratio;
+      applyCanvasTransform();
+      syncFitUi();
+      showZoomHud(viewZoom, false);
     }, { passive: false });
 
     stage.addEventListener('touchend', (e) => {
       e.preventDefault();
-      clearTimeout(longPressTimer);
-      hideLpRing();
-      const remaining = e.touches.length;
-      const now = performance.now();
-
-      // When transitioning from 2 fingers -> 1 finger during pinch/scroll, keep remaining finger inert until full lift
-      if (remaining > 0) {
-        return;
-      }
-
-      cancelMoveRafs();
-      const duration = now - gestureStartTs;
+      // Wait for the last finger: the fingers left over from a pinch do nothing.
+      if (e.touches.length > 0) return;
+      const duration = performance.now() - gestureStartTs;
       const changed = e.changedTouches[0];
 
       if (gestureMaxFingers >= 3) {
@@ -1589,113 +1013,21 @@
           toggleToolDock();
           showToast(toolDockEl.style.display === 'flex' ? '已展开快捷工具栏' : '已收起快捷工具栏', 'info', 1300);
         }
-      } else if (gestureMaxFingers === 2) {
-        if (tfIntent === 'undecided' && duration < 260 && tfMaxDistDelta < 16 &&
-            Math.hypot(tfPrevMidX - tfStartMidX, tfPrevMidY - tfStartMidY) < 14) {
-          // Two-finger tap -> Right Click!
-          if (touchMode === 'trackpad') {
-            sendInput({ type: 'mouse_down', button: 'right', useCurrentPos: true, clickCount: 1 });
-            sendInput({ type: 'mouse_up', button: 'right', useCurrentPos: true });
-          } else {
-            const pt = normPoint(tfStartMidX, tfStartMidY);
-            sendInput({ type: 'mouse_down', button: 'right', nx: pt.nx, ny: pt.ny, clickCount: 1 });
-            sendInput({ type: 'mouse_up', button: 'right', nx: pt.nx, ny: pt.ny });
-          }
-          spawnRipple(tfStartMidX, tfStartMidY, 'right');
-          buzz(12);
-        } else if (tfIntent === 'pinch') {
-          if (viewZoom <= 1.04) {
-            resetZoom(true);
-            buzz(8);
-          }
-          showZoomHud(viewZoom, true);
-        } else if (tfIntent === 'scroll') {
-          startScrollInertia(normPoint(tfPrevMidX, tfPrevMidY));
+      } else if (gestureMaxFingers === 2 && tfPinching) {
+        if (viewZoom <= 1.04) {
+          resetZoom(true);
+          buzz(8);
         }
-      } else if (gestureMaxFingers === 1) {
-        if (touchMode === 'trackpad') {
-          if (trackpadDragActive) {
-            trackpadDragActive = false;
-            sendInput({ type: 'mouse_up', button: 'left', useCurrentPos: true });
-            updateDragUi();
-          } else if (!oneMovedBeyondTap && duration < 240) {
-            if (dragLockActive) {
-              dragLockActive = false;
-              sendInput({ type: 'mouse_up', button: 'left', useCurrentPos: true });
-              updateDragUi();
-              spawnRipple(oneStartX, oneStartY, 'left');
-            } else {
-              const clickCount = isSecondTapCandidate ? 2 : 1;
-              sendInput({ type: 'mouse_down', button: 'left', useCurrentPos: true, clickCount });
-              sendInput({ type: 'mouse_up', button: 'left', useCurrentPos: true });
-              spawnRipple(oneStartX, oneStartY, clickCount === 2 ? 'dbl' : 'left');
-              if (clickCount === 2) {
-                lastTapTs = 0;
-              } else {
-                lastTapTs = now;
-                lastTapX = oneStartX;
-                lastTapY = oneStartY;
-              }
-            }
-          }
-        } else {
-          if (directDragging) {
-            directDragging = false;
-            const pt = changed ? normPoint(changed.clientX, changed.clientY) : normPoint(onePrevX, onePrevY);
-            sendInput({ type: 'mouse_up', button: 'left', nx: pt.nx, ny: pt.ny });
-            updateDragUi();
-          } else if (!oneMovedBeyondTap && !touchRightTriggered && duration < 420) {
-            const clickCount = isSecondTapCandidate ? 2 : 1;
-            const pt = normPoint(oneStartX, oneStartY);
-            sendInput({ type: 'mouse_down', button: 'left', nx: pt.nx, ny: pt.ny, clickCount });
-            sendInput({ type: 'mouse_up', button: 'left', nx: pt.nx, ny: pt.ny });
-            spawnRipple(oneStartX, oneStartY, clickCount === 2 ? 'dbl' : 'left');
-            if (clickCount === 2) {
-              lastTapTs = 0;
-            } else {
-              lastTapTs = now;
-              lastTapX = oneStartX;
-              lastTapY = oneStartY;
-            }
-          }
-        }
+        showZoomHud(viewZoom, true);
       }
-
-      oneFingerActive = false;
-      gestureMaxFingers = 0;
-      gestureStartTs = 0;
-      tfIntent = 'undecided';
+      resetGesture();
     }, { passive: false });
 
     stage.addEventListener('touchcancel', (e) => {
       e.preventDefault();
-      releaseAllHeldButtons();
-      gestureMaxFingers = 0;
-      gestureStartTs = 0;
-      tfIntent = 'undecided';
+      resetGesture();
     }, { passive: false });
 
-    window.addEventListener('blur', releaseAllHeldButtons);
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden) releaseAllHeldButtons();
-    });
-
-    // Desktop browser mouse support for preview/testing
-    let mouseDown = false;
-    stage.addEventListener('mousedown', (e) => {
-      mouseDown = true;
-      const pt = normPoint(e.clientX, e.clientY);
-      sendInput({ type: 'mouse_down', button: e.button === 2 ? 'right' : 'left', nx: pt.nx, ny: pt.ny, clickCount: e.detail || 1 });
-    });
-    stage.addEventListener('mousemove', (e) => {
-      const pt = normPoint(e.clientX, e.clientY);
-      sendInput({ type: 'mouse_move', nx: pt.nx, ny: pt.ny, dragging: mouseDown ? 'left' : undefined });
-    });
-    stage.addEventListener('mouseup', (e) => {
-      mouseDown = false;
-      const pt = normPoint(e.clientX, e.clientY);
-      sendInput({ type: 'mouse_up', button: e.button === 2 ? 'right' : 'left', nx: pt.nx, ny: pt.ny });
-    });
     stage.addEventListener('contextmenu', (e) => e.preventDefault());
 
     function teardownWebRtc(notifyServer = false) {
@@ -1708,8 +1040,6 @@
       const wasActive = rtcActive;
       rtcActive = false;
       rtcLastDecodedStat = 0;
-      try { rtcInputDc?.close(); } catch {}
-      rtcInputDc = null;
       try { rtcPc?.close(); } catch {}
       rtcPc = null;
       try { rtcVideo.srcObject = null; } catch {}
@@ -1779,14 +1109,9 @@
               ],
         });
         rtcPc = pc;
+        // Display only: an older computer still opens an input channel; close it, nothing is ever sent on it.
         pc.ondatachannel = (ev) => {
-          const ch = ev.channel;
-          if (ch && ch.label === 'input') {
-            rtcInputDc = ch;
-            ch.onclose = () => {
-              if (rtcInputDc === ch) rtcInputDc = null;
-            };
-          }
+          try { ev.channel?.close(); } catch {}
         };
         pc.onicecandidate = (ev) => {
           if (ev.candidate && ws && ws.readyState === WebSocket.OPEN && token) {
@@ -2004,7 +1329,6 @@
           return;
         }
         if (msg.type === 'second_screen:closed') {
-          releaseAllHeldButtons();
           teardownWebRtc(false);
           hasReceivedFrame = false;
           waiting.style.display = 'flex';
@@ -2047,7 +1371,6 @@
       };
 
       ws.onclose = () => {
-        releaseAllHeldButtons();
         teardownWebRtc(false);
         dotEl.style.background = '#f57c2c';
         ballDotEl.style.background = '#f57c2c';
@@ -2131,6 +1454,8 @@
     }, 1000);
 
     connect();
+  }
+  startSecondScreenReceiver();
   </script>
 </body>
 </html>

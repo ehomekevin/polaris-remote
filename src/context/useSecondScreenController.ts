@@ -1,3 +1,4 @@
+import { cloudSecondScreenEnabled, deviceEndpointUnavailable } from '../data/cloudSecondScreen'
 import { secondScreenRoute, withSecondScreenRoute } from '../../shared/secondScreenRoute.mjs'
 import { useCallback, useEffect, useRef } from 'react'
 import type React from 'react'
@@ -368,7 +369,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
   const ssClient = (): SignalingClient | null => {
     const t = ssTransportRef.current
     if (t?.mode === 'lan') return getLanTransportRef.current?.()?.client || null
-    return signalingRef.current
+    return cloudSecondScreenEnabled ? signalingRef.current : null
   }
   const ssSend = (payload: Record<string, any>) => {
     ssClient()?.send(payload)
@@ -385,6 +386,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
       await window.easyRemoteNative?.lanSecondScreenSession?.({ action: 'delete', token }).catch(() => null)
       return
     }
+    if (!cloudSecondScreenEnabled) return
     const base = t?.httpBase || signalingRef.current?.getHttpBaseUrl() || DEFAULT_LOCAL_HTTP_URL
     await deleteSecondScreenSession({ baseUrl: base, signalingToken, accountToken }, token, t?.route).catch(() => null)
   }
@@ -769,23 +771,12 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
           await sender.setParameters(params)
         } catch {}
 
-        const dc = pc.createDataChannel('input', { ordered: true })
-        dc.onmessage = (ev) => {
+        // The browser second screen is a display only: the host opens no input channel, and one the receiver opens
+        // itself is closed unread.
+        const dc: RTCDataChannel | null = null
+        pc.ondatachannel = (ev) => {
           try {
-            const payload = JSON.parse(String(ev.data || '{}'))
-            if (payload && typeof payload === 'object' && window.easyRemoteNative) {
-              void window.easyRemoteNative
-                .injectInput({
-                  ...payload,
-                  displayId: secondScreenRef.current.virtualDisplayId || 0,
-                })
-                .then((res) => {
-                  if (res && res.trusted === false) {
-                    setAccessibilityTrusted(false)
-                  }
-                })
-                .catch(() => {})
-            }
+            ev.channel.close()
           } catch {}
         }
 
@@ -876,6 +867,7 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
       let directWsUrl = ''
       // P7: on this device's own LAN hub the main process attaches the host stream in-process (no socket, no key).
       const lanHostStream = transport?.mode === 'lan'
+      if (!lanHostStream && !cloudSecondScreenEnabled) return
       if (!lanHostStream) {
         const httpBase = transport?.httpBase || signalingRef.current?.getHttpBaseUrl() || DEFAULT_LOCAL_HTTP_URL
         const wsBase = httpBase.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:')
@@ -1510,6 +1502,9 @@ export function useSecondScreenController(deps: SecondScreenControllerDeps) {
           }
         }
         if (!token) {
+          if (!cloudSecondScreenEnabled) {
+            throw new Error(deviceEndpointUnavailable)
+          }
           const httpBase = signalingRef.current?.getHttpBaseUrl() || DEFAULT_LOCAL_HTTP_URL
           const route = secondScreenRoute(signalingRef.current?.getUrl())
           const resp = await createSecondScreenSession({ baseUrl: httpBase, signalingToken, accountToken }, sessionBody, route)

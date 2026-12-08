@@ -5,12 +5,13 @@
   "type": "module",
   "scripts": {
     "sync:html": "node scripts/sync-second-screen.mjs",
-    "dev": "npm run sync:html && wrangler dev",
+    "dev": "wrangler dev",
     "predeploy": "npm run sync:html",
     "deploy": "wrangler deploy",
     "pretypecheck": "npm run sync:html",
     "typecheck": "tsc --noEmit",
-    "test:room-routing": "node scripts/test-room-routing.mjs"
+    "test:room-routing": "node scripts/test-room-routing.mjs",
+    "test:receiver-bundle": "node --test scripts/test-receiver-bundle.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261129.1",

@@ -197,7 +197,9 @@ export function translateControlEvents(ev, state, { displayId = 0, swapCtrlCmd =
   return cmds
 }
 
-// ---- second_screen:input allowlist (the receiver page's own input path) ----
+// ---- second_screen:input allowlist ----
+// A second-screen connection is a display only: the hubs and the host drop second_screen:input for every receiver, so
+// nothing on the host calls this allowlist now. It stays as the description of what that message could carry.
 
 const MOUSE_INPUT = new Set(['mouse_move', 'mouse_move_relative', 'mouse_down', 'mouse_up', 'mouse_wheel'])
 const KEYBOARD_INPUT = new Set(['key_event', 'text_input'])

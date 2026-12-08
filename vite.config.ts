@@ -1,3 +1,4 @@
+import { receiverFeaturePlugin } from './scripts/second-screen-receiver-build.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { defineConfig } from 'vite'
@@ -31,7 +32,7 @@ const useCommercialCapsule = resolveUseCommercialCapsule()
 
 export default defineConfig({
   base: './',
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), receiverFeaturePlugin()],
   resolve: {
     alias: {
       '@commercial/account-capsule': useCommercialCapsule

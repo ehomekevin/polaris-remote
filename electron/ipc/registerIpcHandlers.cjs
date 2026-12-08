@@ -350,7 +350,9 @@ function registerIpcHandlers(deps) {
   // 2. Native Media, Capture, Displays & Window Controls
   // ---------------------------------------------------------------------------
   ipcMain.handle(IPC_CHANNELS.START_NATIVE_MEDIA_STREAM, async (_ev, opts) => {
-    const res = await getHostAgent().startNativeMediaStream(opts || {})
+    // Marked as the renderer's here, before anything awaits: if the renderer goes away while the start is still
+    // waiting, stopRendererMediaStreams() cancels it together with the renderer's running streams.
+    const res = await getHostAgent().startNativeMediaStream({ ...(opts || {}), owner: 'renderer' })
     syncPowerSaveBlocker?.()
     return res
   })

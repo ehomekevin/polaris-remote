@@ -1,3 +1,4 @@
+import { cloudSecondScreenEnabled } from '../data/cloudSecondScreen'
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AppSettings,
@@ -2849,7 +2850,8 @@ export const AppProvider: React.FC<{
               : prev
           )
         }
-        ;(secondScreenClientRef.current?.() || client).send({
+        const frameClient = secondScreenClientRef.current?.() || (cloudSecondScreenEnabled ? client : null)
+        frameClient?.send({
           type: 'second_screen:frame',
           token: ss.token,
           packetType: pkt.packetType,
@@ -4505,7 +4507,7 @@ export const AppProvider: React.FC<{
     controllerMsgHandlerRef.current = handleControllerSignalingMsg
 
     // Hub-originated wireless second-screen messages (from the main signaling or this device's own LAN hub).
-    secondScreenHubHandlerRef.current = async (msg, replyClient) => {
+    secondScreenHubHandlerRef.current = async (msg) => {
       if (msg.type === 'second_screen:pair_request') {
         const pairId = String(msg.pairId || '')
         if (!pairId) return
@@ -4678,24 +4680,8 @@ export const AppProvider: React.FC<{
         return
       }
 
-      if (msg.type === 'second_screen:input' && msg.payload && window.easyRemoteNative) {
-        // Before a receiver's display exists there is nothing to drive: never inject into the main display.
-        if (!secondScreenRef.current.displayAttached) return
-        const res = await window.easyRemoteNative.injectInput({
-          ...msg.payload,
-          displayId: msg.virtualDisplayId || secondScreenRef.current.virtualDisplayId || 0,
-        })
-        if (res && res.trusted === false) {
-          setAccessibilityTrusted(false)
-          if (secondScreenRef.current.token) {
-            replyClient.send({
-              type: 'second_screen:toast',
-              token: secondScreenRef.current.token,
-              level: 'warn',
-              message: 'Mac 未开启「辅助功能」权限，触控已被拦截；请在 Mac 系统设置中开启 Electron',
-            })
-          }
-        }
+      if (msg.type === 'second_screen:input') {
+        // The browser second screen is a display only: whatever a hub relays here is dropped, never injected.
         return
       }
     }
@@ -5051,7 +5037,7 @@ export const AppProvider: React.FC<{
       }
 
       if (typeof msg.type === 'string' && msg.type.startsWith('second_screen:')) {
-        await secondScreenHubHandlerRef.current?.(msg, client)
+        if (cloudSecondScreenEnabled) await secondScreenHubHandlerRef.current?.(msg, client)
         return
       }
 

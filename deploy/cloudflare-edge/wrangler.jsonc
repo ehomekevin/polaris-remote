@@ -2,6 +2,10 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "easyremote-edge-relay",
   "main": "src/index.ts",
+  "build": {
+    "command": "npm run sync:html",
+    "watch_dir": ["../../server", "../../scripts", "./scripts"]
+  },
   "compatibility_date": "2026-01-01",
   "observability": {
     "enabled": true,

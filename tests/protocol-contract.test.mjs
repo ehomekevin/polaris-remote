@@ -7,6 +7,7 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
+import { DatabaseSync } from 'node:sqlite'
 import { execFileSync, spawn } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import WebSocket from '../node_modules/ws/index.js'
@@ -467,6 +468,25 @@ async function testModularServerContracts(tempHome) {
     // ICE parity & edition detection
     const healthRes = await (await fetch(`${base}${API_PATHS.HEALTH}`)).json()
     assert.equal(healthRes.ok, true)
+
+    // Inject a storage failure using this server's disposable database.
+    const db = new DatabaseSync(path.join(tempHome, 'polaris.sqlite'))
+    try {
+      db.exec('ALTER TABLE update_manifests RENAME TO update_manifests_unavailable')
+      try {
+        const failed = await fetch(`${base}${API_PATHS.UPDATE_MANIFEST}`, { signal: AbortSignal.timeout(5000) })
+          .catch((error) => ({ transportError: error.cause?.code || error.name }))
+        assert.equal(failed.status, 500, `An unexpected handler exception returns HTTP 500 (${failed.transportError || 'HTTP response'})`)
+        assert.deepEqual(await failed.json(), { ok: false, error: 'Internal server error' })
+        const next = await fetch(`${base}${API_PATHS.HEALTH}`, { signal: AbortSignal.timeout(5000) })
+        assert.equal(next.status, 200, 'The same server still responds after a handler exception')
+        assert.equal((await next.json()).ok, true)
+      } finally {
+        db.exec('ALTER TABLE update_manifests_unavailable RENAME TO update_manifests')
+      }
+    } finally {
+      db.close()
+    }
 
     const iceRes = await (await fetch(`${base}${API_PATHS.ICE_CREDENTIALS}`)).json()
     assert.equal(iceRes.ok, true)
@@ -3597,10 +3617,15 @@ async function testSecondScreenAuthAndTopology(tempHome) {
     const withKey = openHostStream()
     try {
       await new Promise((resolve, reject) => withKey.once('open', resolve).once('error', reject))
+      const received = []
+      withKey.on('message', raw => received.push(JSON.parse(raw.toString())))
+      send(srvRecvOk, { type: WS_TYPES.SECOND_SCREEN_INPUT, token: created.session.token,
+        receiverKey: 'claimed-tv-key', payload: { type: 'key_event', code: 'KeyA', action: 'down' } })
       const frame = Buffer.from([3, 42, 17])
       withKey.send(frame)
       await sleep(100)
       assert.ok(srvRecvOk.messages.some((m) => m.binary && m.buf.equals(frame)), 'authorized host stream delivers the frame')
+      assert.equal([...received, ...srvHost.messages].some(m => m.type === WS_TYPES.SECOND_SCREEN_INPUT), false, 'cloud token viewer cannot send input to either host transport')
       assert.ok(!srvRecv.messages.some((m) => m.binary), 'unjoined receiver cannot see frames')
       send(srvHost, { type: WS_TYPES.SECOND_SCREEN_ERROR, token: created.session.token,
         message: `capture failed ${created.session.token} ${created.session.hostKey}` })
@@ -3797,6 +3822,152 @@ async function startV2HubHarness() {
     server.close()
   }
   return { hub, url, hostKey, trusted, audits, hostMsgs, hostWs, hostState, decide, lastHost, close }
+}
+
+async function testBrowserSecondScreenViewOnly() {
+  const require = createRequire(import.meta.url)
+  const rc = await import('../shared/receiverControl.mjs')
+  const rh = await import('../shared/receiverHandshake.mjs')
+  const INPUT = WS_TYPES.SECOND_SCREEN_INPUT
+  // Mouse, wheel, keyboard, a key combination and text: everything the page used to send.
+  const INPUTS = [
+    { type: 'mouse_move', nx: 0.5, ny: 0.5 },
+    { type: 'mouse_move_relative', dx: 4, dy: 4 },
+    { type: 'mouse_down', button: 'left', nx: 0.5, ny: 0.5, clickCount: 1 },
+    { type: 'mouse_up', button: 'left', nx: 0.5, ny: 0.5 },
+    { type: 'mouse_down', button: 'right', useCurrentPos: true, clickCount: 1 },
+    { type: 'mouse_wheel', dx: 0, dy: 40 },
+    { type: 'key_event', code: 'KeyA', action: 'down', modifiers: [] },
+    { type: 'key_event', code: 'KeyC', action: 'down', modifiers: ['meta'] },
+    { type: 'key_event', code: 'KeyC', action: 'up', modifiers: ['meta'] },
+    { type: 'key_event', code: 'Delete', action: 'down', modifiers: ['ctrl', 'alt'] },
+    { type: 'text_input', text: 'hello' },
+  ]
+  for (const p of INPUTS) assert.ok(rc.sanitizeSecondScreenInput(p, { allowKeyboard: true }), `${p.type} is a real input command`)
+
+  const h = await startV2HubHarness()
+  const opened = []
+  try {
+    const sess = h.hub.createSession({ hostClientId: 'host_1' })
+    const hs = h.hub.attachLocalHostStream(sess.token)
+    const hostIn = []
+    hs.on('message', (raw) => hostIn.push(JSON.parse(raw.toString('utf8'))))
+    // Input may leave the hub on the host stream or, without one, on the host peer socket: count both.
+    const inputs = () => [...hostIn, ...h.hostMsgs].filter((m) => m.type === INPUT)
+
+    const webKey = rh.generateP256Identity()
+    h.trusted.set(webKey.publicKeyHex, { publicKeyHex: webKey.publicKeyHex, alg: 'p256', permission: 'second-screen', runtime: 'web' })
+    const web = await openV2Receiver(h.url, webKey, { runtime: 'web', name: 'iPad' })
+    opened.push(web)
+    const tvKey = rh.generateP256Identity()
+    const tv = await openV2Receiver(h.url, tvKey, { runtime: 'tv', keyProtection: 'keystore', name: 'TV' })
+    opened.push(tv)
+    await sleep(120)
+    const pending = tv.last(WS_TYPES.SECOND_SCREEN_PAIR_PENDING)
+    assert.ok(pending?.pairId, 'first pairing with a self-reported TV type')
+    h.decide(pending.pairId, true, { token: sess.token })
+    await sleep(120)
+    assert.equal(h.trusted.get(tvKey.publicKeyHex).runtime, 'tv')
+    assert.equal(web.last(WS_TYPES.SECOND_SCREEN_JOINED)?.session?.token, sess.token, 'the paired page still joins')
+    assert.equal(tv.last(WS_TYPES.SECOND_SCREEN_JOINED)?.session?.token, sess.token)
+
+    for (const payload of INPUTS) {
+      web.sendSealed({ type: INPUT, token: sess.token, payload })
+      web.ws.send(JSON.stringify({ type: INPUT, token: sess.token, payload })) // outside the sealed channel
+      tv.sendSealed({ type: INPUT, token: sess.token, payload })
+    }
+    // A forged key on the message itself changes nothing: the hub uses the key the socket proved.
+    web.sendSealed({ type: INPUT, token: sess.token, receiverKey: tvKey.publicKeyHex, payload: INPUTS[0] })
+    await sleep(150)
+    assert.equal(inputs().length, 0, 'hub: browser page and an ungranted TV reach the host with nothing')
+    assert.ok(h.audits.some((a) => a.event === 'second-screen-input-refused'))
+
+    // The picture, resize and the rest of the receiver's messages are unaffected.
+    hs.send(Buffer.concat([Buffer.from([3, 3, 0, 0, 0, 1]), Buffer.from('view-only-frame')]), { binary: true })
+    web.sendSealed({ type: WS_TYPES.SECOND_SCREEN_RESIZE, token: sess.token, screen: { cssWidth: 800, cssHeight: 600 } })
+    await sleep(120)
+    assert.ok(web.frames.some((f) => f.toString().endsWith('view-only-frame')), 'the page still gets the picture')
+    assert.ok(h.hostMsgs.some((m) => m.type === WS_TYPES.SECOND_SCREEN_RESIZE && m.screen?.cssWidth === 800))
+
+    // Even a real control grant does not authorize input on the display protocol.
+    h.trusted.get(tvKey.publicKeyHex).controlGrant = { mode: 'control' }
+    for (const payload of INPUTS) {
+      tv.sendSealed({ type: INPUT, token: sess.token, payload })
+      web.sendSealed({ type: INPUT, token: sess.token, receiverKey: tvKey.publicKeyHex, payload })
+    }
+    await sleep(150)
+    assert.equal(inputs().length, 0, 'no input forwarded for a granted TV or a sender naming its key')
+  } finally {
+    for (const r of opened) {
+      try {
+        r.ws.close()
+      } catch {}
+    }
+    h.close()
+  }
+
+  // Host agent (the hub's host stream -> input helper): the last check before native input.
+  const { HostAgent } = require('../electron/hostAgent.cjs')
+  const helper = []
+  const agent = Object.assign(Object.create(HostAgent.prototype), {
+    tvControl: null,
+    receiverControlMod: rc,
+    sendHelperCommand: async (cmd) => { helper.push(cmd); return { ok: true, trusted: true } },
+    securityAudit() {},
+    onMediaPacket() {},
+  })
+  for (const payload of INPUTS) {
+    agent.hostStreamControlMessage('display', JSON.stringify({ type: INPUT, payload, receiverKey: 'tv-granted' }))
+  }
+  assert.equal(helper.length, 0, 'input arriving on the host stream cannot reach the native helper')
+
+  // TV remote (its own sealed channel, authorized by the TV's control grant) still drives the helper.
+  helper.length = 0
+  const tc = {
+    streamId: 'tv1',
+    sid: 'sid1',
+    mode: 'control',
+    rate: { windowStart: Date.now(), count: 0, dropped: 0 },
+    state: rc.createControlInputState(),
+    displayId: 3,
+    swapCtrlCmd: false,
+    queue: Promise.resolve(),
+    fingerprint: 'fp',
+  }
+  agent.tvControl = tc
+  const remoteInput = JSON.stringify({ type: 'tv_remote:input', sid: tc.sid, ev: [{ t: 'm', x: 0.5, y: 0.5 }, { t: 'k', code: 'KeyA', d: 1 }, { t: 'k', code: 'KeyA', d: 0 }] })
+  agent.hostStreamControlMessage('display', remoteInput)
+  await tc.queue
+  assert.equal(helper.length, 0, 'a display stream cannot claim the dedicated TV session')
+  agent.hostStreamControlMessage(tc.streamId, remoteInput)
+  await tc.queue
+  assert.deepEqual(helper.map((c) => c.type), ['mouse_move', 'key_event', 'key_event'], 'TV remote input is unchanged')
+
+  // The page (and the copy the edge serves): no input code, no input controls.
+  const page = fs.readFileSync(path.join(ROOT, 'server/secondScreenClient.html'), 'utf8')
+  const edgePage = fs.readFileSync(path.join(ROOT, 'deploy/cloudflare-edge/src/secondScreenHtml.ts'), 'utf8')
+  for (const [name, text] of [['secondScreenClient.html', page], ['edge secondScreenHtml.ts', edgePage]]) {
+    assert.doesNotMatch(text, /second_screen:input/, name)
+    assert.doesNotMatch(text, /sendInput|rtcInputDc|mouse_down|mouse_up|mouse_move|mouse_wheel|key_event|text_input/, name)
+    assert.doesNotMatch(text, /kbInput|shortcut-btn|vLeftBtn|vRightBtn|dragLockBtn|modeBtn|sensBtn/, name)
+    assert.doesNotMatch(text, /addEventListener\(\\?'(?:mousedown|mousemove|mouseup|keydown|keyup)\\?'/, name)
+  }
+  assert.match(page, /pc\.ondatachannel = \(ev\) => \{\s*try \{ ev\.channel\?\.close\(\); \} catch \{\}/, 'an input channel from an older computer is closed')
+  assert.ok(edgePage.includes(JSON.stringify(page)), 'the edge serves the same page (npm run sync:html)')
+
+  // Remote control keeps its own path: native:injectInput is gated by the session permission only.
+  const ipc = fs.readFileSync(path.join(ROOT, 'electron/ipc/registerIpcHandlers.cjs'), 'utf8')
+  assert.ok(
+    ipc.includes(
+      "ipcMain.handle(IPC_CHANNELS.INJECT_INPUT, async (_ev, cmd) => {\n" +
+        "    if (hostInputPermission !== 'full') return { ok: false, error: 'view-only-session' }\n" +
+        "    if (DISPLAY_RECONFIG_HELPER_COMMANDS.has(String(cmd?.type || ''))) return { ok: false, error: 'not_an_input_command' }\n" +
+        '    return getHostAgent().sendHelperCommand(cmd)\n' +
+        '  })'
+    ),
+    'remote control input IPC is unchanged'
+  )
+  console.log('[PASS] 19g. Display WS and host stream drop input, receiver page has no input controls, dedicated TV remote accepts authorized input')
 }
 
 /** D4b: a paired TV controls this computer's main screen (LAN closure). */
@@ -4163,7 +4334,6 @@ async function testTvControlMode(tempHome) {
   const preload = fs.readFileSync(path.join(ROOT, 'electron/preload.cjs'), 'utf8')
   assert.match(preload, /onTvControlChanged: \(cb\) => subscribe\('native:tvControlChanged', cb\)/)
   const agent = fs.readFileSync(path.join(ROOT, 'electron/hostAgent.cjs'), 'utf8')
-  assert.match(agent, /sanitizeSecondScreenInput\(msg\.payload/, 'the host agent filters second_screen:input again')
   assert.match(agent, /if \(!rec\.controlGrant\) return refuse\('not-allowed'\)/)
   console.log('[PASS] 19f. TV remote (D4b): translator vectors, input allowlist, controlGrant in the trust store, own /tv-remote-ws hub (no pairing, purpose-bound start, host decides, view-only, stop / close / replace / drop), second-screen hub free of control')
 }
@@ -4244,11 +4414,16 @@ async function testSecondScreenReceiverTrustV2() {
     assert.equal(tv.frames.length, 2)
     assert.equal(tv.frames[1].toString().endsWith('jpeg-6'), true, 'the newest pending frame, sealed only when sent')
     assert.equal(tv.raw.some((b) => b.includes(Buffer.from('jpeg-'))), false, 'no plaintext frame on the wire')
-    // Input and RTC travel sealed: input reaches the in-process host stream, RTC the host peer.
+    // The sealed channel carries RTC signaling. Input stays blocked across a TV control grant.
     tv.sendSealed({ type: WS_TYPES.SECOND_SCREEN_INPUT, token: s1.token, payload: { type: 'mouse_move', nx: 0.7, ny: 0.8 } })
     tv.sendSealed({ type: WS_TYPES.SECOND_SCREEN_RTC, token: s1.token, signal: { sdp: { type: 'answer' } } })
     await sleep(80)
-    assert.ok(hostIn.some((m) => m.type === WS_TYPES.SECOND_SCREEN_INPUT && m.payload?.nx === 0.7))
+    assert.equal(hostIn.some((m) => m.type === WS_TYPES.SECOND_SCREEN_INPUT), false, 'no control grant: display only')
+    trusted.get(tvKey.publicKeyHex).controlGrant = { mode: 'control' }
+    tv.sendSealed({ type: WS_TYPES.SECOND_SCREEN_INPUT, token: s1.token, payload: { type: 'mouse_move', nx: 0.7, ny: 0.8 } })
+    await sleep(80)
+    assert.equal(hostIn.some((m) => m.type === WS_TYPES.SECOND_SCREEN_INPUT), false, 'a control grant applies only to the TV remote channel')
+    delete trusted.get(tvKey.publicKeyHex).controlGrant
     assert.ok(hostMsgs.some((m) => m.type === WS_TYPES.SECOND_SCREEN_RTC && m.receiverId && m.signal?.sdp?.type === 'answer'))
     // Host-only types are refused from a receiver even when sealed.
     tv.sendSealed({ type: WS_TYPES.SECOND_SCREEN_TOAST, token: s1.token, message: 'phish' })
@@ -4459,7 +4634,7 @@ async function testSecondScreenBrowserReceiver() {
     if (kind === 'webcrypto') assert.equal(fresh.privateKey.extractable, false)
   }
 
-  // Against the hub: first contact pairs with the code, the pin is stored, frames and input flow sealed; the second
+  // Against the hub: first contact pairs with the code, the pin is stored, frames flow sealed and input is dropped; the second
   // connection goes straight in; a different host key is refused.
   const harness = await startV2HubHarness()
   const sockets = []
@@ -4500,7 +4675,7 @@ async function testSecondScreenBrowserReceiver() {
       sock.send(new Uint8Array([0xac]))
       sock.send(JSON.stringify({ type: WS_TYPES.SECOND_SCREEN_INPUT, token: sess.token, payload: { type: 'mouse_move', nx: 0.3, ny: 0.4 } }))
       await sleep(120)
-      assert.ok(hostIn.some((m) => m.type === WS_TYPES.SECOND_SCREEN_INPUT && m.payload?.nx === 0.3), `${kind}: input sealed to host`)
+      assert.equal(hostIn.some((m) => m.type === WS_TYPES.SECOND_SCREEN_INPUT), false, `${kind}: a browser receiver is a display only`)
       sock.close()
       await sleep(60)
       // Second connection: known key, no code.
@@ -4556,7 +4731,7 @@ async function testSecondScreenBrowserReceiver() {
   }
   const sync = fs.readFileSync(path.join(ROOT, 'deploy/cloudflare-edge/scripts/sync-second-screen.mjs'), 'utf8')
   assert.match(sync, /SECOND_SCREEN_TRUST_JS/)
-  console.log('[PASS] 19c. Browser receiver page: WebCrypto and pure-JS shim match the vectors, pair with the code, pin the host, seal frames and input, fall back on old hubs')
+  console.log('[PASS] 19c. Browser receiver page: WebCrypto and pure-JS shim match the vectors, pair with the code, pin the host, seal frames, send no input, fall back on old hubs')
 }
 
 /** P7 wiring: LocalLanHost as a device endpoint with receiver trust (C6). */
@@ -4705,7 +4880,7 @@ async function testSecondScreenDeviceEndpoint(tempHome) {
     assert.ok(changed.some((c) => c.kind === 'paired' && c.publicKeyHex === tvKey.publicKeyHex))
     assert.ok(lanHost.listSecondScreenReceivers().some((r) => r.publicKeyHex === tvKey.publicKeyHex && r.attached))
 
-    // In-process host stream (what HostAgent attaches): frames sealed to the receiver, input back to the host side.
+    // In-process host stream (what HostAgent attaches): frames sealed to the receiver, input dropped at the hub.
     const hs = lanHost.attachLocalSecondScreenHostStream(sess.token)
     const hostIn = []
     hs.on('message', (raw) => hostIn.push(JSON.parse(raw.toString())))
@@ -4716,7 +4891,11 @@ async function testSecondScreenDeviceEndpoint(tempHome) {
     assert.ok(tv.frames.some((f) => f.toString().endsWith('p7-frame')))
     tv.sendSealed({ type: WS_TYPES.SECOND_SCREEN_INPUT, token: sess.token, payload: { type: 'mouse_move', nx: 0.9, ny: 0.9 } })
     await sleep(80)
-    assert.ok(hostIn.some((m) => m.type === WS_TYPES.SECOND_SCREEN_INPUT && m.payload?.nx === 0.9))
+    assert.equal(hostIn.some((m) => m.type === WS_TYPES.SECOND_SCREEN_INPUT), false, 'a paired TV without a control grant is a display only')
+    assert.ok(pt.setReceiverControlGrant(tvKey.publicKeyHex, { mode: 'control' }, { baseDir }))
+    tv.sendSealed({ type: WS_TYPES.SECOND_SCREEN_INPUT, token: sess.token, payload: { type: 'mouse_move', nx: 0.9, ny: 0.9 } })
+    await sleep(80)
+    assert.equal(hostIn.some((m) => m.type === WS_TYPES.SECOND_SCREEN_INPUT), false, 'a control grant applies only to the TV remote channel')
 
     // Revocation (HostAgent: revokeTrustedPeer + kick): closed at once, the next attempt pairs again.
     pt.revokeTrustedPeer(tvKey.publicKeyHex, { baseDir })
@@ -6920,6 +7099,7 @@ async function main() {
     await testSecondScreenDeviceEndpoint(tempHome)
     await testTvSearchAndInvite()
     await testTvControlMode(tempHome)
+    await testBrowserSecondScreenViewOnly()
     await testCredentialsOutOfUrl(tempHome)
     await testHubBehaviorParity(tempHome)
     await testLanSelfPeerOverIpc(tempHome)

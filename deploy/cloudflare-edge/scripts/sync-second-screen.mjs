@@ -1,3 +1,4 @@
+import { configureReceiverHtml } from '../../../scripts/second-screen-receiver-build.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -6,7 +7,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const srcHtmlPath = path.resolve(__dirname, '../../../server/secondScreenClient.html')
 const outTsPath = path.resolve(__dirname, '../src/secondScreenHtml.ts')
 
-const html = fs.readFileSync(srcHtmlPath, 'utf8')
+const html = configureReceiverHtml(fs.readFileSync(srcHtmlPath, 'utf8'), process.env.VITE_CLOUD_SECOND_SCREEN)
 // P7: the page loads its trust script and the pure-JS crypto shim from the same origin.
 const trustJs = fs.readFileSync(path.resolve(__dirname, '../../../server/secondScreenTrust.js'), 'utf8')
 const softCryptoJs = fs.readFileSync(path.resolve(__dirname, '../../../server/secondScreenSubtleFallback.js'), 'utf8')

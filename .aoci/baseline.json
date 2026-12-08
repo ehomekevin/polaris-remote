@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-12-05T09:41:22Z",
-  "updated_at": "2026-12-06T09:26:14Z",
+  "updated_at": "2026-12-08T09:46:54Z",
   "files": {
     ".gitattributes": {
       "role": "index",
@@ -11,9 +11,9 @@
     },
     ".github/CONTRIBUTING.md": {
       "role": "index",
-      "sha256": "95c3efad30f8db6dffe7d5b22e57e87b2ff28dfc29231263202a2792b1beecf0",
-      "size": 1291,
-      "normalized_sha256": "95c3efad30f8db6dffe7d5b22e57e87b2ff28dfc29231263202a2792b1beecf0"
+      "sha256": "c40d21bbba770183e4ec734608894a5f87b62bf52316778bf4a5a0283cb980f1",
+      "size": 1468,
+      "normalized_sha256": "c40d21bbba770183e4ec734608894a5f87b62bf52316778bf4a5a0283cb980f1"
     },
     ".github/ISSUE_TEMPLATE/bug_report.yml": {
       "role": "index",
@@ -35,9 +35,9 @@
     },
     ".github/PULL_REQUEST_TEMPLATE.md": {
       "role": "index",
-      "sha256": "4170ee8ec82b848aada20ca6a95fdf6d2a639896815cf87aac5fbbcd438378f1",
-      "size": 640,
-      "normalized_sha256": "4170ee8ec82b848aada20ca6a95fdf6d2a639896815cf87aac5fbbcd438378f1"
+      "sha256": "51bf9d634e132b5549590c56748c4a89a7146b122a7b3dd322b3c42e937a7add",
+      "size": 2798,
+      "normalized_sha256": "51bf9d634e132b5549590c56748c4a89a7146b122a7b3dd322b3c42e937a7add"
     },
     ".github/workflows/ci.yml": {
       "role": "index",
@@ -53,15 +53,15 @@
     },
     ".mcp.json": {
       "role": "index",
-      "sha256": "15a14363a483416729b3b25db9c4abbdbba0ca9b1209d3002db3a01f635aa27e",
-      "size": 201,
-      "normalized_sha256": "15a14363a483416729b3b25db9c4abbdbba0ca9b1209d3002db3a01f635aa27e"
+      "sha256": "764a8de1e301d803f24793e01961232bbef7221eb74dab54578484e9b5c4b38c",
+      "size": 109,
+      "normalized_sha256": "764a8de1e301d803f24793e01961232bbef7221eb74dab54578484e9b5c4b38c"
     },
     "AGENTS.md": {
       "role": "index",
-      "sha256": "8dfc9de92509cb22289cefa4ad652c5df2d079221b407b6a67572d5ef75007e8",
-      "size": 14078,
-      "normalized_sha256": "8dfc9de92509cb22289cefa4ad652c5df2d079221b407b6a67572d5ef75007e8"
+      "sha256": "8d23ad255d8280e003c96306b4f550351396a8d0ec35df44e7da873e455852fd",
+      "size": 26831,
+      "normalized_sha256": "8d23ad255d8280e003c96306b4f550351396a8d0ec35df44e7da873e455852fd"
     },
     "LICENSE": {
       "role": "index",
@@ -71,21 +71,21 @@
     },
     "README.en.md": {
       "role": "index",
-      "sha256": "28eb3b860f3c63efe693c18b8b463b27e56dd8691d32127fd30e95cf75f0d03c",
-      "size": 13852,
-      "normalized_sha256": "28eb3b860f3c63efe693c18b8b463b27e56dd8691d32127fd30e95cf75f0d03c"
+      "sha256": "6670fd274e7ede056b03e01de3247c82ac588ec5a9f68b9c3bf86dbae8850060",
+      "size": 13860,
+      "normalized_sha256": "6670fd274e7ede056b03e01de3247c82ac588ec5a9f68b9c3bf86dbae8850060"
     },
     "README.md": {
       "role": "index",
-      "sha256": "97936013033ded7df2e8cb82a7d70d87a74d90c4c5d673c00e86a90f8fd31634",
-      "size": 14573,
-      "normalized_sha256": "97936013033ded7df2e8cb82a7d70d87a74d90c4c5d673c00e86a90f8fd31634"
+      "sha256": "07bdfe3ab2312198e7bf4958cc4a2969c4c0b17f0dc72747ebc2182830ef4060",
+      "size": 14588,
+      "normalized_sha256": "07bdfe3ab2312198e7bf4958cc4a2969c4c0b17f0dc72747ebc2182830ef4060"
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "dacb7a96a70c1b7b17ffe7d60d3bbfd4d698493343224ede6cfb3b9ad19b29a0",
-      "size": 94276,
-      "normalized_sha256": "dacb7a96a70c1b7b17ffe7d60d3bbfd4d698493343224ede6cfb3b9ad19b29a0"
+      "sha256": "1e33cd2fe19f11a349cba45d6fb05dfde851058e65a0a4185a28bbcaaffe3d68",
+      "size": 139137,
+      "normalized_sha256": "1e33cd2fe19f11a349cba45d6fb05dfde851058e65a0a4185a28bbcaaffe3d68"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -191,9 +191,15 @@
     },
     "deploy/cloudflare-edge/scripts/sync-second-screen.mjs": {
       "role": "index",
-      "sha256": "af1ee60edc6ba6aa2491f427743d53a968ae8f5d1945f46bca3e2b65d8b793ca",
-      "size": 777,
-      "normalized_sha256": "af1ee60edc6ba6aa2491f427743d53a968ae8f5d1945f46bca3e2b65d8b793ca"
+      "sha256": "94f6776f27380056ea7228db7a3b4a23d112b163cdbebea8316dd4f6ade9fa6c",
+      "size": 1530,
+      "normalized_sha256": "94f6776f27380056ea7228db7a3b4a23d112b163cdbebea8316dd4f6ade9fa6c"
+    },
+    "deploy/cloudflare-edge/scripts/test-receiver-bundle.mjs": {
+      "role": "index",
+      "sha256": "58071e6171f0185d0bec5d7ca9fb5ad729234fb0847cba1a057d2569e3912fea",
+      "size": 2288,
+      "normalized_sha256": "58071e6171f0185d0bec5d7ca9fb5ad729234fb0847cba1a057d2569e3912fea"
     },
     "deploy/cloudflare-edge/src/index.ts": {
       "role": "index",
@@ -215,9 +221,9 @@
     },
     "deploy/cloudflare-edge/wrangler.jsonc": {
       "role": "index",
-      "sha256": "2e3ae1e1bc5740388edb95bbf7d48d971148d8f8d7b79fe91b3ed1424a902efc",
-      "size": 498,
-      "normalized_sha256": "2e3ae1e1bc5740388edb95bbf7d48d971148d8f8d7b79fe91b3ed1424a902efc"
+      "sha256": "cb2ab8cd6e64683645bb91b75796170e21de174f2bc150d98dc1ea8c7960169f",
+      "size": 616,
+      "normalized_sha256": "cb2ab8cd6e64683645bb91b75796170e21de174f2bc150d98dc1ea8c7960169f"
     },
     "deploy/launchd/com.easyremote.agent.plist": {
       "role": "index",
@@ -249,6 +255,12 @@
       "size": 7304,
       "normalized_sha256": "a977ed965348f9362d3f7af279c5291bfecf40067ca012990ab450e1fefefa7f"
     },
+    "docs/ROLES.md": {
+      "role": "index",
+      "sha256": "ec3fef5c16fe2cef439c46e4cfd1d12bf70914e26062ede6d71aae85e037487a",
+      "size": 12791,
+      "normalized_sha256": "ec3fef5c16fe2cef439c46e4cfd1d12bf70914e26062ede6d71aae85e037487a"
+    },
     "docs/architecture/mobile.md": {
       "role": "index",
       "sha256": "25b162a93a4bd9bb3392f116099c69431504451dbe6742ae8c748823639496a3",
@@ -260,6 +272,12 @@
       "sha256": "cc328adbb3e0505e9158a416425e18d356f0e660fb1e16f729b624d91a7904b1",
       "size": 27618,
       "normalized_sha256": "cc328adbb3e0505e9158a416425e18d356f0e660fb1e16f729b624d91a7904b1"
+    },
+    "docs/mockups/second-screen-redesign.html": {
+      "role": "index",
+      "sha256": "a1217926d5bb0984cded91b7f2168329949bc8b20f0d9547534b4881aea3afb1",
+      "size": 31095,
+      "normalized_sha256": "a1217926d5bb0984cded91b7f2168329949bc8b20f0d9547534b4881aea3afb1"
     },
     "docs/rea-evidence-report.md": {
       "role": "index",
@@ -278,6 +296,24 @@
       "sha256": "ba03f580300f3137a60c611a0e3aed3c30968f51b5189604e552af619821107d",
       "size": 3010,
       "normalized_sha256": "ba03f580300f3137a60c611a0e3aed3c30968f51b5189604e552af619821107d"
+    },
+    "electron-builder.win.yml": {
+      "role": "index",
+      "sha256": "c1986081be538d2b4978f9bbdc6da87cd9910c96917c03f334a5268ec160c121",
+      "size": 1380,
+      "normalized_sha256": "c1986081be538d2b4978f9bbdc6da87cd9910c96917c03f334a5268ec160c121"
+    },
+    "electron/displayReconfigGate.cjs": {
+      "role": "index",
+      "sha256": "b5a1e1f232e7f6d531e2a79005ed28866bf3c238c2a9f1e5b0f7ed61e07fbe40",
+      "size": 6305,
+      "normalized_sha256": "b5a1e1f232e7f6d531e2a79005ed28866bf3c238c2a9f1e5b0f7ed61e07fbe40"
+    },
+    "electron/exitCleanup.cjs": {
+      "role": "index",
+      "sha256": "9c8c33decc27f37e5e1afd1de9e877f966fc93150b2903d4b9981c88cd51a4d8",
+      "size": 2547,
+      "normalized_sha256": "9c8c33decc27f37e5e1afd1de9e877f966fc93150b2903d4b9981c88cd51a4d8"
     },
     "electron/hostAgent.cjs": {
       "role": "index",
@@ -321,11 +357,161 @@
       "size": 1647,
       "normalized_sha256": "438fe6818c5e4e30735d9cf6d9f1a9a06758945e0d9489a613b1baabf302812c"
     },
+    "ios-native/.gitignore": {
+      "role": "index",
+      "sha256": "99174ab5fea1f4776e0a3b66416d65047ff151711857b06ac7eacd86e16271d8",
+      "size": 44,
+      "normalized_sha256": "99174ab5fea1f4776e0a3b66416d65047ff151711857b06ac7eacd86e16271d8"
+    },
+    "ios-native/App/Polaris/KeyStore.swift": {
+      "role": "index",
+      "sha256": "2c18aa5d3b2284a7de9467b1ea5f2812c83b8ec7931ff791ac4c99afcf90778f",
+      "size": 2149,
+      "normalized_sha256": "2c18aa5d3b2284a7de9467b1ea5f2812c83b8ec7931ff791ac4c99afcf90778f"
+    },
+    "ios-native/App/Polaris/PairScannerView.swift": {
+      "role": "index",
+      "sha256": "7de42df54ea2b505b6f48e265550e17515789edbbda3aa53e07738e83057b048",
+      "size": 2823,
+      "normalized_sha256": "7de42df54ea2b505b6f48e265550e17515789edbbda3aa53e07738e83057b048"
+    },
+    "ios-native/App/Polaris/RemoteSurfaceView.swift": {
+      "role": "index",
+      "sha256": "ac73e578015a4f955283c64799fa3a8c40907b74d716f80a19ef2f121e2464a4",
+      "size": 7887,
+      "normalized_sha256": "ac73e578015a4f955283c64799fa3a8c40907b74d716f80a19ef2f121e2464a4"
+    },
+    "ios-native/App/Polaris/WebRTCTransport.swift": {
+      "role": "index",
+      "sha256": "2542ab82de0952d44559f06e70a5cf6156a972cc73fed1d33b9fbfda6f995c28",
+      "size": 6297,
+      "normalized_sha256": "2542ab82de0952d44559f06e70a5cf6156a972cc73fed1d33b9fbfda6f995c28"
+    },
+    "ios-native/App/README.md": {
+      "role": "index",
+      "sha256": "2594271c50ca9e167c2c0736f2c256c17b353230bd847cb4501f568c4c27b970",
+      "size": 1049,
+      "normalized_sha256": "2594271c50ca9e167c2c0736f2c256c17b353230bd847cb4501f568c4c27b970"
+    },
+    "ios-native/App/project.yml": {
+      "role": "index",
+      "sha256": "29d3bd7ade7fec1c19d6cfb05b68fe925460c5347835df272305f0d359b43517",
+      "size": 1624,
+      "normalized_sha256": "29d3bd7ade7fec1c19d6cfb05b68fe925460c5347835df272305f0d359b43517"
+    },
+    "ios-native/Package.swift": {
+      "role": "index",
+      "sha256": "87c13ebefec380a0953633a0701ed52484b850bdc50b915e32e077908e8c5635",
+      "size": 872,
+      "normalized_sha256": "87c13ebefec380a0953633a0701ed52484b850bdc50b915e32e077908e8c5635"
+    },
+    "ios-native/Sources/PolarisCore/Bytes.swift": {
+      "role": "index",
+      "sha256": "f914a1bd25a3620701d094e4575da5628d38841ab7a4bf5d1f269a9191d15b57",
+      "size": 2772,
+      "normalized_sha256": "f914a1bd25a3620701d094e4575da5628d38841ab7a4bf5d1f269a9191d15b57"
+    },
+    "ios-native/Sources/PolarisCore/CanonicalJSON.swift": {
+      "role": "index",
+      "sha256": "b0f809d1aba7756362bb9b7590fc2b82488cac14923d4b808f4ae2eecdd8c62f",
+      "size": 5535,
+      "normalized_sha256": "b0f809d1aba7756362bb9b7590fc2b82488cac14923d4b808f4ae2eecdd8c62f"
+    },
+    "ios-native/Sources/PolarisCore/DeviceIdentity.swift": {
+      "role": "index",
+      "sha256": "fb992b57269baf21c742179ee0fd32d52a24513a45f125c65f9dc247eb26cefb",
+      "size": 3949,
+      "normalized_sha256": "fb992b57269baf21c742179ee0fd32d52a24513a45f125c65f9dc247eb26cefb"
+    },
+    "ios-native/Sources/PolarisCore/Fingerprints.swift": {
+      "role": "index",
+      "sha256": "435de92cb0c389b44f18524117d4f4e8819c8de2184ece494da6819b90ecbf5b",
+      "size": 2746,
+      "normalized_sha256": "435de92cb0c389b44f18524117d4f4e8819c8de2184ece494da6819b90ecbf5b"
+    },
+    "ios-native/Sources/PolarisCore/FrameRenderer.swift": {
+      "role": "index",
+      "sha256": "845efbd8defba706ffe06621a762d60972569ad6fa302c42988f386281e0249b",
+      "size": 2812,
+      "normalized_sha256": "845efbd8defba706ffe06621a762d60972569ad6fa302c42988f386281e0249b"
+    },
+    "ios-native/Sources/PolarisCore/InputMessages.swift": {
+      "role": "index",
+      "sha256": "dbfda276a58933169dcb2b8304b3b5a4c8edabf1206aca4962423cf2f07ecb48",
+      "size": 6136,
+      "normalized_sha256": "dbfda276a58933169dcb2b8304b3b5a4c8edabf1206aca4962423cf2f07ecb48"
+    },
+    "ios-native/Sources/PolarisCore/MediaReassembler.swift": {
+      "role": "index",
+      "sha256": "1c54080b3a82b3b28b0828b906f77f161410b7397201fb4185068bc59e7c65ad",
+      "size": 7170,
+      "normalized_sha256": "1c54080b3a82b3b28b0828b906f77f161410b7397201fb4185068bc59e7c65ad"
+    },
+    "ios-native/Sources/PolarisCore/MobileDisplaySpec.swift": {
+      "role": "index",
+      "sha256": "07fce3b403003cbb26d48b9bd9a1db01673c2623e20af663e2227f0df4319df6",
+      "size": 4639,
+      "normalized_sha256": "07fce3b403003cbb26d48b9bd9a1db01673c2623e20af663e2227f0df4319df6"
+    },
+    "ios-native/Sources/PolarisCore/PeerAuth.swift": {
+      "role": "index",
+      "sha256": "512bb357cc4a3ff42ad9d40fec6fbf396e2a698e988030b8552fa035380eb272",
+      "size": 7719,
+      "normalized_sha256": "512bb357cc4a3ff42ad9d40fec6fbf396e2a698e988030b8552fa035380eb272"
+    },
+    "ios-native/Sources/PolarisCore/RemoteSession.swift": {
+      "role": "index",
+      "sha256": "53123bd1eb85d5c96b6f5ef693e87bb67a994aaef25ddd14522f06a4a9b468e4",
+      "size": 21883,
+      "normalized_sha256": "53123bd1eb85d5c96b6f5ef693e87bb67a994aaef25ddd14522f06a4a9b468e4"
+    },
+    "ios-native/Sources/PolarisCore/SessionBinding.swift": {
+      "role": "index",
+      "sha256": "7ff1f16f4fd1baf3563fba7c64e7d5d74a03178ef29c60191e96c03058d27250",
+      "size": 11310,
+      "normalized_sha256": "7ff1f16f4fd1baf3563fba7c64e7d5d74a03178ef29c60191e96c03058d27250"
+    },
+    "ios-native/Sources/PolarisCore/SignalSeal.swift": {
+      "role": "index",
+      "sha256": "809704e8a036dfbd247955537a05966d2629acf97b0c612bcca643c04232a3d3",
+      "size": 3287,
+      "normalized_sha256": "809704e8a036dfbd247955537a05966d2629acf97b0c612bcca643c04232a3d3"
+    },
+    "ios-native/Sources/PolarisCore/TrackpadModel.swift": {
+      "role": "index",
+      "sha256": "3fe17ae5278126729174b319b8e2b44f07955e117b4d546953272c812256e71a",
+      "size": 19149,
+      "normalized_sha256": "3fe17ae5278126729174b319b8e2b44f07955e117b4d546953272c812256e71a"
+    },
+    "ios-native/Sources/PolarisCore/TunnelCrypto.swift": {
+      "role": "index",
+      "sha256": "8a5bae528099e7b625dda4b22429d004e84abc622505996e931940788643cca8",
+      "size": 5878,
+      "normalized_sha256": "8a5bae528099e7b625dda4b22429d004e84abc622505996e931940788643cca8"
+    },
+    "ios-native/Sources/PolarisCore/VideoDecoder.swift": {
+      "role": "index",
+      "sha256": "f6b1f2c245d43fc7e3933785b960a023671524e8592a4e71eafef40ee2ea045b",
+      "size": 8854,
+      "normalized_sha256": "f6b1f2c245d43fc7e3933785b960a023671524e8592a4e71eafef40ee2ea045b"
+    },
+    "ios-native/Sources/polaris-selftest/VideoRoundTrip.swift": {
+      "role": "index",
+      "sha256": "749bb4f24a817902700df9e14a5a617d7f56e02eb836591078d9312371608f64",
+      "size": 5677,
+      "normalized_sha256": "749bb4f24a817902700df9e14a5a617d7f56e02eb836591078d9312371608f64"
+    },
     "mobile/README.md": {
       "role": "index",
       "sha256": "1af2bd717fb0ec8df7bcf0bbfa5c0a5cd2313a1ff22a99face70d7e44c6df986",
       "size": 1274,
       "normalized_sha256": "1af2bd717fb0ec8df7bcf0bbfa5c0a5cd2313a1ff22a99face70d7e44c6df986"
+    },
+    "native/easyremote-terminal-host/Cargo.lock": {
+      "role": "observe",
+      "sha256": "2856dce46acbf486ef42eae708831d4a6cd4af34a3ba6ba6540288573e4833ee",
+      "size": 18425,
+      "normalized_sha256": "2856dce46acbf486ef42eae708831d4a6cd4af34a3ba6ba6540288573e4833ee"
     },
     "native/easyremote-terminal-host/Cargo.toml": {
       "role": "index",
@@ -359,15 +545,21 @@
     },
     "native/macos/EasyRemoteMediaEngine.swift": {
       "role": "index",
-      "sha256": "5266ea7b32c1fae2cd9a3e6c2fc925203eba652a5a8489bdfe65b644a85795c6",
-      "size": 51634,
-      "normalized_sha256": "5266ea7b32c1fae2cd9a3e6c2fc925203eba652a5a8489bdfe65b644a85795c6"
+      "sha256": "912946f314789d610842097ca38858fb5cfdb3bb3fe462eaacbf1d5c66d0954d",
+      "size": 52807,
+      "normalized_sha256": "912946f314789d610842097ca38858fb5cfdb3bb3fe462eaacbf1d5c66d0954d"
     },
     "native/macos/easyremote_input_addon.mm": {
       "role": "index",
       "sha256": "073acce6fb8589babdfa4bbed282c3348bfa71e995fdd9797fb0cad28654c004",
       "size": 65921,
       "normalized_sha256": "073acce6fb8589babdfa4bbed282c3348bfa71e995fdd9797fb0cad28654c004"
+    },
+    "native/macos/virtual_display_slots.h": {
+      "role": "index",
+      "sha256": "aa46aa1093772c8cfabf5e2dd04a5e6fcaa9bbe0006d5308e6cae1684c92f729",
+      "size": 14153,
+      "normalized_sha256": "aa46aa1093772c8cfabf5e2dd04a5e6fcaa9bbe0006d5308e6cae1684c92f729"
     },
     "native/windows/CMakeLists.txt": {
       "role": "index",
@@ -383,9 +575,9 @@
     },
     "native/windows/EasyRemoteWinHelper.ps1": {
       "role": "index",
-      "sha256": "5ac335a7177fd1eb7d6cd429205f180fc145319c6210e047e0f1e2c5d15b030d",
-      "size": 11287,
-      "normalized_sha256": "5ac335a7177fd1eb7d6cd429205f180fc145319c6210e047e0f1e2c5d15b030d"
+      "sha256": "9ffb9e7ede4b39f5bff467704d0f9a69c837de63467c750c4893544bf9c875d4",
+      "size": 26021,
+      "normalized_sha256": "9ffb9e7ede4b39f5bff467704d0f9a69c837de63467c750c4893544bf9c875d4"
     },
     "native/windows/EasyRemoteWinInput.cpp": {
       "role": "index",
@@ -395,9 +587,9 @@
     },
     "package-lock.json": {
       "role": "observe",
-      "sha256": "8b80ab560d60394f880d64a749e5571e8d2d1351fd23feb47a9fd4eb05e9b8cb",
-      "size": 141152,
-      "normalized_sha256": "8b80ab560d60394f880d64a749e5571e8d2d1351fd23feb47a9fd4eb05e9b8cb"
+      "sha256": "f606f20b14de8abc7ba16718f34cf9570084da018a033827114de5351e1f81ad",
+      "size": 240756,
+      "normalized_sha256": "f606f20b14de8abc7ba16718f34cf9570084da018a033827114de5351e1f81ad"
     },
     "package.json": {
       "role": "index",
@@ -407,9 +599,9 @@
     },
     "plugins/polaris-android-adb/driver.mjs": {
       "role": "index",
-      "sha256": "7b7c9f1875204693a4c01cf7a524ca05634700841acc9b3417d518d2b990a1fc",
-      "size": 9210,
-      "normalized_sha256": "7b7c9f1875204693a4c01cf7a524ca05634700841acc9b3417d518d2b990a1fc"
+      "sha256": "a7792b095829b6a3d063fa8209d4e8363ba389e6b6ce8d36cdf6365c1f00cfaf",
+      "size": 9447,
+      "normalized_sha256": "a7792b095829b6a3d063fa8209d4e8363ba389e6b6ce8d36cdf6365c1f00cfaf"
     },
     "plugins/polaris-android-adb/polaris-plugin.json": {
       "role": "index",
@@ -419,9 +611,9 @@
     },
     "plugins/polaris-app-remote/driver.mjs": {
       "role": "index",
-      "sha256": "c812c5c52fbf5d5d7dafc504be9ec531547c62d17ac2ca4fe06c84e906954232",
-      "size": 26864,
-      "normalized_sha256": "c812c5c52fbf5d5d7dafc504be9ec531547c62d17ac2ca4fe06c84e906954232"
+      "sha256": "f2f06f4c8f2c92c59e0ad42c04fb37a68c60f328bbca7c6ed30cae2929954ada",
+      "size": 27101,
+      "normalized_sha256": "f2f06f4c8f2c92c59e0ad42c04fb37a68c60f328bbca7c6ed30cae2929954ada"
     },
     "plugins/polaris-app-remote/polaris-plugin.json": {
       "role": "index",
@@ -437,9 +629,9 @@
     },
     "plugins/polaris-ssh-machine/driver.mjs": {
       "role": "index",
-      "sha256": "d5d757237823a8e3920bbc57123c1224ee86777262e898777ddac2a38a00b4ea",
-      "size": 6581,
-      "normalized_sha256": "d5d757237823a8e3920bbc57123c1224ee86777262e898777ddac2a38a00b4ea"
+      "sha256": "2e2c8df772c924dfcead0135a53a158479aee1330509147f25bb5f8af5d4b950",
+      "size": 7192,
+      "normalized_sha256": "2e2c8df772c924dfcead0135a53a158479aee1330509147f25bb5f8af5d4b950"
     },
     "plugins/polaris-ssh-machine/polaris-plugin.json": {
       "role": "index",
@@ -449,9 +641,9 @@
     },
     "plugins/polaris-vnc-rdp/driver.mjs": {
       "role": "index",
-      "sha256": "463457d9cd7291c1f962e9747ad0874034c24998182fd92bac9c99be3cefa990",
-      "size": 16009,
-      "normalized_sha256": "463457d9cd7291c1f962e9747ad0874034c24998182fd92bac9c99be3cefa990"
+      "sha256": "2038669352f114c16690a413758a8978d7112fa8ccbb2011b9c1e3edd9fe2afa",
+      "size": 16246,
+      "normalized_sha256": "2038669352f114c16690a413758a8978d7112fa8ccbb2011b9c1e3edd9fe2afa"
     },
     "plugins/polaris-vnc-rdp/polaris-plugin.json": {
       "role": "index",
@@ -553,9 +745,9 @@
     },
     "runtime/subsystems/lanScanner.mjs": {
       "role": "index",
-      "sha256": "e0a61d85117884894ef1289d59d47d618c07a45cfc40544268833d7fe9b0752c",
-      "size": 20384,
-      "normalized_sha256": "e0a61d85117884894ef1289d59d47d618c07a45cfc40544268833d7fe9b0752c"
+      "sha256": "8e3061f1c0b0b1696c24f329eb18b8fd2d0c22b99e2456ccff36e3f754183967",
+      "size": 21076,
+      "normalized_sha256": "8e3061f1c0b0b1696c24f329eb18b8fd2d0c22b99e2456ccff36e3f754183967"
     },
     "runtime/subsystems/localLanHost.mjs": {
       "role": "index",
@@ -583,9 +775,9 @@
     },
     "runtime/subsystems/portScanner.mjs": {
       "role": "index",
-      "sha256": "7c038000a63ad1662063bfc25f27fe9dcebc6159b21839794da95e5fa4df6387",
-      "size": 16201,
-      "normalized_sha256": "7c038000a63ad1662063bfc25f27fe9dcebc6159b21839794da95e5fa4df6387"
+      "sha256": "8127ff8ca585e394823dc8f132f299ec8f0a5c4ceb2e7c95c3bccf13e83e4f8c",
+      "size": 16164,
+      "normalized_sha256": "8127ff8ca585e394823dc8f132f299ec8f0a5c4ceb2e7c95c3bccf13e83e4f8c"
     },
     "runtime/subsystems/proxyManager.mjs": {
       "role": "index",
@@ -595,9 +787,9 @@
     },
     "runtime/subsystems/pty_bridge.py": {
       "role": "index",
-      "sha256": "6b896c75d2ce597c5bc22114b31b3f17c80c7cbde01b425a152a74d4302d0b01",
-      "size": 6989,
-      "normalized_sha256": "6b896c75d2ce597c5bc22114b31b3f17c80c7cbde01b425a152a74d4302d0b01"
+      "sha256": "bc7a05b75265a834d63dd17679739c7e89922d0643be90c32c9422f4b327828c",
+      "size": 7525,
+      "normalized_sha256": "bc7a05b75265a834d63dd17679739c7e89922d0643be90c32c9422f4b327828c"
     },
     "runtime/subsystems/rustPtyClient.mjs": {
       "role": "index",
@@ -629,6 +821,12 @@
       "size": 1991,
       "normalized_sha256": "62a07e4ad00f157996c69e6771cccad0b473a3b5f490b0b507e111c18ec36e6b"
     },
+    "runtime/subsystems/tvDiscovery.mjs": {
+      "role": "index",
+      "sha256": "ecf1d327b3d37d2b45d8f4b5a6464ae258559f1bcab0a76df47cca2d38cb39de",
+      "size": 6857,
+      "normalized_sha256": "ecf1d327b3d37d2b45d8f4b5a6464ae258559f1bcab0a76df47cca2d38cb39de"
+    },
     "runtime/subsystems/wolSender.mjs": {
       "role": "index",
       "sha256": "a85c0324ba00ab3d498238b957f28baeb2cd9818822922a0ddff83a8d0f4920e",
@@ -653,6 +851,12 @@
       "size": 2186,
       "normalized_sha256": "3ffb58465a394cafb7e11c23fc16cc3c3dc34b00f9060ea888e7215cd9a05a64"
     },
+    "scripts/build-second-screen-shim.mjs": {
+      "role": "index",
+      "sha256": "799be77bc8cd109b08e4e2720ee63b0f4e64aeb0d5de2810b350d0541915c64d",
+      "size": 3026,
+      "normalized_sha256": "799be77bc8cd109b08e4e2720ee63b0f4e64aeb0d5de2810b350d0541915c64d"
+    },
     "scripts/build-windows-native.mjs": {
       "role": "index",
       "sha256": "8824eec894d95a46a92ed1da5edf17445a3e91a15746f0f2c730ebc9c426d774",
@@ -671,6 +875,12 @@
       "size": 510,
       "normalized_sha256": "599fc23e7c84738aaee58080755b64a9ee79611fa501959c2cbeb2421de18399"
     },
+    "scripts/gen-e2e-vectors.mjs": {
+      "role": "index",
+      "sha256": "b2bc9eb1e976050fc707f4dd3d8fba609767a268a33a8ff0d374e3952e768483",
+      "size": 13961,
+      "normalized_sha256": "b2bc9eb1e976050fc707f4dd3d8fba609767a268a33a8ff0d374e3952e768483"
+    },
     "scripts/install-launchd.sh": {
       "role": "index",
       "sha256": "e30e6632ff3a44e1d9f3f3b9aff0593410b17e6244ae60c5838229df22dd155d",
@@ -683,6 +893,18 @@
       "size": 4662,
       "normalized_sha256": "bb142a46dd07ebd72893f4044b933b067f72d897425ff6fbeb4fa78816417b2b"
     },
+    "scripts/make-win-icon.mjs": {
+      "role": "index",
+      "sha256": "2035542887b5d5d930d35b6c1b87065de407c639e5d4716ab49235612bfe74d0",
+      "size": 1914,
+      "normalized_sha256": "2035542887b5d5d930d35b6c1b87065de407c639e5d4716ab49235612bfe74d0"
+    },
+    "scripts/make-win-test-cert.sh": {
+      "role": "index",
+      "sha256": "5361ff65cea74568e76772bb3e7c65b32c41135638bedcf15fb7be036341308d",
+      "size": 2074,
+      "normalized_sha256": "5361ff65cea74568e76772bb3e7c65b32c41135638bedcf15fb7be036341308d"
+    },
     "scripts/pack-mac-app.sh": {
       "role": "index",
       "sha256": "3a39668ac336c60ae5b8d007de47dc1ab5ec957a0f05c7da91f8f8c03da005c7",
@@ -694,6 +916,12 @@
       "sha256": "093d6bf88a30ae0162b75bdcf0baf9cfbaeb5531b34aea88d58959e70d109e17",
       "size": 10434,
       "normalized_sha256": "093d6bf88a30ae0162b75bdcf0baf9cfbaeb5531b34aea88d58959e70d109e17"
+    },
+    "scripts/second-screen-receiver-build.mjs": {
+      "role": "index",
+      "sha256": "a0eb76f7b2abd368c6fb6c8dcf3f9f5ae2485b2ab2ea074df9c611dce0ff4b40",
+      "size": 1556,
+      "normalized_sha256": "a0eb76f7b2abd368c6fb6c8dcf3f9f5ae2485b2ab2ea074df9c611dce0ff4b40"
     },
     "scripts/ship-release.mjs": {
       "role": "index",
@@ -709,9 +937,27 @@
     },
     "scripts/sync-public-repo.mjs": {
       "role": "index",
-      "sha256": "7cb7463970d4d799d5cf0bf68251bf745d32c8b53946c38ed3988aa094339610",
-      "size": 11543,
-      "normalized_sha256": "7cb7463970d4d799d5cf0bf68251bf745d32c8b53946c38ed3988aa094339610"
+      "sha256": "b53990e79f8f892202119edf2911e109f11d148a8c4b602cc2b1d2256918e425",
+      "size": 11668,
+      "normalized_sha256": "b53990e79f8f892202119edf2911e109f11d148a8c4b602cc2b1d2256918e425"
+    },
+    "scripts/virtual-display-host-repro.cjs": {
+      "role": "index",
+      "sha256": "16d14d9abc7613366b727f803de9ca1a83b066fb521a8af2a9790a2fbce5c282",
+      "size": 15462,
+      "normalized_sha256": "16d14d9abc7613366b727f803de9ca1a83b066fb521a8af2a9790a2fbce5c282"
+    },
+    "scripts/win-sign.cjs": {
+      "role": "index",
+      "sha256": "4cdfba39999e9e0ec986f6a2572fc2d021238303486374d830d930461a5b3cea",
+      "size": 2802,
+      "normalized_sha256": "4cdfba39999e9e0ec986f6a2572fc2d021238303486374d830d930461a5b3cea"
+    },
+    "scripts/win-trust-test-cert.ps1": {
+      "role": "index",
+      "sha256": "a1b7450f76070787851ee23c2ef4637d6c8bfe01eb6e92376d69c81dc46b4f80",
+      "size": 1040,
+      "normalized_sha256": "a1b7450f76070787851ee23c2ef4637d6c8bfe01eb6e92376d69c81dc46b4f80"
     },
     "server/index.mjs": {
       "role": "index",
@@ -757,9 +1003,9 @@
     },
     "server/modules/tokenUtils.mjs": {
       "role": "index",
-      "sha256": "397ecf1c2b9c7d5f84fc4e8d901fe38ab1146c8568f5e511c2c88169ab18d77b",
-      "size": 320,
-      "normalized_sha256": "397ecf1c2b9c7d5f84fc4e8d901fe38ab1146c8568f5e511c2c88169ab18d77b"
+      "sha256": "9297a65582bdc77923ecfe4e2f96f7884c53d03d5a2763856b999b8db83e6628",
+      "size": 377,
+      "normalized_sha256": "9297a65582bdc77923ecfe4e2f96f7884c53d03d5a2763856b999b8db83e6628"
     },
     "server/modules/tunnelRelay.mjs": {
       "role": "index",
@@ -769,9 +1015,9 @@
     },
     "server/modules/updateService.mjs": {
       "role": "index",
-      "sha256": "a3c95461e8d5c6311adf52e60a01c594adc9dcaff3789c91b2ec0e0108de1c63",
-      "size": 5423,
-      "normalized_sha256": "a3c95461e8d5c6311adf52e60a01c594adc9dcaff3789c91b2ec0e0108de1c63"
+      "sha256": "82345ad52b9c549c107d9548355edafae83a20ccd198af72de4b49a85e46d9c2",
+      "size": 5227,
+      "normalized_sha256": "82345ad52b9c549c107d9548355edafae83a20ccd198af72de4b49a85e46d9c2"
     },
     "server/roomManager.mjs": {
       "role": "index",
@@ -784,6 +1030,18 @@
       "sha256": "76d19c2e758ae6a992a93b7fcc0b11a0a9c78cc693635dce39fe92bd12db0337",
       "size": 81734,
       "normalized_sha256": "76d19c2e758ae6a992a93b7fcc0b11a0a9c78cc693635dce39fe92bd12db0337"
+    },
+    "server/secondScreenSubtleFallback.js": {
+      "role": "index",
+      "sha256": "f4b22e7ad73531bd510d7cfb3843db2e170363d038c5c1765837050c30ec85e6",
+      "size": 52421,
+      "normalized_sha256": "f4b22e7ad73531bd510d7cfb3843db2e170363d038c5c1765837050c30ec85e6"
+    },
+    "server/secondScreenTrust.js": {
+      "role": "index",
+      "sha256": "e80b8b304b833875c8b88a88b40fd2d455ca58cc911f5dd464618f1c1c72e126",
+      "size": 23766,
+      "normalized_sha256": "e80b8b304b833875c8b88a88b40fd2d455ca58cc911f5dd464618f1c1c72e126"
     },
     "shared/accountDeviceCert.mjs": {
       "role": "index",
@@ -835,9 +1093,9 @@
     },
     "shared/discoveryBeacon.mjs": {
       "role": "index",
-      "sha256": "2f6113cd8cd7ed7e621a68aeb5c55e2a069ba361a9db35cc6e3db928c4a85694",
-      "size": 2037,
-      "normalized_sha256": "2f6113cd8cd7ed7e621a68aeb5c55e2a069ba361a9db35cc6e3db928c4a85694"
+      "sha256": "5aba8717b459a97260c1b6bf1b6787af6478a540dcac7f1eab17c761ea161bf9",
+      "size": 2515,
+      "normalized_sha256": "5aba8717b459a97260c1b6bf1b6787af6478a540dcac7f1eab17c761ea161bf9"
     },
     "shared/endpoints.d.mts": {
       "role": "index",
@@ -931,15 +1189,15 @@
     },
     "shared/mobileResolution.d.mts": {
       "role": "index",
-      "sha256": "5b3b13321f9ccb8852f582ba127f0a0f0909c2571e117f644afeac2028b4c4e9",
-      "size": 702,
-      "normalized_sha256": "5b3b13321f9ccb8852f582ba127f0a0f0909c2571e117f644afeac2028b4c4e9"
+      "sha256": "90c1de00e19432c623af8c5e79994e81014e71eed501fa30aba31a9a9df5c450",
+      "size": 831,
+      "normalized_sha256": "90c1de00e19432c623af8c5e79994e81014e71eed501fa30aba31a9a9df5c450"
     },
     "shared/mobileResolution.mjs": {
       "role": "index",
-      "sha256": "a0e8a084455306a2c0fe403a1fc11769a2e4b8fb32bf1d6d26775d0b19ed4cea",
-      "size": 3413,
-      "normalized_sha256": "a0e8a084455306a2c0fe403a1fc11769a2e4b8fb32bf1d6d26775d0b19ed4cea"
+      "sha256": "baa91ff2609cf9edae9159b8e9532708f27301c13e09ce5a4ebab825df327722",
+      "size": 3838,
+      "normalized_sha256": "baa91ff2609cf9edae9159b8e9532708f27301c13e09ce5a4ebab825df327722"
     },
     "shared/nasFingerprint.mjs": {
       "role": "index",
@@ -973,15 +1231,15 @@
     },
     "shared/peerTrust.d.mts": {
       "role": "index",
-      "sha256": "b9c632fa58b05c581920e8923596b5bef3732464ab848b1b95827444a5f2e355",
-      "size": 6825,
-      "normalized_sha256": "b9c632fa58b05c581920e8923596b5bef3732464ab848b1b95827444a5f2e355"
+      "sha256": "659e5e1d88288bd71c90dc4d9dfadec032a07c76a40c300dd7020395aad4df2b",
+      "size": 8398,
+      "normalized_sha256": "659e5e1d88288bd71c90dc4d9dfadec032a07c76a40c300dd7020395aad4df2b"
     },
     "shared/peerTrust.mjs": {
       "role": "index",
-      "sha256": "dbf3c5c5143873afb1ff71fbfe2940a1bf92d34656c7596526397bb21350dd33",
-      "size": 34609,
-      "normalized_sha256": "dbf3c5c5143873afb1ff71fbfe2940a1bf92d34656c7596526397bb21350dd33"
+      "sha256": "ed7323875250b2d153205e9d0bcbd3607d05f04efe37eaa1c4ad9f89459731b5",
+      "size": 40934,
+      "normalized_sha256": "ed7323875250b2d153205e9d0bcbd3607d05f04efe37eaa1c4ad9f89459731b5"
     },
     "shared/pluginCatalog.d.mts": {
       "role": "index",
@@ -1009,15 +1267,39 @@
     },
     "shared/protocol.d.mts": {
       "role": "index",
-      "sha256": "ebc9d1ece218c17bfcb58bc758eaf4bd5df9f2df9125c04bcc9dab09289abebf",
-      "size": 3482,
-      "normalized_sha256": "ebc9d1ece218c17bfcb58bc758eaf4bd5df9f2df9125c04bcc9dab09289abebf"
+      "sha256": "4c861d129cc7213f1c38b5b304845f3aa38ccf006e8eecff5afbffc0199180b6",
+      "size": 3523,
+      "normalized_sha256": "4c861d129cc7213f1c38b5b304845f3aa38ccf006e8eecff5afbffc0199180b6"
     },
     "shared/protocol.mjs": {
       "role": "index",
       "sha256": "07a244243795b7771894e5020a57ad33ead28abf533703caf57190a012d21542",
       "size": 9956,
       "normalized_sha256": "07a244243795b7771894e5020a57ad33ead28abf533703caf57190a012d21542"
+    },
+    "shared/receiverControl.d.mts": {
+      "role": "index",
+      "sha256": "6cf6e7985dffece12f1730562af049810f4a942722f51cda537c7c96f446c18e",
+      "size": 1565,
+      "normalized_sha256": "6cf6e7985dffece12f1730562af049810f4a942722f51cda537c7c96f446c18e"
+    },
+    "shared/receiverControl.mjs": {
+      "role": "index",
+      "sha256": "54fb29d1517e83d88136d4bc068bdba253f9b6e3cc24be8512d704e3af3c01fa",
+      "size": 10301,
+      "normalized_sha256": "54fb29d1517e83d88136d4bc068bdba253f9b6e3cc24be8512d704e3af3c01fa"
+    },
+    "shared/receiverHandshake.d.mts": {
+      "role": "index",
+      "sha256": "04686643143bf6454c364887e22cba45f9fa43638801371d928b130f6938e60f",
+      "size": 3946,
+      "normalized_sha256": "04686643143bf6454c364887e22cba45f9fa43638801371d928b130f6938e60f"
+    },
+    "shared/receiverHandshake.mjs": {
+      "role": "index",
+      "sha256": "31a647e2b7816a8949d584a60daded7ab18899d206039c8f456cf0b20bca9bfe",
+      "size": 15328,
+      "normalized_sha256": "31a647e2b7816a8949d584a60daded7ab18899d206039c8f456cf0b20bca9bfe"
     },
     "shared/relayScheduler.d.mts": {
       "role": "index",
@@ -1054,6 +1336,12 @@
       "sha256": "3cfa24a6f63e7a4ebac79701bdce3e63dadc0ce09bdc217b7da6cb11f261cfa5",
       "size": 3447,
       "normalized_sha256": "3cfa24a6f63e7a4ebac79701bdce3e63dadc0ce09bdc217b7da6cb11f261cfa5"
+    },
+    "shared/secondScreenRoute.d.mts": {
+      "role": "index",
+      "sha256": "c7f64b3f2d71f4145660380c0cb0e409aee097ef1525bceedd0ba6a9f3dfefe6",
+      "size": 136,
+      "normalized_sha256": "c7f64b3f2d71f4145660380c0cb0e409aee097ef1525bceedd0ba6a9f3dfefe6"
     },
     "shared/sessionBinding.d.mts": {
       "role": "index",
@@ -1117,15 +1405,15 @@
     },
     "shared/stateMachines.d.mts": {
       "role": "index",
-      "sha256": "3ed6af48b3607d941e9e2926e8b6ccd5e82ea3afd77938a85e817481667a94da",
-      "size": 3515,
-      "normalized_sha256": "3ed6af48b3607d941e9e2926e8b6ccd5e82ea3afd77938a85e817481667a94da"
+      "sha256": "b45319a5978f68f05eadb08c9b73e4fbd27f346904992efcdab3b01ea883f1c4",
+      "size": 3586,
+      "normalized_sha256": "b45319a5978f68f05eadb08c9b73e4fbd27f346904992efcdab3b01ea883f1c4"
     },
     "shared/stateMachines.mjs": {
       "role": "index",
-      "sha256": "8eca855303a03dfff1aec4ce0beec23321d0e487c78a5421a194fce1e498a27c",
-      "size": 7653,
-      "normalized_sha256": "8eca855303a03dfff1aec4ce0beec23321d0e487c78a5421a194fce1e498a27c"
+      "sha256": "c7b85ad2d65d8b91b6b0e9ce5be49d053837f14ac5318f4fe82c1a9048273a88",
+      "size": 8117,
+      "normalized_sha256": "c7b85ad2d65d8b91b6b0e9ce5be49d053837f14ac5318f4fe82c1a9048273a88"
     },
     "shared/streamerPolicy.mjs": {
       "role": "index",
@@ -1147,15 +1435,15 @@
     },
     "shared/trustPermission.d.mts": {
       "role": "index",
-      "sha256": "0e6aa3a77a8a10e11e8f20f63bedb5629d95a4c52d7d1e89f4691fe19932e13f",
-      "size": 965,
-      "normalized_sha256": "0e6aa3a77a8a10e11e8f20f63bedb5629d95a4c52d7d1e89f4691fe19932e13f"
+      "sha256": "ce3f4a5186f3f06927bb0a089f243157a80fc7b8afd481f2a84941e4f1729a18",
+      "size": 1159,
+      "normalized_sha256": "ce3f4a5186f3f06927bb0a089f243157a80fc7b8afd481f2a84941e4f1729a18"
     },
     "shared/trustPermission.mjs": {
       "role": "index",
-      "sha256": "e6dcd53914abd05555c79efb57a4021a3ffc77f1d3c1c760a2367c1960d2bb99",
-      "size": 3458,
-      "normalized_sha256": "e6dcd53914abd05555c79efb57a4021a3ffc77f1d3c1c760a2367c1960d2bb99"
+      "sha256": "3b73dae89d7726fb73b8b7aa470abd183716c4f45c05a5bec5ab073a7392e9b4",
+      "size": 4103,
+      "normalized_sha256": "3b73dae89d7726fb73b8b7aa470abd183716c4f45c05a5bec5ab073a7392e9b4"
     },
     "shared/tunnelCrypto.d.mts": {
       "role": "index",
@@ -1213,15 +1501,15 @@
     },
     "shared/updateManifest.cjs": {
       "role": "index",
-      "sha256": "c7b8c8abd26ecb15345f8d6f500a177f4f0f2845fb85eba28977b33a0d0140cb",
-      "size": 7702,
-      "normalized_sha256": "c7b8c8abd26ecb15345f8d6f500a177f4f0f2845fb85eba28977b33a0d0140cb"
+      "sha256": "ae62ba3eb9c87dda1430a48bd4c7728040da8655eed3b92254ba12bd16656856",
+      "size": 12445,
+      "normalized_sha256": "ae62ba3eb9c87dda1430a48bd4c7728040da8655eed3b92254ba12bd16656856"
     },
     "shared/updateManifest.mjs": {
       "role": "index",
-      "sha256": "78e5156f06f75561f082fc93368f1f05cab36c7a47f9b983e374a6653db3026b",
-      "size": 489,
-      "normalized_sha256": "78e5156f06f75561f082fc93368f1f05cab36c7a47f9b983e374a6653db3026b"
+      "sha256": "e1f1dbf16802babf911421870758711fab066f0c10c329a952aae7b927e09f88",
+      "size": 617,
+      "normalized_sha256": "e1f1dbf16802babf911421870758711fab066f0c10c329a952aae7b927e09f88"
     },
     "shared/wsAuth.d.mts": {
       "role": "index",
@@ -1307,9 +1595,9 @@
     },
     "src/components/assist/RemoteAssistView.tsx": {
       "role": "index",
-      "sha256": "43c83495fd5475f46d6fcafe45c15693e9e16e2c14639feb6777885351b9d3fc",
-      "size": 31437,
-      "normalized_sha256": "43c83495fd5475f46d6fcafe45c15693e9e16e2c14639feb6777885351b9d3fc"
+      "sha256": "7e8585efea92033cb41679c4b138e79ccf3b179e49ef4716b8a738afec569891",
+      "size": 31507,
+      "normalized_sha256": "7e8585efea92033cb41679c4b138e79ccf3b179e49ef4716b8a738afec569891"
     },
     "src/components/common/BrandIcons.tsx": {
       "role": "index",
@@ -1379,9 +1667,9 @@
     },
     "src/components/layout/Sidebar.tsx": {
       "role": "index",
-      "sha256": "8896d1cf75740fc16dbf4301814b5a7480a56301a922f00a5310a8fdc6918a47",
-      "size": 13552,
-      "normalized_sha256": "8896d1cf75740fc16dbf4301814b5a7480a56301a922f00a5310a8fdc6918a47"
+      "sha256": "99e8589e0fa5d05b77a7df54f0ac8851e1c218d4581248704cff98255189e4bb",
+      "size": 13796,
+      "normalized_sha256": "99e8589e0fa5d05b77a7df54f0ac8851e1c218d4581248704cff98255189e4bb"
     },
     "src/components/layout/TitleBar.tsx": {
       "role": "index",
@@ -1409,9 +1697,9 @@
     },
     "src/components/secondscreen/SecondScreenView.tsx": {
       "role": "index",
-      "sha256": "13f9973a37c3c7a441004e3ba6b1b2df7aa025b42d931eca638701dedad55756",
-      "size": 23295,
-      "normalized_sha256": "13f9973a37c3c7a441004e3ba6b1b2df7aa025b42d931eca638701dedad55756"
+      "sha256": "69a3b6bb802b52aadea21ced0f9a103080dde56d01f8e6ec30e3b036d7b2bd80",
+      "size": 33552,
+      "normalized_sha256": "69a3b6bb802b52aadea21ced0f9a103080dde56d01f8e6ec30e3b036d7b2bd80"
     },
     "src/components/session/FloatingControlBar.tsx": {
       "role": "index",
@@ -1427,9 +1715,9 @@
     },
     "src/components/session/RemoteSessionOverlay.tsx": {
       "role": "index",
-      "sha256": "6f9f89585a6001eeaf8444ad38d77f7191e06a541acb183cae203d326b896eaa",
-      "size": 36934,
-      "normalized_sha256": "6f9f89585a6001eeaf8444ad38d77f7191e06a541acb183cae203d326b896eaa"
+      "sha256": "7a0a457883c7161882e57610dabd12bc722c8291a6bc2965a4b2c7c7688c0bfb",
+      "size": 36881,
+      "normalized_sha256": "7a0a457883c7161882e57610dabd12bc722c8291a6bc2965a4b2c7c7688c0bfb"
     },
     "src/components/settings/AccountDevicePrompts.tsx": {
       "role": "index",
@@ -1457,21 +1745,21 @@
     },
     "src/components/settings/ShortcutRecorder.tsx": {
       "role": "index",
-      "sha256": "5d4d66754cf7e70d2016d9e185beba9988be2b650291412f2dd966d13ac65295",
-      "size": 7243,
-      "normalized_sha256": "5d4d66754cf7e70d2016d9e185beba9988be2b650291412f2dd966d13ac65295"
+      "sha256": "192c81ad6e3d3026be1644c919c1e29097f9c93fb9d48352e57a4915660d5abb",
+      "size": 7888,
+      "normalized_sha256": "192c81ad6e3d3026be1644c919c1e29097f9c93fb9d48352e57a4915660d5abb"
     },
     "src/components/tools/ChromeWorkspace.tsx": {
       "role": "index",
-      "sha256": "578847045dad26ed7bed5217648aa31dde29fe1b2170ec807637e085ef4130ed",
-      "size": 38604,
-      "normalized_sha256": "578847045dad26ed7bed5217648aa31dde29fe1b2170ec807637e085ef4130ed"
+      "sha256": "4a7f6e093769c1656af0c1401182f77968ff9ecb51bd7a263d6525d2f675cd85",
+      "size": 38839,
+      "normalized_sha256": "4a7f6e093769c1656af0c1401182f77968ff9ecb51bd7a263d6525d2f675cd85"
     },
     "src/components/tools/FileTransferModal.tsx": {
       "role": "index",
-      "sha256": "e0a9683e59f219711674839ef3849a85c000c3fc7178e6c4380129867e2cc4b3",
-      "size": 62384,
-      "normalized_sha256": "e0a9683e59f219711674839ef3849a85c000c3fc7178e6c4380129867e2cc4b3"
+      "sha256": "89f0d96a8967f7642d2a25d1af10b44494a1346c3fc74e7b095dfa5b769089bd",
+      "size": 62369,
+      "normalized_sha256": "89f0d96a8967f7642d2a25d1af10b44494a1346c3fc74e7b095dfa5b769089bd"
     },
     "src/components/tools/NasControlModal.tsx": {
       "role": "index",
@@ -1487,9 +1775,9 @@
     },
     "src/components/tools/PortMappingModal.tsx": {
       "role": "index",
-      "sha256": "9b805bc0f444adb13f05e62a6e7ddc21ec12887390de3f6ebb5d1a91598b3a8d",
-      "size": 17806,
-      "normalized_sha256": "9b805bc0f444adb13f05e62a6e7ddc21ec12887390de3f6ebb5d1a91598b3a8d"
+      "sha256": "9e7adadcfd84d479c67a66d67da9932a028c7d7d28888065bcba3737ad89e6dc",
+      "size": 17791,
+      "normalized_sha256": "9e7adadcfd84d479c67a66d67da9932a028c7d7d28888065bcba3737ad89e6dc"
     },
     "src/components/tools/RemoteChromeModal.tsx": {
       "role": "index",
@@ -1541,15 +1829,15 @@
     },
     "src/data/mockData.ts": {
       "role": "index",
-      "sha256": "f4bad83899c9821eb77f55af0cfe80060ef11930d47c1f8ee5331c7b1960a5eb",
-      "size": 3341,
-      "normalized_sha256": "f4bad83899c9821eb77f55af0cfe80060ef11930d47c1f8ee5331c7b1960a5eb"
+      "sha256": "39d6a30faf752f7c7728d794d891396b1f150b80049d129e9c7788ab5a025858",
+      "size": 3314,
+      "normalized_sha256": "39d6a30faf752f7c7728d794d891396b1f150b80049d129e9c7788ab5a025858"
     },
     "src/index.css": {
       "role": "index",
-      "sha256": "10700d79eeefec8f0aa5a77e1f2ab483837bc03986a49f8c2f5f028c3d936410",
-      "size": 44407,
-      "normalized_sha256": "10700d79eeefec8f0aa5a77e1f2ab483837bc03986a49f8c2f5f028c3d936410"
+      "sha256": "cd23a7a70ecd765803ae0622193b96bf407a2a130174a8f1cd340699529c3a23",
+      "size": 46508,
+      "normalized_sha256": "cd23a7a70ecd765803ae0622193b96bf407a2a130174a8f1cd340699529c3a23"
     },
     "src/main.tsx": {
       "role": "index",
@@ -1623,6 +1911,12 @@
       "size": 14375,
       "normalized_sha256": "19d0d783307f4ddf3f314cea03d1d498786da30f49380ffdf6e4a7a58f6b8d1b"
     },
+    "src/utils/platformKeys.ts": {
+      "role": "index",
+      "sha256": "1c020b896684e5d5c85661aae059193e0dc91721efad6f802ddebf868cd2a250",
+      "size": 659,
+      "normalized_sha256": "1c020b896684e5d5c85661aae059193e0dc91721efad6f802ddebf868cd2a250"
+    },
     "src/utils/qrCode.ts": {
       "role": "index",
       "sha256": "b1f90b274195bad8dd871822fa2b94d1904830d1656222a36b212b956faa8a09",
@@ -1647,6 +1941,42 @@
       "size": 38,
       "normalized_sha256": "65996936fbb042915f7b74a200fcdde7e410f32a669b1ab9597cfaa4b0faddb5"
     },
+    "tests/cli-endpoint-host.test.mjs": {
+      "role": "observe",
+      "sha256": "0304c41c751d6a6aa4552fa0f9362bed0378a77421cd6acec18b0573c9ba4dcf",
+      "size": 2699,
+      "normalized_sha256": "0304c41c751d6a6aa4552fa0f9362bed0378a77421cd6acec18b0573c9ba4dcf"
+    },
+    "tests/cloud-second-screen.test.mjs": {
+      "role": "observe",
+      "sha256": "f087dac6594cfd6a6dd415fa9cfd8ebd06cd81e523a82797562d2c388a5bc172",
+      "size": 5447,
+      "normalized_sha256": "f087dac6594cfd6a6dd415fa9cfd8ebd06cd81e523a82797562d2c388a5bc172"
+    },
+    "tests/display-reconfig-gate.test.mjs": {
+      "role": "observe",
+      "sha256": "fa459b594fc475946f963aa36ba3f6ffcd4d8d9f99280de64a0acad68cb4ba2c",
+      "size": 17460,
+      "normalized_sha256": "fa459b594fc475946f963aa36ba3f6ffcd4d8d9f99280de64a0acad68cb4ba2c"
+    },
+    "tests/edge-ws-auth.test.mjs": {
+      "role": "observe",
+      "sha256": "aa28608b36624fad2180828bd14e55403038730be8fed4d43095173be3aa77f5",
+      "size": 12570,
+      "normalized_sha256": "aa28608b36624fad2180828bd14e55403038730be8fed4d43095173be3aa77f5"
+    },
+    "tests/exit-cleanup.test.mjs": {
+      "role": "observe",
+      "sha256": "b01e66772fc5afd79025ea5bc686aaeaf82a9d6e2cebb2bbd71ec672cb0e69a2",
+      "size": 53597,
+      "normalized_sha256": "b01e66772fc5afd79025ea5bc686aaeaf82a9d6e2cebb2bbd71ec672cb0e69a2"
+    },
+    "tests/native/virtual-display-slots-driver.cpp": {
+      "role": "observe",
+      "sha256": "e37ee85b3d1a0383f93320c5374d79f8ff62d2e7ba956183ad5e9c0a9b2f8eeb",
+      "size": 15153,
+      "normalized_sha256": "e37ee85b3d1a0383f93320c5374d79f8ff62d2e7ba956183ad5e9c0a9b2f8eeb"
+    },
     "tests/oss-backup-release.test.mjs": {
       "role": "observe",
       "sha256": "e276ceb026a7509420d26183880f0ef8c3a39a2e4f97187253a9aac912ae13e4",
@@ -1655,21 +1985,33 @@
     },
     "tests/path-selector.test.mjs": {
       "role": "observe",
-      "sha256": "1e8f03ddf001690b2f6a51fb4e5ba2137f4f8c53b01baf6f7a0aac43fb1bc495",
+      "sha256": "9934250ac04a0e5d61c41bbcea1c2e9564d0c024913684d280ad32cf03a6fd3a",
       "size": 9325,
-      "normalized_sha256": "1e8f03ddf001690b2f6a51fb4e5ba2137f4f8c53b01baf6f7a0aac43fb1bc495"
+      "normalized_sha256": "9934250ac04a0e5d61c41bbcea1c2e9564d0c024913684d280ad32cf03a6fd3a"
     },
     "tests/protocol-contract.test.mjs": {
       "role": "observe",
-      "sha256": "732d6090745e50fb4fc9310b2c3c10198fa0bc4690d682222c3a04161fa8f210",
-      "size": 285589,
-      "normalized_sha256": "732d6090745e50fb4fc9310b2c3c10198fa0bc4690d682222c3a04161fa8f210"
+      "sha256": "27220faf073d5b9dff04d0737f5878d488e9ff41b73074803aff1c17e90b41d4",
+      "size": 381936,
+      "normalized_sha256": "27220faf073d5b9dff04d0737f5878d488e9ff41b73074803aff1c17e90b41d4"
     },
     "tests/relay-pool.test.mjs": {
       "role": "observe",
-      "sha256": "956e6e24aa5d322a370d356309f5e5521f085a12d3a0b2ba613d70d45b2ece2e",
-      "size": 17525,
-      "normalized_sha256": "956e6e24aa5d322a370d356309f5e5521f085a12d3a0b2ba613d70d45b2ece2e"
+      "sha256": "21840af5c322f49dd7ca5e543f9c32922ec990a87ee3d3690ba0fabaed780ac2",
+      "size": 17746,
+      "normalized_sha256": "21840af5c322f49dd7ca5e543f9c32922ec990a87ee3d3690ba0fabaed780ac2"
+    },
+    "tests/second-screen-app-events.mjs": {
+      "role": "observe",
+      "sha256": "b333a56279efb5183c32af8b1b4c2a72e8ba64e317e921a738302020ab8828b4",
+      "size": 5218,
+      "normalized_sha256": "b333a56279efb5183c32af8b1b4c2a72e8ba64e317e921a738302020ab8828b4"
+    },
+    "tests/second-screen-shortcut.mjs": {
+      "role": "observe",
+      "sha256": "cce4c21f55c5a52c3b543fa2a3996da271c4826e0a7ab3065b5e44b47f66812a",
+      "size": 6640,
+      "normalized_sha256": "cce4c21f55c5a52c3b543fa2a3996da271c4826e0a7ab3065b5e44b47f66812a"
     },
     "tests/signaling-reconnect.test.mjs": {
       "role": "observe",
@@ -1679,9 +2021,9 @@
     },
     "tests/update-system.test.mjs": {
       "role": "observe",
-      "sha256": "428a0781fa84d085aa5a1c5e91bdcffa5a7cc659371220562bad04b46f292926",
-      "size": 17604,
-      "normalized_sha256": "428a0781fa84d085aa5a1c5e91bdcffa5a7cc659371220562bad04b46f292926"
+      "sha256": "21d9ca958c0679b77e32ba571086d062e0df690c2386f214f6d3ec756c50ec69",
+      "size": 30710,
+      "normalized_sha256": "21d9ca958c0679b77e32ba571086d062e0df690c2386f214f6d3ec756c50ec69"
     },
     "tsconfig.json": {
       "role": "index",
@@ -1691,15 +2033,33 @@
     },
     "tv-android/AndroidManifest.xml": {
       "role": "index",
-      "sha256": "9f4e61a38295caddc890e05ca9ca2d733bd36d6103b322d57d960c3c14ac1790",
+      "sha256": "6268da4a91dcbd49340c8d7581d524e3469fece4aa41bebd155216f0bfa4c43a",
       "size": 1837,
-      "normalized_sha256": "9f4e61a38295caddc890e05ca9ca2d733bd36d6103b322d57d960c3c14ac1790"
+      "normalized_sha256": "6268da4a91dcbd49340c8d7581d524e3469fece4aa41bebd155216f0bfa4c43a"
     },
     "tv-android/build-apk.sh": {
       "role": "index",
       "sha256": "5f5563e042db3d331f79f77c9431c1e6b787f4866b3ca5958ac4a8294ce2c3b3",
       "size": 3530,
       "normalized_sha256": "5f5563e042db3d331f79f77c9431c1e6b787f4866b3ca5958ac4a8294ce2c3b3"
+    },
+    "tv-android/probe/AndroidManifest.xml": {
+      "role": "index",
+      "sha256": "c97a13e2324d86f7bde4aaeb3d4427e32768846dcaf6400be6178d26b074751d",
+      "size": 1383,
+      "normalized_sha256": "c97a13e2324d86f7bde4aaeb3d4427e32768846dcaf6400be6178d26b074751d"
+    },
+    "tv-android/probe/build-probe.sh": {
+      "role": "index",
+      "sha256": "e704ae0c76d1dd4a340b4e9e13e88d745bab78b8c503555f54c3930df5b7ad18",
+      "size": 1731,
+      "normalized_sha256": "e704ae0c76d1dd4a340b4e9e13e88d745bab78b8c503555f54c3930df5b7ad18"
+    },
+    "tv-android/probe/src/com/polaris/tvprobe/ProbeActivity.java": {
+      "role": "index",
+      "sha256": "8423797f36e42b5b8e2dafe8ff29db4b559c8f9de95abf62a161de9c2b331544",
+      "size": 6546,
+      "normalized_sha256": "8423797f36e42b5b8e2dafe8ff29db4b559c8f9de95abf62a161de9c2b331544"
     },
     "tv-android/res/drawable/banner.xml": {
       "role": "index",
@@ -1713,11 +2073,47 @@
       "size": 548,
       "normalized_sha256": "4dc609669153a91193ac95521b9bf80085104839ecfef0cdfa781e7f15ff004a"
     },
+    "tv-android/src/com/polaris/tv/ControlInput.java": {
+      "role": "index",
+      "sha256": "57160e1f2ff18caef99272abfd26893ea89113c35bf47a3563279571894c0410",
+      "size": 13247,
+      "normalized_sha256": "57160e1f2ff18caef99272abfd26893ea89113c35bf47a3563279571894c0410"
+    },
+    "tv-android/src/com/polaris/tv/HostPins.java": {
+      "role": "index",
+      "sha256": "5a72a67741ae62fcc8723ae2d98a6b69401dc8fc00b5e8aec0f39f7bce9a0654",
+      "size": 4305,
+      "normalized_sha256": "5a72a67741ae62fcc8723ae2d98a6b69401dc8fc00b5e8aec0f39f7bce9a0654"
+    },
+    "tv-android/src/com/polaris/tv/InputMapper.java": {
+      "role": "index",
+      "sha256": "17dfece4b32cc6961258f801a7772045002bdcbb10fcc8cd3ae4e8c59e5c29ee",
+      "size": 5775,
+      "normalized_sha256": "17dfece4b32cc6961258f801a7772045002bdcbb10fcc8cd3ae4e8c59e5c29ee"
+    },
     "tv-android/src/com/polaris/tv/MainActivity.java": {
       "role": "index",
       "sha256": "2bba5715ad56ec062544d50110b93221b80b95eec22a3bf21904048246baeb86",
       "size": 37798,
       "normalized_sha256": "2bba5715ad56ec062544d50110b93221b80b95eec22a3bf21904048246baeb86"
+    },
+    "tv-android/src/com/polaris/tv/ReceiverHandshake.java": {
+      "role": "index",
+      "sha256": "4af23e1e3e4b170d584d6189958015bbfe2a0dce47f7013ce52734789bf67c11",
+      "size": 18643,
+      "normalized_sha256": "4af23e1e3e4b170d584d6189958015bbfe2a0dce47f7013ce52734789bf67c11"
+    },
+    "tv-android/src/com/polaris/tv/ReceiverIdentity.java": {
+      "role": "index",
+      "sha256": "cf8f3bc066e3ed27c29192ff65828f483584f30f85190d5b6c5dfffa3d29fdb2",
+      "size": 2969,
+      "normalized_sha256": "cf8f3bc066e3ed27c29192ff65828f483584f30f85190d5b6c5dfffa3d29fdb2"
+    },
+    "tv-android/src/com/polaris/tv/RecordLayer.java": {
+      "role": "index",
+      "sha256": "b43de3951e20ffd5ace232bf345b2cbc8acc61f50cbbcce8260a90b64216fc92",
+      "size": 5984,
+      "normalized_sha256": "b43de3951e20ffd5ace232bf345b2cbc8acc61f50cbbcce8260a90b64216fc92"
     },
     "tv-android/src/com/polaris/tv/WsClient.java": {
       "role": "index",

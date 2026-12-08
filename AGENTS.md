@@ -114,24 +114,165 @@ Entry 的语义必须来自模型对真实证据的理解。不得仅依据路�
 
    有输出即已被占用：不要启动，也不要结束别人的进程。向主人或「资深开发」说明需要测试资源，等待排期。
 
-2. 测试结束后立即退出自己启动的实例，包括它带起的 media engine 和虚拟显示器，不要留到会话结束之后。
+2. 测试结束后立即退出自己启动的实例，包括它带起的 media engine、input helper 和虚拟显示器，不要留到会话结束之后。
 
-3. 不需要真实端口和虚拟显示器的验证（单元测试、合约测试、类型检查、构建）不受上述限制。
+3. 工作线里启动的调试脚本和后台进程（如带 `tail -F`、轮询循环或子进程的 `shot.sh` 等脚本）必须随会话/脚本结束而退出，禁止留下无人看管的常驻进程：
 
-4. Windows 线在独立的 Windows 测试机（103）上测试，不占用这台 Mac 的资源。
+   - Shell 脚本必须用 `trap` 只回收本脚本自己启动的子进程，并在清理后 `wait`；禁止使用 `kill 0` 等向当前共享进程组发信号的写法（非交互 shell 常与启动器或同批任务共享进程组，会误杀同组其他进程并向脚本自身发信号），并对长时间等待/跟踪命令加显式上限（如 `timeout` 或行数/秒数上限）。兼容 macOS 自带 bash 3.2 的 PID 登记与回收示例：
+
+     ```bash
+     pids=()
+
+     prune_pids() {
+       local active pid
+       local -a kept
+       jobs >/dev/null 2>&1 || true
+       active=" $(jobs -pr 2>/dev/null | tr '\n' ' ') "
+       kept=()
+       if [ "${#pids[@]}" -gt 0 ]; then
+         for pid in "${pids[@]}"; do
+           case "$active" in
+             *" $pid "*) kept+=("$pid") ;;
+             *) wait "$pid" 2>/dev/null || true ;;
+           esac
+         done
+       fi
+       if [ "${#kept[@]}" -gt 0 ]; then
+         pids=("${kept[@]}")
+       else
+         pids=()
+       fi
+     }
+
+     cleanup() {
+       local rc=$? i pid
+       trap - EXIT INT TERM
+       prune_pids
+       if [ "${#pids[@]}" -gt 0 ]; then
+         kill -TERM "${pids[@]}" 2>/dev/null || true
+         for i in 1 2 3 4 5 6 7 8 9 10; do
+           prune_pids
+           [ "${#pids[@]}" -eq 0 ] && break
+           sleep 0.2
+         done
+         prune_pids
+         if [ "${#pids[@]}" -gt 0 ]; then
+           kill -KILL "${pids[@]}" 2>/dev/null || true
+           for pid in "${pids[@]}"; do
+             wait "$pid" 2>/dev/null || true
+           done
+         fi
+       fi
+       pids=()
+       return "$rc"
+     }
+     trap cleanup EXIT
+     trap 'cleanup || true; exit 130' INT
+     trap 'cleanup || true; exit 143' TERM
+
+     # 启动后台子进程后立即登记 PID（按需替换为实际命令）；
+     # 子任务结束后可随时调用 prune_pids 及时移除已退出 PID，避免误发信号给复用 PID
+     tail -n 50 -F /path/to/log &
+     pids+=("$!")
+     ```
+
+     若子任务会继续派生孙进程而需按进程组回收，必须先为子任务建立并核实独立进程组（如在 bash 中启用 `set -m` 启动，或在提供 `setsid` 的环境用 `setsid` 启动，并用 `ps -o pgid= -p "$child_pid"` 核对子进程组号与当前脚本组号不同），清理时仅向该独立进程组先发 `TERM`、有限宽限期后对仍存活的再发 `KILL`（如 `kill -TERM -- "-$child_pgid" 2>/dev/null || true`）并 `wait`。
+   - Node / Python 测试脚本必须监听 `SIGINT` / `SIGTERM` 并在 `finally` 中关闭子进程、监听端口和临时目录。
+
+4. 虚拟显示器测试按「开测前记录基线、结束后逐项对照」执行（以下命令均为只读检查，不得改为会修改系统的命令）：
+
+   - **开测前**记录基线（9446 端口如有输出立即停止，不得启动或结束他人进程）：
+
+     ```sh
+     # 1) 检查并记录 9446 端口监听者（有输出即已被占用，立即停止）
+     lsof -nP -iTCP:9446 -sTCP:LISTEN
+
+     # 2) 记录当前显示器状态基线
+     system_profiler SPDisplaysDataType
+
+     # 3) 记录 ColorSync 显示器配置基线文件数
+     ls /Library/ColorSync/Profiles/Displays/ | wc -l
+     ```
+
+     启动本工作线的应用实例、media engine、input helper 和调试脚本时，同步记下自己启动的 PID，作为结束后核对与回收的依据。
+
+   - **结束后**逐项与开测前基线对照，确认无残留：
+
+     ```sh
+     # 1) 对照 9446 端口监听者，确认已释放且与开测前一致
+     lsof -nP -iTCP:9446 -sTCP:LISTEN
+
+     # 2) 按开测时记下的 PID（逗号分隔，例如 test_pids="1234,5678"）逐一确认自己启动的实例与子进程均已退出
+     ps -p "${test_pids:?fill in comma-separated PIDs for this test}" -o pid,ppid,user,stat,command
+
+     # 3) 全机进程名搜索只用于定位排查（结果会包含其他工作线和常驻 terminal-host，严禁盲杀）
+     ps -Ao pid,ppid,user,command | grep -iE 'easyremote|polaris|media-engine|input-helper|shot\.sh' | grep -v grep
+
+     # 4) 对照显示器状态，确认虚拟显示器已消失、物理主屏已恢复且未残留镜像
+     system_profiler SPDisplaysDataType
+
+     # 5) 对照 ColorSync .icc 文件数是否相对开测前增长，并检查 ColorSync 进程 CPU；
+     #    单次 CPU 偏高不能直接判定为空转，需间隔几秒（如 5 秒）复采一次再判断
+     ls /Library/ColorSync/Profiles/Displays/ | wc -l
+     ps -Ao pid,user,pcpu,time,comm | grep -i colorsync
+     sleep 5
+     ps -Ao pid,user,pcpu,time,comm | grep -i colorsync
+     ```
+
+   只回收确认属于自己启动的实例、子进程与虚拟屏，清理干净后再结束会话；进程名搜索只用于定位，归属不明的进程一律交负责人（「资深开发」）或主人确认，不要自己结束；任何情况下均禁止结束系统进程和 `root` 进程。如复采确认 `colorsyncd` / `colorsync.useragent` 持续高 CPU 空转，或对照发现 `/Library/ColorSync/Profiles/Displays/` 文件数异常增长，立即停止继续创建虚拟屏并上报，不要擅自删除 `/Library/ColorSync` 等系统目录文件。
+
+5. 不需要真实端口和虚拟显示器的验证（单元测试、合约测试、类型检查、构建）不受上述限制。
+
+6. Windows 线在独立的 Windows 测试机上测试，不占用这台 Mac 的资源。
 
 ## 工作线合并流程
 
 以 GitHub 上的 main 为准。任何会话都不直接往本地 main 提交或合并，本地 main 只从 origin 拉取。
 
-1. 一块功能一个 PR，PR 要小，一个 PR 只做一件事。开 PR 前先同步最新的 `origin/main`，并在本地运行 `npm run test:contracts`。
+1. 一块功能一个 PR，PR 要小，一个 PR 只做一件事（跨工作包必须拆成独立 PR，在依赖栏列出关联 PR）。开 PR 前先同步最新的 `origin/main`，按 [.github/PULL_REQUEST_TEMPLATE.md](./.github/PULL_REQUEST_TEMPLATE.md) 填写 PR 描述，并在本地运行 `npm run test:contracts`。
 
-2. 合并门槛：CI 全绿。核心改动（组网与安全、被控端与虚拟显示器、发布与更新）另需代码审查通过；纯界面改动（TV 界面、副屏页面等）CI 绿即可。
+2. 合并门槛：所有 PR（含核心改动、界面改动、纯文档与模板改动，不留例外）合入 main 前均需 CI 全绿，并由协调方（协调助理）取得主人批准后再由项目负责人执行合并；核心改动（组网与安全、被控端与虚拟显示器、发布与更新等）另需代码审查通过。
 
-3. 由项目负责人「资深开发」合并：纯界面改动满足门槛后直接合并；核心改动审查通过后，先经主人同意再合并。工作线会话不要自己合并 PR。
+3. 工作线会话不要自己合并 PR，不得跳过协调方请示主人批准的环节。
 
-4. 两条工作线都改到共用核心时，由「资深开发」安排先后，后合并的一条先同步 main 再合并。
+4. 两条工作线都改到共用核心时，由项目负责人安排先后，后合并的一条先同步 main 再合并。
 
-5. PR 合并后，由「资深开发」删除对应的分支和工作目录；工作线下次开工前先同步 `origin/main`。
+5. PR 合并后，由项目负责人删除对应的分支和工作目录；工作线下次开工前先同步 `origin/main`。
 
-6. 开源仓库的同步由「资深开发」在 main 为绿时进行，各会话不要自己运行 `npm run repo:sync`。
+6. 开源仓库 `ehomekevin/polaris-remote` 的同步每次先请示主人批准，在 main 为绿时由项目负责人执行，各会话不要自己运行 `npm run repo:sync`。
+
+### 审查三轮上限
+
+同一 PR 第三轮修复复审仍未通过，立即转三方会审；Opus、Codex、Antigravity 各出根因方案，汇总共识后派一个 worker 修，不派第四轮补丁。更换模型或人员沿用该 PR 轮次。三方会审由协调方（协调助理）组织。
+
+完整的开发、审查、合并、高危审批、CI 门禁与真机验收分工见 [docs/ROLES.md](./docs/ROLES.md)。
+
+## 工作闭环
+
+与上述合并流程及 [docs/ROLES.md](./docs/ROLES.md) 分工衔接，本仓库执行「上下文 → 审查前自动检查 → 独立审查 → 每周复盘」工作闭环：
+
+1. **上下文**：任务书一次给全，明确目标、范围与不做什么、可判定的验收标准、汇报格式和本轮第几轮。worker 开工先按本文件 AOCI 章节接入，用索引定位候选，再沿任务相关链接和源码引用核实全部入口（不以索引替代直接源码证据，与上方「建立、生成和恢复认知」第 2 条一致），同时读 `AGENTS.md`、状态文件和 skill 已知坑。长期规则写进仓库文件或 skill，不靠聊天口头交代。
+
+2. **审查前自动检查**：能用脚本判定的问题在交审查前由脚本挡住，覆盖清单包括：
+   - 本机绝对路径
+   - 凭据（密钥、Token、证书等）
+   - 只查未暂存变动的空白检查
+   - AOCI 索引与基线不一致
+   - 多文件语法检查只查首个
+   - 测试未隔离 `HOME`
+   - 其他可机械判定的同类问题
+
+   自动检查脚本待协调方推广的试点成果到位后接入，此处先定规则与清单，接入前按清单自检并执行仓库既有校验。所有修复类改动必须附带「撤掉修复就失败」的测试。
+
+3. **独立审查**：由协调方派新会话的 Codex 审查；界面改动另附三种宽度截图。第三轮修复复审仍未通过时按上方「审查三轮上限」转三方会审，换人或换模型接手沿用轮次。规则不明导致反复时，先请协调方定规则再继续修改。
+
+4. **每周复盘**：协调方每周一复盘全部审查报告，统计几轮过审、首轮通过率与问题类别。同一类问题出现两次即固化为自动检查或写进 skill 已知坑，不靠改提示词。
+
+5. **worker 汇报与复发预防**：worker 汇报必须写明：跑了哪些检查和测试（具体命令和结果）、用没用 AOCI、哪些没验证（含被跳过或受平台/工具链限制未执行的用例）。审查发现回来时先判断以前是否出现过，出现过就同步补充自动检查或写入 skill 已知坑。
+
+### 已知坑
+
+1. **AOCI 条目描述写大**（PR #43、#45 两次被审出）：用前缀或通配代替实际枚举集合，只写成功或拒绝分支而漏掉「无法核对就降级继续」分支，声称跨语言或跨端一致却无测试向量支撑，或把「通常一起发生」写成「必然相随」。写条目时逐条回到源码核实，写不出证据的保证就不写。
+2. **新工作树缺依赖或原生产物导致本地测试漏跑或卡住**（多次文档 PR 曾出现）：新工作树未装依赖，或仅跑 `npm run build`（仅构建 TypeScript 与 Vite，不含原生产物）就直接跑契约测试，会在需要 Rust PTY（第 7 项）或 macOS Swift 媒体引擎（第 8a、15a 项）处失败或跳过。开 PR 前先按序执行 `npm ci`（不改 `package-lock.json`）、`npm run build:terminal-host`（macOS 另跑 `npm run build:media-engine`）与 `npm run build`，再在隔离的临时 `HOME` 下实跑 `npm run test:contracts`，如实记录命令、结果、耗时以及缺产物或工具链时的未执行/跳过范围。
+3. **审查轮次首提多计**：首次提交 PR 时误填轮次 `1` 而非 `0`，导致轮次多计一轮。首次提交轮次一律填 `0`，仅在按审查意见修复后逐轮递增，更换模型或人员沿用该 PR 轮次。
+4. **缺少已编译的 Rust PTY 产物会阻断整条契约链，且 Linux CI 存在平台与快照跳过**：`tests/protocol-contract.test.mjs` 第 7 项断言 `native/bin/easyremote-terminal-host` 存在，缺少该产物时套件会在第 7 项失败退出导致后续协议用例均不执行，`package.json` 中 `test:contracts` 的 `&&` 也会阻断其余 10 个测试文件自动运行，且 `EASYREMOTE_CONTRACT_ONLY` 仅支持第 `8`、`13` 组；同时 Linux CI 会跳过 `8a`、`13a`、`exit-cleanup` 的 macOS 原生插件测试（`15a` 不进 `darwin` 分支），开源快照二次回归还会按设计跳过 `19a`、`26`、`27`、`Update 2a`、`Relay 4b`、`Edge WS auth`。缺少已编译的 Rust PTY 产物（如无 Rust 工具链）时，先在隔离临时 `HOME` 下分别运行其余 10 个测试文件（`HOME="$tmp_home" node tests/<name>.test.mjs`），按平台与产物条件可用 `HOME="$tmp_home" EASYREMOTE_CONTRACT_ONLY=8,13 node tests/protocol-contract.test.mjs` 单跑第 `8`、`13` 组，第 7 项及 Linux 可执行的其余协议用例交由 CI 覆盖，并在报告与 PR 正文中明确写出本地未执行的其余协议用例以及 Linux CI 跳过/未执行项。

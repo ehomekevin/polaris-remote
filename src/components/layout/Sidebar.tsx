@@ -1,3 +1,4 @@
+import { cloudSecondScreenEnabled } from '../../data/cloudSecondScreen'
 import React, { useEffect, useState } from 'react'
 import {
   Check,
@@ -45,8 +46,8 @@ export const Sidebar: React.FC = () => {
   })
   const [qrOpen, setQrOpen] = useState(false)
   const [copiedLocalId, setCopiedLocalId] = useState(false)
-  const isSecondScreenLive = Boolean(secondScreen.active && secondScreen.token && (secondScreen.lanUrl || secondScreen.publicUrl))
-  const mobileUrl = secondScreen.lanUrl || secondScreen.publicUrl || ''
+  const mobileUrl = secondScreen.lanUrl || (cloudSecondScreenEnabled && secondScreen.publicUrl) || ''
+  const isSecondScreenLive = Boolean(secondScreen.active && secondScreen.token && mobileUrl)
   const qrMatrix = isSecondScreenLive ? generateQrMatrix(mobileUrl) : []
 
   const localStation = devices.find((d) => d.isLocal) ?? devices[0]
@@ -302,7 +303,9 @@ export const Sidebar: React.FC = () => {
                   <MonitorSmartphone className="h-7 w-7" />
                 </div>
                 <p className="text-[12px] leading-relaxed text-[var(--er-text-2)]">
-                  当前尚未开启无线副屏会话。开启后将生成实时配对二维码与局域网 / 云端接入链接，无需安装移动端 App 即可在浏览器使用。
+                  {cloudSecondScreenEnabled
+                    ? '当前尚未开启无线副屏会话。开启后将生成实时配对二维码与局域网 / 云端接入链接，无需安装移动端 App 即可在浏览器使用。'
+                    : '请在电脑上开启无线副屏，再用同一局域网或 Tailscale 网络中的设备扫码接入。'}
                 </p>
                 <button
                   onClick={() => {

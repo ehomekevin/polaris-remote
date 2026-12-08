@@ -89,7 +89,7 @@
       <ul>
         <li><strong>Isolated Remote Chrome (CDP)</strong>: Headless browser streaming with Held-ACK sliding-window backpressure—no fighting over the host mouse.</li>
         <li><strong>Binary TCP Port Tunneling</strong>: Auto-discovers listening remote dev ports and forwards them over raw binary WebSockets.</li>
-        <li><strong>Persistent PTY & Wireless Display</strong>: Native Rust PTY daemon (with <code>tmux</code> fallback), bidirectional file transfer, and touch-ready iPad second screen.</li>
+        <li><strong>Persistent PTY & Wireless Display</strong>: Native Rust PTY daemon (with <code>tmux</code> fallback), bidirectional file transfer, and a view-only iPad / phone second screen.</li>
       </ul>
     </td>
     <td width="50%" valign="top">

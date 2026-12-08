@@ -30,6 +30,14 @@ function openAuthWebSocket(authUrl, options = {}) {
   return new WebSocket(url, { ...options, headers })
 }
 
+// Native addon commands that run on its display queue (see sendHelperCommand).
+const DISPLAY_QUEUE_COMMAND_RE = /virtual_display|^(?:set_display_mode|list_display_modes)$/
+const SCREENSHOT_TIMEOUT_MS = 3500
+const SCREENSHOT_KILL_GRACE_MS = 1000
+// dispose(): the whole shutdown, and the share of it kept for stopping the input helper.
+const DISPOSE_TIMEOUT_MS = 4000
+const HELPER_STOP_RESERVE_MS = 600
+
 class HostAgent {
   constructor({
     appRoot,
@@ -78,6 +86,13 @@ class HostAgent {
     this.mediaStreams = new Map()
     this.mediaStreamGen = new Map()
     this.stoppingMediaPromises = new Map()
+    this.ephemeralProcs = new Set()
+    // Streams that are between startNativeMediaStream() being called and their engine being spawned:
+    // streamId -> { gen, owner }. A renderer that goes away takes its pending starts with it.
+    this.pendingMediaStarts = new Map()
+    // Every media engine child that has not exited yet (a stream leaves mediaStreams as soon as its stop begins).
+    this.mediaEngineProcs = new Set()
+    this.screenshotTimeoutMs = SCREENSHOT_TIMEOUT_MS
     this.secondScreenSockets = new Map()
     this.lastUntrustedNotifyTs = 0
     this.recordingStreams = new Map()
@@ -307,6 +322,19 @@ class HostAgent {
       return Promise.resolve({ ok: true, trusted: true, noop: true, reason: cmd.reason })
     }
     const addon = this.loadNativeAddon()
+    // Display commands end in CoreGraphics calls that wait on WindowServer. They run on the addon's own queue, off
+    // this thread, so a window server that does not answer cannot stop the main process's timers (the shutdown
+    // deadline above all). Input commands stay synchronous: they must not queue behind a display change.
+    if (addon && typeof addon.executeCommandAsync === 'function' && DISPLAY_QUEUE_COMMAND_RE.test(String(cmd?.type || ''))) {
+      try {
+        return Promise.resolve(addon.executeCommandAsync(JSON.stringify(cmd))).then(
+          (text) => JSON.parse(text),
+          (err) => ({ ok: false, inProcess: true, error: String(err) })
+        )
+      } catch (err) {
+        return Promise.resolve({ ok: false, inProcess: true, error: String(err) })
+      }
+    }
     if (addon && typeof addon.executeCommand === 'function') {
       try {
         return Promise.resolve(JSON.parse(addon.executeCommand(JSON.stringify(cmd))))
@@ -1944,6 +1972,33 @@ class HostAgent {
     return { ok: true, mode: effective, width, height, fps: 60 }
   }
 
+  /**
+   * A control message (JSON) from a hub host stream: the TV remote channel's messages and keyframe requests. A
+   * second-screen connection is a display only, so second_screen:input is not handled: nothing a second-screen hub
+   * sends, from this device's own hub or a remote one, reaches the input helper. A TV controls the computer on its
+   * own channel (tv_remote:input, authorized by its control grant).
+   */
+  hostStreamControlMessage(streamId, raw) {
+    try {
+      const msg = JSON.parse(raw.toString())
+      if (msg.type === 'tv_remote:input') {
+        this.tvControlInput(streamId, msg)
+      } else if (msg.type === 'tv_remote:request_keyframe') {
+        if (this.tvControl?.streamId === streamId) this.requestNativeKeyframe(streamId)
+      } else if (msg.type === 'tv_remote:hotkey') {
+        this.tvControlHotkey(streamId, msg)
+      } else if (msg.type === 'tv_remote:configure') {
+        this.tvControlConfigure(streamId, msg)
+      } else if (msg.type === 'tv_remote:lock') {
+        this.tvControlLockNow(streamId, msg)
+      } else if (msg.type === 'second_screen:request_keyframe') {
+        this.requestNativeKeyframe(streamId)
+      }
+    } catch {
+      // ignore non-json direct control messages
+    }
+  }
+
   /** Control input the hub forwarded from the bound TV (already sanitized there; translated here). */
   tvControlInput(streamId, msg) {
     const tc = this.tvControl
@@ -2470,6 +2525,11 @@ class HostAgent {
     return path.join(this.appRoot, 'native', 'bin', 'easyremote-media-engine')
   }
 
+  /** Spawns the media engine binary (a seam for tests). */
+  spawnMediaEngine(bin, args, options) {
+    return spawn(bin, args, options)
+  }
+
   captureScreenshotNative({ displayId = 0, maxEdge = 720, quality = 68 } = {}) {
     if (process.platform !== 'darwin' && process.platform !== 'win32') {
       return Promise.resolve({ ok: false, error: 'unsupported_platform' })
@@ -2485,23 +2545,42 @@ class HostAgent {
         '--width', String(Math.max(240, Math.min(1920, Number(maxEdge) || 720))),
         '--quality', String(Math.max(0.35, Math.min(0.92, (Number(quality) || 68) / 100))),
       ]
-      const proc = spawn(bin, args, { stdio: ['ignore', 'pipe', 'ignore'] })
+      const proc = this.spawnMediaEngine(bin, args, { stdio: ['ignore', 'pipe', 'ignore'] })
+      this.ephemeralProcs.add(proc)
       const chunks = []
       let settled = false
+      let killTimer = null
+      // The child stays in ephemeralProcs until it has really gone, so dispose() can still reach it.
+      const releaseProc = () => {
+        if (killTimer) clearTimeout(killTimer)
+        killTimer = null
+        this.ephemeralProcs.delete(proc)
+      }
       const timer = setTimeout(() => {
         if (settled) return
         settled = true
-        try { proc.kill() } catch {}
+        // The timeout ends the caller's wait only. The child gets SIGTERM, then SIGKILL if it is still there.
+        try { proc.kill('SIGTERM') } catch {}
+        killTimer = setTimeout(() => {
+          killTimer = null
+          try {
+            if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL')
+          } catch {}
+        }, SCREENSHOT_KILL_GRACE_MS)
+        killTimer.unref?.()
         resolve({ ok: false, error: 'native_screenshot_timeout' })
-      }, 3500)
+      }, this.screenshotTimeoutMs)
+      proc.on('close', releaseProc)
       proc.stdout.on('data', (c) => chunks.push(c))
       proc.on('error', (err) => {
+        releaseProc()
         if (settled) return
         settled = true
         clearTimeout(timer)
         resolve({ ok: false, error: err?.message || String(err) })
       })
       proc.on('exit', (code) => {
+        releaseProc()
         if (settled) return
         settled = true
         clearTimeout(timer)
@@ -2540,6 +2619,9 @@ class HostAgent {
     directMediaWsUrl = '',
     e2eSessionId = '',
     e2eTunnelId = '',
+    // Who asked: 'renderer' for a start that came over IPC (set by the IPC handler, never by the renderer itself),
+    // 'main' for the main process's own streams (TV control).
+    owner = 'main',
   } = {}) {
     if (process.platform !== 'darwin' && process.platform !== 'win32') {
       return { ok: false, error: 'native_media_engine_unsupported_platform' }
@@ -2551,6 +2633,13 @@ class HostAgent {
 
     const gen = (this.mediaStreamGen.get(streamId) || 0) + 1
     this.mediaStreamGen.set(streamId, gen)
+    // Until the engine is spawned this start exists only as a generation number: recorded here, with its owner, so
+    // stopRendererMediaStreams() can cancel it while it waits for the sibling stream below to stop.
+    const pendingStart = { gen, owner: owner === 'renderer' ? 'renderer' : 'main' }
+    this.pendingMediaStarts.set(streamId, pendingStart)
+    const clearPendingStart = () => {
+      if (this.pendingMediaStarts.get(streamId) === pendingStart) this.pendingMediaStarts.delete(streamId)
+    }
     if (!audioOnly) this.wakeDisplayForCapture()
 
     const siblingStops = [this.stopNativeMediaStream(streamId, { bumpGen: false })]
@@ -2561,6 +2650,9 @@ class HostAgent {
     }
     await Promise.allSettled(siblingStops)
 
+    // Checked again right before the spawn (nothing awaits between here and it): a stop, a newer start, or the
+    // owning renderer going away while we waited has moved the generation on.
+    clearPendingStart()
     if (this.mediaStreamGen.get(streamId) !== gen) {
       return { ok: false, error: 'superseded_before_spawn' }
     }
@@ -2580,13 +2672,19 @@ class HostAgent {
       '--quality', String(quality),
     ]
 
-    const proc = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] })
+    const proc = this.spawnMediaEngine(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] })
+    this.mediaEngineProcs.add(proc)
+    const releaseEngineProc = () => this.mediaEngineProcs.delete(proc)
+    proc.once('exit', releaseEngineProc)
+    proc.once('close', releaseEngineProc)
+    proc.once('error', releaseEngineProc)
     const magic = Buffer.from([0x45, 0x52])
     let pending = Buffer.alloc(0)
     let scratch = Buffer.alloc(0)
     const entry = {
       proc,
       streamId,
+      owner: pendingStart.owner,
       displayId,
       codec,
       stoppedByUser: false,
@@ -2664,67 +2762,7 @@ class HostAgent {
         dws.on('open', () => {
           dws._socket?.setNoDelay?.(true)
         })
-        const rcMod = this.receiverControlMod || (await import('../shared/receiverControl.mjs').catch(() => null))
-        dws.on('message', (raw) => {
-          try {
-            const msg = JSON.parse(raw.toString())
-            if (msg.type === 'tv_remote:input') {
-              this.tvControlInput(streamId, msg)
-            } else if (msg.type === 'tv_remote:request_keyframe') {
-              if (this.tvControl?.streamId === streamId) this.requestNativeKeyframe(streamId)
-            } else if (msg.type === 'tv_remote:hotkey') {
-              this.tvControlHotkey(streamId, msg)
-            } else if (msg.type === 'tv_remote:configure') {
-              this.tvControlConfigure(streamId, msg)
-            } else if (msg.type === 'tv_remote:lock') {
-              this.tvControlLockNow(streamId, msg)
-            } else if (msg.type === 'second_screen:input' && msg.payload) {
-              // The hub filters by receiver class; this second allowlist keeps anything else away from the helper.
-              // A TV control stream takes only control_input.
-              if (this.tvControl?.streamId === streamId) return
-              const payload = rcMod?.sanitizeSecondScreenInput(msg.payload, { allowKeyboard: true })
-              if (!payload) return
-              const targetDid = Number(msg.virtualDisplayId || entry.displayId || 0)
-              Promise.resolve(
-                this.sendHelperCommand({
-                  ...payload,
-                  displayId: targetDid,
-                })
-              )
-                .then((res) => {
-                  if (res && res.trusted === false) {
-                    const now = Date.now()
-                    if (now - this.lastUntrustedNotifyTs > 8000) {
-                      this.lastUntrustedNotifyTs = now
-                      if (dws.readyState === WebSocket.OPEN && entry.directToken) {
-                        dws.send(
-                          JSON.stringify({
-                            type: 'second_screen:toast',
-                            token: entry.directToken,
-                            level: 'warn',
-                            message:
-                              'Mac 未开启「辅助功能」权限，触控已被系统拦截；请在系统设置 → 隐私与安全性 → 辅助功能中开启 Electron',
-                          })
-                        )
-                      }
-                      this.onMediaPacket({
-                        streamId,
-                        packetType: 5,
-                        codecId: 0,
-                        timestampMs: now,
-                        status: { ok: true, event: 'accessibility_untrusted' },
-                      })
-                    }
-                  }
-                })
-                .catch(() => {})
-            } else if (msg.type === 'second_screen:request_keyframe') {
-              this.requestNativeKeyframe(streamId)
-            }
-          } catch {
-            // ignore non-json direct control messages
-          }
-        })
+        dws.on('message', (raw) => this.hostStreamControlMessage(streamId, raw))
         dws.on('error', (err) => {
           console.warn(`[MediaEngine ${streamId} directWs error]`, err?.message || err)
         })
@@ -3128,35 +3166,176 @@ class HostAgent {
     return { ok: true, path: entry.path, sizeBytes: entry.bytesWritten }
   }
 
-  async dispose() {
+  /**
+   * Releases a virtual display directly through the native addon / input helper.
+   * Used during main-process shutdown (where the renderer is already gone and
+   * deferred IPC removal must not delay teardown).
+   */
+  async removeVirtualDisplay(displayId) {
+    const cmd = { type: 'remove_virtual_display' }
+    if (displayId !== undefined && displayId !== null && Number(displayId) > 0) {
+      cmd.displayId = Number(displayId)
+    }
+    return this.sendHelperCommand(cmd)
+  }
+
+  /**
+   * Stops every native media stream owned by the renderer (remote control, audio, second screen), including a
+   * start that has not spawned its engine yet, while preserving the main process's TV control stream.
+   */
+  async stopRendererMediaStreams({ waitMs = 450 } = {}) {
+    const tvStreamId = this.tvControl?.streamId || null
     const stopIds = new Set([
       ...this.mediaStreams.keys(),
       ...this.stoppingMediaPromises.keys(),
     ])
-    await Promise.allSettled(Array.from(stopIds).map((id) => this.stopNativeMediaStream(id)))
+    // stopNativeMediaStream() moves the stream's generation on even when no engine runs yet, which is what makes a
+    // pending start give up before it spawns.
+    for (const [id, pending] of this.pendingMediaStarts) {
+      if (pending.owner === 'renderer') stopIds.add(id)
+    }
+    for (const [id, entry] of this.mediaStreams) {
+      if (entry?.owner === 'main') stopIds.delete(id)
+    }
+    if (tvStreamId) stopIds.delete(tvStreamId)
+    if (stopIds.size === 0) return { ok: true, stopped: [] }
+    const ids = Array.from(stopIds)
+    await Promise.allSettled(ids.map((id) => this.stopNativeMediaStream(id, { waitMs })))
+    return { ok: true, stopped: ids }
+  }
+
+  async _stopHelperProc(waitMs = 400) {
+    const proc = this.helperProc
+    this.helperProc = null
+    if (!proc || proc.exitCode !== null || proc.signalCode !== null) return
+    await new Promise((resolve) => {
+      let done = false
+      let killTimer = null
+      const finish = () => {
+        if (done) return
+        done = true
+        if (killTimer) clearTimeout(killTimer)
+        resolve()
+      }
+      proc.once('exit', finish)
+      try {
+        proc.stdin?.end?.()
+      } catch {
+        // ignore
+      }
+      try {
+        if (!proc.killed) proc.kill('SIGTERM')
+      } catch {
+        // ignore
+      }
+      killTimer = setTimeout(() => {
+        try {
+          if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL')
+        } catch {
+          // ignore
+        }
+        finish()
+      }, Math.max(0, waitMs))
+      killTimer.unref?.()
+    })
+  }
+
+  /** SIGKILL for every child only this process uses, whatever state its orderly stop is in. Synchronous. */
+  _killOwnedChildrenNow() {
+    const procs = [
+      ...Array.from(this.ephemeralProcs),
+      ...Array.from(this.mediaEngineProcs),
+      this.helperProc,
+    ]
+    this.ephemeralProcs.clear()
+    for (const proc of procs) {
+      try {
+        if (proc && proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL')
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  /**
+   * Shuts the agent down within `timeoutMs`, one deadline for everything.
+   *
+   * The children only this process uses (media engines, screenshot helpers, the input helper) are reclaimed first
+   * and are not kept waiting by Chrome or the NAS mounts: those slower cleanups run alongside, and all of them
+   * are cut off at the same deadline. Whatever is left then gets SIGKILL before this returns.
+   */
+  async dispose({ timeoutMs = DISPOSE_TIMEOUT_MS } = {}) {
+    const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0)
+    const remaining = (reserveMs = 0) => Math.max(0, deadline - Date.now() - reserveMs)
+    const within = (promise, reserveMs = 0) => {
+      let timer = null
+      return Promise.race([
+        Promise.resolve(promise).catch(() => null),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, remaining(reserveMs))
+        }),
+      ]).finally(() => clearTimeout(timer))
+    }
+
+    const reclaimChildren = (async () => {
+      // TV control and the streams go first: ending them uses the input helper (display removal, input release on
+      // platforms without the in-process addon). The helper's own TERM/KILL keeps a reserved share of the deadline.
+      await within((async () => {
+        if (this.tvControl) {
+          await this.tvControlEnd(this.tvControl.sid, 'app-quit', { lock: false }).catch(() => {})
+        }
+        const stopIds = new Set([
+          ...this.mediaStreams.keys(),
+          ...this.stoppingMediaPromises.keys(),
+          ...this.pendingMediaStarts.keys(),
+        ])
+        await Promise.allSettled(Array.from(stopIds).map((id) => this.stopNativeMediaStream(id)))
+      })(), HELPER_STOP_RESERVE_MS)
+      for (const proc of Array.from(this.ephemeralProcs)) {
+        try {
+          if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL')
+        } catch {
+          // ignore
+        }
+      }
+      await this._stopHelperProc(Math.min(400, remaining()))
+    })()
+
     for (const entry of this.recordingStreams.values()) {
       try {
         entry.stream.end()
       } catch {
-        // ignore close errors
+        // ignore
       }
     }
     this.recordingStreams.clear()
-    if (this.subsystemsPromise) {
-      const subs = await this.subsystemsPromise.catch(() => null)
-      subs?.tmux?.dispose()
-      subs?.chrome?.dispose()
-      subs?.pluginManager?.dispose()
-      subs?.localLanHost?.dispose()
-      await Promise.race([
-        subs?.nasMounts?.unmountAll?.().catch(() => null),
-        new Promise((resolve) => setTimeout(resolve, 8000)),
-      ])
-    }
     for (const id of this.localServers.keys()) this.stopLocalPortListener(id)
     for (const sock of this.remoteSockets.values()) sock.destroy()
     this.remoteSockets.clear()
-    if (this.helperProc) this.helperProc.kill()
+
+    const disposeSubsystems = (async () => {
+      if (!this.subsystemsPromise) return
+      const subs = await this.subsystemsPromise.catch(() => null)
+      if (!subs) return
+      for (const stop of [
+        () => subs.tmux?.dispose(),
+        () => subs.pluginManager?.dispose(),
+        () => subs.localLanHost?.dispose(),
+      ]) {
+        try {
+          stop()
+        } catch {
+          // ignore
+        }
+      }
+      await Promise.allSettled([
+        Promise.resolve().then(() => subs.chrome?.dispose?.()),
+        Promise.resolve().then(() => subs.nasMounts?.unmountAll?.()),
+      ])
+    })()
+
+    await within(Promise.allSettled([reclaimChildren, disposeSubsystems]))
+    this._killOwnedChildrenNow()
   }
 }
 

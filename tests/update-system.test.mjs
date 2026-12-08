@@ -5,6 +5,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
+import { mock, test } from 'node:test'
 import { API_PATHS } from '../shared/protocol.mjs'
 import {
   PRODUCTION_UPDATE_ED25519_PUBKEY_HEX,
@@ -15,10 +16,80 @@ import {
   verifyUpdateManifest,
 } from '../shared/updateManifest.mjs'
 import { loadCommercialExtension } from '../server/modules/commercialExtension.mjs'
+import { createLocalActionApi } from '../server/modules/localActionApi.mjs'
 import { createUpdateService } from '../server/modules/updateService.mjs'
 
 const require = createRequire(import.meta.url)
 const { createPolarisUpdater } = require('../electron/updater.cjs')
+
+await test('HTTP and account token validation', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'polaris-token-test-'))
+  const prevHome = process.env.EASYREMOTE_HOME
+  const prevAllow = process.env.EASYREMOTE_ALLOW_UNAUTH_ADMIN
+  process.env.EASYREMOTE_HOME = home
+  delete process.env.EASYREMOTE_ALLOW_UNAUTH_ADMIN
+
+  let status
+  const authDeps = {
+    authToken: 'test',
+    peersByClientId: new Map(),
+    sendHttpJson: (_res, code) => { status = code },
+    readBodyJson: async () => assert.fail('Unauthorized requests must not read the body'),
+  }
+  const publish = { method: 'POST', headers: { authorization: 'Bearer tést' } }
+  const compare = mock.method(crypto, 'timingSafeEqual', (first, second) => {
+    assert.equal(first.length, second.length, 'Only equally sized buffers may reach the comparison primitive')
+    return first.equals(second)
+  })
+  const update = createUpdateService(authDeps)
+  const unconfiguredUpdate = createUpdateService({ ...authDeps, authToken: '' })
+  try {
+    await t.test('update publisher rejects a different UTF-8 byte length', async () => {
+      status = undefined
+      assert.equal(await update.handleHttpRoutes(publish, {}, API_PATHS.ADMIN_UPDATE_PUBLISH), true)
+      assert.equal(status, 401)
+    })
+    await t.test('unconfigured update publisher returns 401', async () => {
+      status = undefined
+      assert.equal(await unconfiguredUpdate.handleHttpRoutes(publish, {}, API_PATHS.ADMIN_UPDATE_PUBLISH), true)
+      assert.equal(status, 401)
+    })
+
+    await t.test('local action rejects a different UTF-8 byte length', async () => {
+      const local = createLocalActionApi(authDeps)
+      const localReq = { ...publish, method: 'GET', socket: { remoteAddress: '127.0.0.1' } }
+      const localUrl = new URL(API_PATHS.LOCAL_DEVICES, 'http://localhost')
+      status = undefined
+      assert.equal(await local.handleLocalActionHttpRoutes(localReq, {}, localUrl.pathname, localUrl), true)
+      assert.equal(status, 401)
+    })
+
+    const commercial = await loadCommercialExtension({ authDeps })
+    const options = { skip: !commercial.authEnabled && 'Commercial extension unavailable' }
+    await t.test('account extraction rejects a different UTF-8 byte length as the hub token', options, () => {
+      const req = { headers: { authorization: 'Bearer té.t' } }
+      assert.equal(commercial.authService.extractAccountToken(req), 'té.t')
+    })
+    await t.test('account verification rejects a different UTF-8 signature byte length', options, () => {
+      // A synthetic digest keeps this check focused on the comparison.
+      const hmac = mock.method(crypto, 'createHmac', () => ({ update: () => ({ digest: () => 'test' }) }))
+      try {
+        assert.equal(commercial.authService.verifyAccountToken('fixture.tést'), null)
+      } finally {
+        hmac.mock.restore()
+      }
+    })
+  } finally {
+    compare.mock.restore()
+    unconfiguredUpdate.close()
+    update.close()
+    if (prevHome === undefined) delete process.env.EASYREMOTE_HOME
+    else process.env.EASYREMOTE_HOME = prevHome
+    if (prevAllow === undefined) delete process.env.EASYREMOTE_ALLOW_UNAUTH_ADMIN
+    else process.env.EASYREMOTE_ALLOW_UNAUTH_ADMIN = prevAllow
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
 
 function generateTestKeypair() {
   const { privateKey } = crypto.generateKeyPairSync('ed25519')
