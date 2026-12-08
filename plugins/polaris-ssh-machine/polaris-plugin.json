@@ -1,0 +1,39 @@
+{
+  "protocolVersion": 1,
+  "id": "polaris.machine.ssh",
+  "name": "无头服务器 / 树莓派 / Docker 终端",
+  "version": "1.0.0",
+  "description": "自动解析 ~/.ssh/config 与自定义主机列表，以交互式 PTY 终端接管 Linux 服务器、树莓派、NAS、Docker 与嵌入式设备。",
+  "author": "Polaris Official",
+  "icon": "Terminal",
+  "category": "machine-headless",
+  "driverType": "stdio-driver",
+  "runtime": "node",
+  "entry": "driver.mjs",
+  "streamMode": "terminal",
+  "permissions": ["subprocess", "network", "filesystem"],
+  "capabilities": {
+    "discover": true,
+    "launch": true,
+    "video": false,
+    "terminal": true,
+    "input": true,
+    "remoteRelay": true
+  },
+  "configSchema": [
+    {
+      "key": "hosts",
+      "label": "自定义 SSH 主机列表 (JSON)",
+      "type": "json",
+      "default": [],
+      "description": "示例: [{\"id\":\"rpi\",\"name\":\"树莓派 5\",\"host\":\"192.168.1.90\",\"port\":22,\"user\":\"pi\"}]"
+    }
+  ],
+  "quickActions": [
+    { "id": "sys_info", "label": "系统与磁盘", "icon": "Cpu" },
+    { "id": "docker_ps", "label": "Docker 容器", "icon": "Box" },
+    { "id": "gpu_info", "label": "GPU / 负载", "icon": "Activity" },
+    { "id": "ctrl_c", "label": "Ctrl+C 中断", "icon": "Square" }
+  ],
+  "launchHint": "输入 user@host 或 SSH 别名（如 ubuntu@10.0.0.8）一键直连"
+}

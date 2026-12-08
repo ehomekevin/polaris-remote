@@ -14,6 +14,7 @@ import {
   KeyRound,
   Monitor,
   MoreHorizontal,
+  HardDrive,
   Network,
   Pin,
   PinOff,
@@ -25,6 +26,7 @@ import {
   Terminal as TerminalIcon,
   Trash2,
   X,
+  Blocks,
 } from 'lucide-react'
 import { useApp } from '../../context/AppContext'
 import { Device } from '../../types/remote'
@@ -82,7 +84,9 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
     openFileTransfer,
     openTerminal,
     openChrome,
+    openPluginsForDevice,
     openPortMapping,
+    openNas,
     renameDevice,
     deleteDevice,
     wakeOnLanDevice,
@@ -92,7 +96,6 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
     togglePinQuickApp,
     addQuickApp,
     pushToast,
-    startLocalLoopbackStream,
     refreshDeviceSnapshot,
     isElectronRuntime,
     accessibilityTrusted,
@@ -193,7 +196,7 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
       : device.status === 'offline'
         ? '设备离线'
         : device.isLocal
-          ? '本机环回就绪'
+          ? '本机就绪'
           : 'P2P 直连稳定'
 
   const modeLabels: Record<'desktop' | 'window' | 'view', string> = {
@@ -230,16 +233,22 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
           <div className="flex items-center gap-2 text-[12.5px] text-[var(--er-accent)]">
             <ShieldAlert className="h-4 w-4 shrink-0" />
             <span>
-              正在被 <strong className="font-semibold text-[var(--er-text)]">{device.controlledBy ?? '其他设备'}</strong>{' '}
-              远程控制中（已连接 <span className="font-metric">{device.controlledMinutes ?? 12}</span> 分钟）
+              正在被 <strong className="font-semibold text-[var(--er-text)]">{device.controlledBy || '其他设备'}</strong>{' '}
+              远程控制中
+              {device.controlledSince ? (
+                <>
+                  （已连接{' '}
+                  <span className="font-metric">
+                    {Math.max(1, Math.floor((Date.now() - device.controlledSince) / 60000))}
+                  </span>{' '}
+                  分钟）
+                </>
+              ) : null}
             </span>
           </div>
           <button
-            onClick={() => {
-              if (device.isLivePeer && device.isSameAccount) takeoverDevice(device.id)
-              else setConfirmModal('takeover')
-            }}
-            className="rounded-full bg-[var(--er-surface)] px-3.5 py-1 text-[11.5px] font-semibold text-[var(--er-text)] shadow-[var(--er-btn-shadow)] hover:bg-[var(--er-hover)]"
+            onClick={() => setConfirmModal('takeover')}
+            className="shrink-0 rounded-full bg-[var(--er-surface)] px-3.5 py-1 text-[11.5px] font-semibold text-[var(--er-text)] shadow-[var(--er-btn-shadow)] hover:bg-[var(--er-hover)]"
           >
             直接全屏接管
           </button>
@@ -266,7 +275,11 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
                   ? `实时 WebRTC · ${device.runtime === 'electron' ? 'Electron 宿主' : 'Web 对端'}`
                   : canOperate
                     ? '同账号极速直连'
-                    : device.status === 'sleeping'
+                    : isControlled
+                      ? isControlledByOther
+                        ? `受控中 · ${device.controlledBy || '其他设备'}`
+                        : '本机正在控制'
+                      : device.status === 'sleeping'
                       ? '局域网休眠待唤醒'
                       : '设备离线'}
             </span>
@@ -400,7 +413,7 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
           </button>
 
           {specsOpen && (
-            <div className="er-pop-in absolute right-0 top-11 z-40 w-72 rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-4 text-[var(--er-text)] shadow-[var(--er-popover-shadow)]">
+            <div className="er-pop-in absolute right-0 top-11 z-40 w-72 max-w-[calc(100vw-24px)] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-4 text-[var(--er-text)] shadow-[var(--er-popover-shadow)]">
               <div className="mb-3 flex items-center justify-between border-b border-[var(--er-border)] pb-2">
                 <span className="flex items-center gap-1.5 text-[12.5px] font-semibold">
                   <Cpu className="h-3.5 w-3.5 text-[var(--er-accent)]" /> 硬件规格
@@ -560,7 +573,7 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
 
               <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-white/30 px-2.5 py-1 text-[11px] font-medium text-[var(--er-sky-muted)] dark:bg-white/10">
                 <ArrowUpRight className="h-3 w-3" />
-                <span>点击上方屏幕进入</span>
+                <span>{device.isLocal ? '当前本机' : '点击上方屏幕进入'}</span>
               </span>
             </div>
 
@@ -621,11 +634,29 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => handleToolTrigger(() => openPluginsForDevice(device.id, 'polaris.app.remote'))}
+              className="er-sky-trig"
+              title="远控该设备上的 AI 软件 / 任意应用 / 插件目标"
+            >
+              <Blocks className="h-3 w-3 shrink-0" />
+              <span>应用/插件</span>
+            </button>
+            <button
+              type="button"
               onClick={() => handleToolTrigger(() => openPortMapping(device.id))}
               className="er-sky-trig"
             >
               <Network className="h-3 w-3 shrink-0" />
               <span>端口</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleToolTrigger(() => openNas(device.id))}
+              className="er-sky-trig"
+              title="扫描这台设备所在局域网的 NAS：打开管理页、唤醒"
+            >
+              <HardDrive className="h-3 w-3 shrink-0" />
+              <span>NAS</span>
             </button>
             {isElectronRuntime && window.easyRemoteNative?.setDeviceUnlockPassword ? (
               <button
@@ -641,18 +672,7 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
                 <span>Touch ID</span>
                 <span className={`er-dot ${hasUnlockPassword ? 'online' : 'offline'}`} />
               </button>
-            ) : device.isLocal ? (
-              <button
-                type="button"
-                onClick={startLocalLoopbackStream}
-                className="er-sky-trig"
-                title="启动本机实时采集测试"
-              >
-                <Monitor className="h-3 w-3 shrink-0" />
-                <span>本机采集</span>
-                <span className="er-dot online" />
-              </button>
-            ) : (
+            ) : device.isLocal ? null : (
               <button
                 type="button"
                 onClick={() => openDesktopInNewWindow(device)}
@@ -831,8 +851,8 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
 
       {/* Confirmation Modals */}
       {confirmModal && (
-        <div className="er-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-sm">
-          <div className="er-pop-in w-[380px] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-6 shadow-[var(--er-popover-shadow)]">
+        <div className="er-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-sm">
+          <div className="er-pop-in w-[380px] max-w-[calc(100vw-24px)] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-6 shadow-[var(--er-popover-shadow)]">
             <h3 className="text-[16px] font-semibold text-[var(--er-text)]">
               {confirmModal === 'takeover'
                 ? '接管当前设备'
@@ -844,20 +864,31 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
             </h3>
             <p className="mt-2 text-[13px] leading-relaxed text-[var(--er-text-2)]">
               {confirmModal === 'takeover'
-                ? `当前设备正在被「${device.controlledBy ?? '其他设备'}」控制中，接管设备后将断开对方控制并发起远控。`
+                ? `当前设备正在被「${device.controlledBy ?? '其他设备'}」控制中；选择「接管远控」将断开对方控制，或可先以只读方式观看。`
                 : confirmModal === 'restart'
                   ? '请确保已保存所有工作，确定重启被控端吗？'
                   : confirmModal === 'shutdown'
                     ? '请确保已保存所有工作，确定关机吗？'
                     : `确定从当前账号设备列表移除「${device.name}」吗？`}
             </p>
-            <div className="mt-5 flex justify-end gap-2.5">
+            <div className="mt-5 flex flex-wrap justify-end gap-2">
               <button
                 onClick={() => setConfirmModal(null)}
-                className="rounded-xl border border-[var(--er-border)] bg-[var(--er-subtle)] px-4 py-2 text-[13px] font-medium text-[var(--er-text-2)] hover:text-[var(--er-text)]"
+                className="rounded-xl border border-[var(--er-border)] bg-[var(--er-subtle)] px-3.5 py-2 text-[13px] font-medium text-[var(--er-text-2)] hover:text-[var(--er-text)]"
               >
                 取消
               </button>
+              {confirmModal === 'takeover' && (
+                <button
+                  onClick={() => {
+                    setConfirmModal(null)
+                    startSession(device, { mode: 'view' })
+                  }}
+                  className="rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] px-3.5 py-2 text-[13px] font-medium text-[var(--er-text)] hover:bg-[var(--er-hover)]"
+                >
+                  仅观看模式
+                </button>
+              )}
               <button
                 onClick={() => {
                   const action = confirmModal
@@ -882,8 +913,8 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
 
       {/* Add Quick App Modal */}
       {addAppModal && (
-        <div className="er-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-sm">
-          <div className="er-pop-in w-[380px] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-6 shadow-[var(--er-popover-shadow)]">
+        <div className="er-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-sm">
+          <div className="er-pop-in w-[380px] max-w-[calc(100vw-24px)] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-6 shadow-[var(--er-popover-shadow)]">
             <div className="mb-3 flex items-center justify-between">
               <h3 className="text-[15px] font-semibold text-[var(--er-text)]">添加快速启动应用</h3>
               <button
@@ -938,8 +969,8 @@ export const DeviceDetailPanel: React.FC<DeviceDetailPanelProps> = ({
 
       {/* Touch ID Device Lockscreen Password Vault Modal */}
       {unlockModalOpen && (
-        <div className="er-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-sm">
-          <div className="er-pop-in w-[400px] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-6 shadow-[var(--er-popover-shadow)]">
+        <div className="er-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-sm">
+          <div className="er-pop-in w-[400px] max-w-[calc(100vw-24px)] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-6 shadow-[var(--er-popover-shadow)]">
             <div className="mb-3 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--er-accent-tint)] text-[var(--er-accent)]">

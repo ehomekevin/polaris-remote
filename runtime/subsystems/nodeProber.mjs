@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import dgram from 'node:dgram'
 import dns from 'node:dns/promises'
 import { DEFAULT_STUN_POOL } from '../../shared/endpoints.mjs'
+import { selectOptimalRelays } from '../../shared/relayScheduler.mjs'
 
 export const DEFAULT_PUBLIC_STUN_POOL = DEFAULT_STUN_POOL
 
@@ -163,4 +164,17 @@ export async function probeBackboneNodes(nodes = []) {
   const results = await Promise.all(list.map(probeSingleNode))
   results.sort((a, b) => (a.ok === b.ok ? a.rttMs - b.rttMs : a.ok ? -1 : 1))
   return results
+}
+
+export async function probeRelayCluster(nodes = [], options = {}) {
+  const { probeFn = probeSingleNode, ...scheduleOpts } = options
+  const list = Array.isArray(nodes) ? nodes : []
+  const probed = await Promise.all(list.map((node) => probeFn(node)))
+  const selection = selectOptimalRelays(probed, scheduleOpts)
+  return {
+    ok: true,
+    ranked: selection.ranked,
+    recommended: selection.selected,
+    switched: selection.switched,
+  }
 }

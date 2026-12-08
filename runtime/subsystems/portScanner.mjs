@@ -36,7 +36,6 @@ const HTTP_PROBE_CACHE_TTL_MS = 15_000
 const SCAN_CACHE_TTL_MS = 5000
 const LINUX_MAX_FD_SCAN = 50_000
 const WIN_PID_CACHE_TTL_MS = 60_000
-const WIN_PID_CONCURRENCY = 4
 
 const KNOWN_TAG_ORDER = new Set([
   'Vite',
@@ -246,44 +245,41 @@ async function listLinuxListeners() {
   return dedupeListeners(raw)
 }
 
-async function resolveWindowsPidNames(pids) {
+// One Get-Process call (~0.6 s) names every pid. tasklist /FO CSV takes 5-6 s on a busy machine, which used to blow
+// its 5 s timeout and fall into a per-pid PowerShell loop that pushed a scan past the 15 s RPC deadline.
+async function resolveWindowsPidNames() {
   const now = Date.now()
-  if (winPidCache.expiresAt < now) {
-    const nextMap = new Map()
+  if (winPidCache.expiresAt >= now) return winPidCache.map
+  const nextMap = new Map()
+  try {
+    const out = await execFileAsync(
+      'powershell',
+      ['-NoProfile', '-NonInteractive', '-Command', 'Get-Process | ForEach-Object { "{0},{1}" -f $_.Id,$_.ProcessName }'],
+      { timeout: 8000, windowsHide: true }
+    )
+    for (const line of out.split(/\r?\n/)) {
+      const m = line.trim().match(/^(\d+),(.+)$/)
+      if (m) nextMap.set(Number(m[1]), m[2])
+    }
+  } catch {
     try {
-      const csv = await execFileAsync('tasklist', ['/FO', 'CSV', '/NH'], { timeout: 5000 })
+      const csv = await execFileAsync('tasklist', ['/FO', 'CSV', '/NH'], { timeout: 15000, windowsHide: true })
       for (const line of csv.split(/\r?\n/)) {
         const m = line.match(/^"([^"]+)","(\d+)"/)
         if (m) nextMap.set(Number(m[2]), m[1].replace(/\.exe$/i, ''))
       }
-      winPidCache.map = nextMap
-      winPidCache.expiresAt = now + WIN_PID_CACHE_TTL_MS
     } catch {
-      // fallback per-pid lookup with concurrency 4
-      const missing = pids.filter((pid) => pid > 0 && !winPidCache.map.has(pid))
-      await runWithConcurrency(missing, WIN_PID_CONCURRENCY, async (pid) => {
-        try {
-          const out = await execFileAsync(
-            'powershell',
-            ['-NoProfile', '-Command', `(Get-Process -Id ${pid} -ErrorAction SilentlyContinue).ProcessName`],
-            { timeout: 2000 }
-          )
-          const name = out.trim()
-          if (name) winPidCache.map.set(pid, name)
-        } catch {
-          // ignore
-        }
-      })
-      winPidCache.expiresAt = now + WIN_PID_CACHE_TTL_MS
+      // Names are cosmetic: listeners fall back to pid-N.
     }
   }
-  return winPidCache.map
+  winPidCache.map = nextMap
+  winPidCache.expiresAt = now + WIN_PID_CACHE_TTL_MS
+  return nextMap
 }
 
 async function listWindowsListeners() {
   const stdout = await execFileAsync('netstat', ['-ano', '-p', 'TCP'], { timeout: 5000 })
   const items = []
-  const pids = new Set()
   for (const line of stdout.split(/\r?\n/)) {
     const trimmed = line.trim()
     if (!trimmed.startsWith('TCP')) continue
@@ -297,10 +293,9 @@ async function listWindowsListeners() {
     const port = Number(localAddr.slice(idx + 1))
     const pid = Number(parts[4]) || 0
     if (!isAllowedBindHost(hostRaw) || !Number.isFinite(port)) continue
-    pids.add(pid)
     items.push({ port, host: normalizeHost(hostRaw), pid })
   }
-  const pidMap = await resolveWindowsPidNames(Array.from(pids))
+  const pidMap = await resolveWindowsPidNames()
   return dedupeListeners(
     items.map((it) => ({
       ...it,

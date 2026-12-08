@@ -50,10 +50,30 @@ export function createCommunityExtension({ authDeps } = {}) {
 
 /**
  * Loads optional private commercial extension when present outside the public open-source distribution.
- * Falls back cleanly to community mode without errors when private/commercial/index.mjs does not exist.
+ * Supports explicit `POLARIS_EDITION=community|commercial|auto` (or `edition` option):
+ * - `community`: always runs community mode without loading `private/commercial`.
+ * - `commercial`: requires `private/commercial/index.mjs` with active authService; throws on error instead of downgrading.
+ * - `auto` / unset: loads commercial module if present, otherwise falls back cleanly to community mode.
  */
-export async function loadCommercialExtension({ rootDir = DEFAULT_ROOT_DIR, modulePath = '', authDeps = null } = {}) {
+export async function loadCommercialExtension({
+  rootDir = DEFAULT_ROOT_DIR,
+  modulePath = '',
+  authDeps = null,
+  edition = '',
+} = {}) {
   const base = createCommunityExtension({ authDeps })
+  const requestedEdition = String(edition || process.env.POLARIS_EDITION || '')
+    .trim()
+    .toLowerCase()
+
+  if (!['', 'auto', 'community', 'commercial'].includes(requestedEdition)) {
+    throw new Error(`Invalid POLARIS_EDITION: ${requestedEdition} (expected community|commercial|auto)`)
+  }
+
+  if (requestedEdition === 'community') {
+    return base
+  }
+
   const resolvedRoot = path.resolve(rootDir || DEFAULT_ROOT_DIR)
   const targetPath = path.resolve(
     modulePath ||
@@ -62,6 +82,11 @@ export async function loadCommercialExtension({ rootDir = DEFAULT_ROOT_DIR, modu
   )
 
   if (!fs.existsSync(targetPath)) {
+    if (requestedEdition === 'commercial') {
+      throw new Error(
+        `Commercial edition requested (POLARIS_EDITION=commercial), but private module not found at ${targetPath}`
+      )
+    }
     return base
   }
 
@@ -69,14 +94,25 @@ export async function loadCommercialExtension({ rootDir = DEFAULT_ROOT_DIR, modu
     const mod = await import(pathToFileURL(targetPath).href)
     const factory = mod.createCommercialExtension || mod.default
     if (typeof factory !== 'function') {
+      if (requestedEdition === 'commercial') {
+        throw new Error(`Invalid commercial module at ${targetPath}: missing createCommercialExtension export`)
+      }
       return base
     }
     const ext = await factory({ rootDir: resolvedRoot, authDeps })
     if (!ext || typeof ext !== 'object') {
+      if (requestedEdition === 'commercial') {
+        throw new Error(`Invalid commercial module at ${targetPath}: factory did not return an extension object`)
+      }
       return base
     }
     const authService = ext.authService || base.authService
     const authEnabled = Boolean(ext.authEnabled && ext.authService)
+    if (requestedEdition === 'commercial' && !(ext.enabled !== false && authEnabled && ext.authService)) {
+      throw new Error(
+        `Commercial edition requested (POLARIS_EDITION=commercial), but module at ${targetPath} did not initialize active authService`
+      )
+    }
     return {
       ...base,
       ...ext,
@@ -86,6 +122,9 @@ export async function loadCommercialExtension({ rootDir = DEFAULT_ROOT_DIR, modu
       authService,
     }
   } catch (err) {
+    if (requestedEdition === 'commercial') {
+      throw new Error(`Failed to initialize commercial edition (${targetPath}): ${err?.message || err}`)
+    }
     console.warn(`[CommercialExtension] Failed to load private module cleanly, using community mode: ${err?.message || err}`)
     return base
   }

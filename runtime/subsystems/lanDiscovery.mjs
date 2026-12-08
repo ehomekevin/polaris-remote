@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import dgram from 'node:dgram'
 import os from 'node:os'
 
@@ -11,23 +12,51 @@ function intToIpv4(num) {
   return [(num >>> 24) & 255, (num >>> 16) & 255, (num >>> 8) & 255, num & 255].join('.')
 }
 
-function getLocalIpv4Info() {
-  const ifaces = os.networkInterfaces()
+const IGNORED_DISCOVERY_IFACE_PREFIXES = ['awdl', 'llw', 'utun', 'anpi', 'bridge', 'p2p', 'ap', 'lo']
+
+export function isDiscoveryEligibleInterface(ifaceName = '', ipv4Address = '') {
+  const cleanName = String(ifaceName || '').trim().toLowerCase()
+  if (IGNORED_DISCOVERY_IFACE_PREFIXES.some((prefix) => cleanName.startsWith(prefix))) {
+    return false
+  }
+  const cleanIp = String(ipv4Address || '').trim()
+  if (!cleanIp) return false
+  if (cleanIp.startsWith('169.254.') || cleanIp.startsWith('198.18.') || cleanIp.startsWith('198.19.')) {
+    return false
+  }
+  return true
+}
+
+export function getLocalIpv4Info(ifaces = os.networkInterfaces()) {
   const localIps = new Set()
-  const broadcasts = new Set(['255.255.255.255'])
-  for (const entries of Object.values(ifaces)) {
+  const subnetBroadcasts = new Set()
+  for (const [ifaceName, entries] of Object.entries(ifaces || {})) {
     for (const info of entries || []) {
-      if (info.family !== 'IPv4' || info.internal) continue
+      const isV4 = info.family === 'IPv4' || info.family === 4
+      if (!isV4 || info.internal) continue
+      if (!isDiscoveryEligibleInterface(ifaceName, info.address)) continue
       localIps.add(info.address)
       const ipInt = ipv4ToInt(info.address)
       const maskInt = ipv4ToInt(info.netmask)
-      if (ipInt && maskInt) {
+      if (ipInt && maskInt && maskInt !== 0xffffffff) {
         const bcast = ((ipInt & maskInt) | (~maskInt >>> 0)) >>> 0
-        broadcasts.add(intToIpv4(bcast))
+        subnetBroadcasts.add(intToIpv4(bcast))
       }
     }
   }
-  return { localIps, broadcastTargets: Array.from(broadcasts) }
+  const broadcastTargets =
+    subnetBroadcasts.size > 0 ? Array.from(subnetBroadcasts) : ['255.255.255.255']
+  return { localIps, broadcastTargets }
+}
+
+/**
+ * Salted account hash used by UDP discovery (must match LocalLanHost / server beacon responders).
+ */
+export function hashAccountForDiscovery(salt, accountId) {
+  return crypto
+    .createHash('sha256')
+    .update(`polaris-discovery-v1|${String(salt || '')}|${String(accountId || '')}`)
+    .digest('hex')
 }
 
 /**
@@ -40,6 +69,7 @@ export async function discoverLanSignalingServers({
   localPort = 9446,
 } = {}) {
   const cleanAccount = String(accountId || '').trim()
+  const accountSalt = crypto.randomBytes(12).toString('hex')
   const { localIps, broadcastTargets } = getLocalIpv4Info()
   const found = new Map()
   const startedAt = Date.now()
@@ -75,6 +105,13 @@ export async function discoverLanSignalingServers({
         host: lanIps[0] || '127.0.0.1',
         port: Number(body.port || localPort),
         hostname: os.hostname(),
+        deviceName: String(body.deviceName || os.hostname()),
+        os: String(body.os || (process.platform === 'darwin' ? 'macos' : process.platform === 'win32' ? 'windows' : 'linux')),
+        publicKeyHex: String(body.publicKeyHex || ''),
+        fingerprint: String(body.fingerprint || ''),
+        workspaceId: String(body.workspaceId || ''),
+        accountId: String(body.accountId || ''),
+        isPeerHost: Boolean(body.service === 'polaris-local-lan'),
         rttMs: Math.max(1, Date.now() - t0),
         clients: Number(body.clients || 0),
         onlineAccounts: [],
@@ -120,11 +157,10 @@ export async function discoverLanSignalingServers({
       if (msg?.type !== 'easyremote:beacon') return
       const port = Number(msg.port || localPort)
       const lanIps = Array.isArray(msg.lanIps) ? msg.lanIps : []
-      const fromLocal =
-        rinfo.address === '127.0.0.1' ||
-        localIps.has(rinfo.address) ||
-        lanIps.some((ip) => localIps.has(ip))
-      const host = fromLocal ? lanIps[0] || Array.from(localIps)[0] || '127.0.0.1' : rinfo.address
+      // "Is this our own host?" is decided only by the packet source address: a beacon's self-reported lanIps are
+      // unauthenticated and could claim one of our IPs to masquerade as the local hub.
+      const fromLocal = rinfo.address === '127.0.0.1' || localIps.has(rinfo.address)
+      const host = rinfo.address
       const onlineAccounts = Array.isArray(msg.onlineAccounts) ? msg.onlineAccounts : []
       const sameAccountMatch = Boolean(
         msg.sameAccountMatch || (cleanAccount && onlineAccounts.includes(cleanAccount))
@@ -135,6 +171,13 @@ export async function discoverLanSignalingServers({
         host,
         port,
         hostname: String(msg.hostname || host),
+        deviceName: String(msg.deviceName || msg.hostname || host),
+        os: String(msg.os || 'macos'),
+        publicKeyHex: String(msg.publicKeyHex || ''),
+        fingerprint: String(msg.fingerprint || ''),
+        workspaceId: String(msg.workspaceId || ''),
+        accountId: String(msg.accountId || ''),
+        isPeerHost: Boolean(msg.isPeerHost),
         rttMs,
         clients: Number(msg.clients || 0),
         onlineAccounts,
@@ -151,10 +194,11 @@ export async function discoverLanSignalingServers({
         // ignore
       }
       const sendBurst = () => {
+        // Never broadcast the accountId itself: send a salted hash so responders can only answer "same account?".
         const pkt = Buffer.from(
           JSON.stringify({
             type: 'easyremote:discover',
-            accountId: cleanAccount,
+            ...(cleanAccount ? { accountSalt, accountHash: hashAccountForDiscovery(accountSalt, cleanAccount) } : {}),
             ts: Date.now(),
           })
         )
@@ -169,10 +213,8 @@ export async function discoverLanSignalingServers({
 
   await Promise.all([localHealthPromise, udpPromise])
 
+  // Own host first. sameAccountMatch is an unauthenticated beacon claim and must not influence ranking.
   const servers = Array.from(found.values()).sort((a, b) => {
-    if (Boolean(a.sameAccountMatch) !== Boolean(b.sameAccountMatch)) {
-      return a.sameAccountMatch ? -1 : 1
-    }
     if (Boolean(a.isLocalHost) !== Boolean(b.isLocalHost)) {
       return a.isLocalHost ? -1 : 1
     }

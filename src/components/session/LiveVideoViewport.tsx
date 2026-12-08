@@ -1,12 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
+  ChevronUp,
   FolderDown,
+  GripHorizontal,
   Hand,
+  Keyboard,
   Loader2,
   Lock,
   Monitor,
+  MousePointer2,
   PenTool,
   Radio,
   RefreshCw,
@@ -21,8 +26,12 @@ import {
 } from 'lucide-react'
 import { RemoteSessionConfig } from '../../types/remote'
 import { useApp } from '../../context/AppContext'
-import { applyEdgeSnap, transformKeyEvent } from '../../services/inputTransformer'
-import { NativeAudioPlayer, NativeMediaDecoder } from '../../services/nativeMediaDecoder'
+import { applyEdgeSnap, clampNormalizedPoint, transformKeyEvent } from '../../services/inputTransformer'
+import {
+  computeMobileControllerDisplaySpec,
+  isMobileViewport,
+} from '../../../shared/mobileResolution.mjs'
+import { type MediaPacketPayload, NativeAudioPlayer, NativeMediaDecoder } from '../../services/nativeMediaDecoder'
 import { matchesShortcut } from '../../utils/shortcutMatcher'
 import {
   InteractiveGuidePayload,
@@ -30,6 +39,7 @@ import {
   isGuideDismissed,
   markGuideDismissed,
 } from '../common/InteractiveGuideToast'
+import { modShortcut } from '../../utils/platformKeys'
 
 function extractModifiers(e: {
   metaKey: boolean
@@ -87,7 +97,10 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
     sendAnnotationStroke,
     clearAnnotations,
     connectionState,
+    reconnectOverlay,
+    closeSession,
     reconnectActiveSession,
+    reconfigureRemoteStream,
     switchTransportMode,
     requestRemoteRpc,
     sendTransferTaskControl,
@@ -135,9 +148,105 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
   const [creatingHeadlessDisplay, setCreatingHeadlessDisplay] = useState(false)
   const cursorRatioRef = useRef<{ rx: number; ry: number }>({ rx: 0.5, ry: 0.5 })
   const viewPanRef = useRef({ x: 0, y: 0 })
+  const viewZoomRef = useRef(1)
   const triggerAutoPanRef = useRef<(() => void) | null>(null)
+  const lastViewportSizeRef = useRef<{ w: number; h: number }>({
+    w: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    h: typeof window !== 'undefined' ? window.innerHeight : 720,
+  })
+  const [isTouchViewport, setIsTouchViewport] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false
+    const coarse = window.matchMedia?.('(pointer: coarse)')?.matches ?? false
+    return isMobileViewport(window.innerWidth, window.innerHeight, coarse)
+  })
+  const virtualCursorPosRef = useRef<{ nx: number; ny: number }>({ nx: 0.5, ny: 0.5 })
+  const virtualCursorElRef = useRef<HTMLDivElement | null>(null)
+  const [dragLockActive, setDragLockActive] = useState(false)
+  const dragLockRef = useRef(false)
+  const [dockExpanded, setDockExpanded] = useState(true)
+  const [keyboardBarOpen, setKeyboardBarOpen] = useState(false)
+  const [stickyMods, setStickyMods] = useState<string[]>([])
+  const stickyModsRef = useRef<string[]>([])
+  const keyRepeatDelayTimerRef = useRef<number | null>(null)
+  const keyRepeatTimerRef = useRef<number | null>(null)
+  const orientReconfigTimerRef = useRef<number | null>(null)
+  const lastOrientationRef = useRef<'portrait' | 'landscape'>(
+    typeof window !== 'undefined' && window.innerHeight > window.innerWidth ? 'portrait' : 'landscape'
+  )
+  const wheelPadRef = useRef<{ lastY: number; lastX: number } | null>(null)
+  const virtualBtnTouchIdsRef = useRef<Set<number>>(new Set())
+  const [virtualLeftPressed, setVirtualLeftPressed] = useState(false)
+  const [virtualRightPressed, setVirtualRightPressed] = useState(false)
+  const [showVirtualMouseButtons, setShowVirtualMouseButtons] = useState(true)
+  const [mousePadOffset, setMousePadOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
+  const mousePadDragRef = useRef<{
+    startX: number
+    startY: number
+    origX: number
+    origY: number
+  } | null>(null)
+
+  const triggerHaptic = (ms = 10) => {
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        navigator.vibrate(ms)
+      }
+    } catch {
+      // ignore unsupported vibrate environments
+    }
+  }
+  const touchStateRef = useRef<{
+    fingers: number
+    mode: 'idle' | 'pending1' | 'drag' | 'pan' | 'pointer' | 'longpress' | 'pending2' | 'pinch' | 'scroll'
+    startX: number
+    startY: number
+    lastX: number
+    lastY: number
+    startTime: number
+    origPanX: number
+    origPanY: number
+    startDist: number
+    startZoom: number
+    startMidX: number
+    startMidY: number
+    lastMidX: number
+    lastMidY: number
+    longPressTimer: number | null
+    lastTapTs: number
+    lastTapX: number
+    lastTapY: number
+    pointerDragging: boolean
+    pointerTapDragCandidate: boolean
+    twoFingerMoved: boolean
+    canvasOwnedDrag: boolean
+  }>({
+    fingers: 0,
+    mode: 'idle',
+    startX: 0,
+    startY: 0,
+    lastX: 0,
+    lastY: 0,
+    startTime: 0,
+    origPanX: 0,
+    origPanY: 0,
+    startDist: 0,
+    startZoom: 1,
+    startMidX: 0,
+    startMidY: 0,
+    lastMidX: 0,
+    lastMidY: 0,
+    longPressTimer: null,
+    lastTapTs: 0,
+    lastTapX: 0,
+    lastTapY: 0,
+    pointerDragging: false,
+    pointerTapDragCandidate: false,
+    twoFingerMoved: false,
+    canvasOwnedDrag: false,
+  })
   const [annotColor, setAnnotColor] = useState('#FF3B30')
   const [annotWidth, setAnnotWidth] = useState(4)
+  const [externalMouseActive, setExternalMouseActive] = useState(false)
   const [latencyNoticeDismissed, setLatencyNoticeDismissed] = useState(false)
   const [activeGuide, setActiveGuide] = useState<InteractiveGuidePayload | null>(null)
   const [connectElapsedSec, setConnectElapsedSec] = useState(0)
@@ -146,6 +255,8 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
     fps: number
     mbps: number
     rendererKind?: string
+    route?: MediaPacketPayload['route']
+    decodeRenderMs?: number
     displayP3?: boolean
   } | null>(null)
 
@@ -162,6 +273,8 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
     lastTs: number
     res: string
     rendererKind?: string
+    route?: MediaPacketPayload['route']
+    decodeRenderMs?: number
     displayP3?: boolean
     hasInitialMetric: boolean
   }>({
@@ -174,6 +287,11 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
   const cursorCacheRef = useRef<Map<string, string>>(new Map())
 
   const isRelayMode = session.transportPath === 'relay-tcp' || (!stream && Boolean(relayFrame))
+  const directLabel = liveStats?.iceProtocol === 'udp' ? 'P2P UDP 直连'
+    : liveStats?.iceProtocol === 'tcp' ? 'P2P TCP 直连' : 'P2P 直连'
+  const turn = session.transportPath === 'relay-turn' || liveStats?.transportPath === 'relay-turn'
+  const nativeRouteLabel = nativeMetrics?.route === 'tunnel' ? '二进制中转'
+    : nativeMetrics?.route === 'signaling' ? '信令中转' : turn ? 'TURN 中继' : directLabel
   const hasVisualFrame = Boolean(stream || (isRelayMode && relayFrame) || hasNativeFrame)
 
   useEffect(() => {
@@ -238,9 +356,19 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
 
   // Native Hardware VideoDecoder + WebAudio PCM subscriber
   useEffect(() => {
+    setHasNativeFrame(false)
+    setNativeMetrics(null)
+    nativeCountersRef.current = {
+      frames: 0,
+      bytes: 0,
+      lastTs: Date.now(),
+      res: '',
+      hasInitialMetric: false,
+    }
     const decoder = new NativeMediaDecoder((w, h, approxBytes, meta) => {
       setHasNativeFrame(true)
       const c = nativeCountersRef.current
+      if (meta?.decodeRenderMs !== undefined) c.decodeRenderMs = meta.decodeRenderMs
       c.frames += 1
       c.bytes += approxBytes || 0
       c.res = `${w}×${h}`
@@ -255,6 +383,8 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
           res: c.res,
           fps: dt >= 1 ? Math.round(c.frames / dt) : Math.min(session.fps || 60, Math.round(c.frames / safeDt)),
           mbps: Number(((c.bytes * 8) / safeDt / 1_000_000).toFixed(2)),
+          route: c.route,
+          decodeRenderMs: c.decodeRenderMs,
           rendererKind: c.rendererKind,
           displayP3: c.displayP3,
         })
@@ -264,19 +394,27 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
           c.lastTs = now
         }
       }
-    })
+    }, () => sendControlInput({ type: 'request_keyframe' }))
     decoder.setSharpness((session.sharpnessLevel ?? 35) / 100)
     const audio = new NativeAudioPlayer()
     nativeDecoderRef.current = decoder
     audioPlayerRef.current = audio
     decoder.attachCanvas(nativeCanvasRef.current)
-    audio.setConfig(Boolean(session.playRemoteAudio && !session.isLoopback), session.volume)
+    audio.setConfig(Boolean(session.playRemoteAudio), session.volume)
 
     const unsub = subscribeNativeMediaPackets((pkt) => {
       if (pkt.packetType === 4) {
-        if (pkt.bytes) audio.feedPcmInt16Bytes(pkt.bytes)
-        else if (pkt.base64) audio.feedPcmInt16Base64(pkt.base64)
+        if (pkt.codecId === 7) {
+          if (pkt.bytes) audio.feedImaAdpcmBytes(pkt.bytes)
+          else if (pkt.base64) audio.feedImaAdpcmBase64(pkt.base64)
+        } else {
+          if (pkt.bytes) audio.feedPcmInt16Bytes(pkt.bytes)
+          else if (pkt.base64) audio.feedPcmInt16Base64(pkt.base64)
+        }
       } else {
+        const counters = nativeCountersRef.current
+        if (counters.route !== pkt.route) counters.hasInitialMetric = false
+        counters.route = pkt.route
         decoder.attachCanvas(nativeCanvasRef.current)
         decoder.decodeVideoPacket(pkt)
       }
@@ -285,15 +423,19 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
       unsub()
       decoder.dispose()
       audio.dispose()
+      if (document.pointerLockElement === containerRef.current) {
+        document.exitPointerLock?.()
+      }
+      window.easyRemoteNative?.setSystemHotkeyCapture?.(false).catch(() => {})
     }
   }, [session.sessionId, subscribeNativeMediaPackets])
 
   useEffect(() => {
     audioPlayerRef.current?.setConfig(
-      Boolean(session.playRemoteAudio && !session.isLoopback),
+      Boolean(session.playRemoteAudio),
       session.volume
     )
-  }, [session.isLoopback, session.playRemoteAudio, session.volume])
+  }, [session.playRemoteAudio, session.volume])
 
   // Game Mouse Pointer Lock sync (releasing Esc exits gameMouseMode cleanly so mouse can click toolbar)
   useEffect(() => {
@@ -395,19 +537,21 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
 
   const applyZoomWithAnchor = (nextZoomRaw: number, clientX?: number, clientY?: number) => {
     const nextZoom = Math.max(0.5, Math.min(3, Number(nextZoomRaw.toFixed(2))))
+    const prevZoom = viewZoomRef.current || viewZoom
     const container = containerRef.current
     const { maxX, maxY } = getPanBounds(nextZoom)
     if (nextZoom <= 1 && session.windowMode !== 'actual') {
       viewPanRef.current = { x: 0, y: 0 }
       setViewPan({ x: 0, y: 0 })
+      viewZoomRef.current = nextZoom
       setViewZoom(nextZoom)
       return
     }
-    if (container && clientX !== undefined && clientY !== undefined && viewZoom > 0) {
+    if (container && clientX !== undefined && clientY !== undefined && prevZoom > 0) {
       const rect = container.getBoundingClientRect()
       const cx = clientX - (rect.left + rect.width / 2)
       const cy = clientY - (rect.top + rect.height / 2)
-      const ratio = nextZoom / viewZoom
+      const ratio = nextZoom / prevZoom
       const rawX = cx - (cx - viewPanRef.current.x) * ratio
       const rawY = cy - (cy - viewPanRef.current.y) * ratio
       const clamped = {
@@ -424,8 +568,102 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
       viewPanRef.current = clamped
       setViewPan(clamped)
     }
+    viewZoomRef.current = nextZoom
     setViewZoom(nextZoom)
   }
+
+  useEffect(() => {
+    viewZoomRef.current = viewZoom
+  }, [viewZoom])
+
+  const effectiveTouchMode: 'pointer' | 'touch' =
+    session.touchInputMode || (isTouchViewport ? 'pointer' : 'touch')
+
+  // Re-center / clamp pan smoothly on mobile orientation change while ignoring transient soft-keyboard shrinks
+  useEffect(() => {
+    const handleViewportResize = () => {
+      const coarse = window.matchMedia?.('(pointer: coarse)')?.matches ?? false
+      const mobileNow = isMobileViewport(window.innerWidth, window.innerHeight, coarse)
+      setIsTouchViewport(mobileNow)
+      const nextW = Number(window.visualViewport?.width || window.innerWidth || 0)
+      const nextH = Number(window.visualViewport?.height || window.innerHeight || 0)
+      const prev = lastViewportSizeRef.current
+      if (prev.h > 0 && nextH < prev.h * 0.72 && Math.abs(nextW - prev.w) < 20) {
+        return
+      }
+      lastViewportSizeRef.current = { w: nextW, h: nextH }
+      const nextOrientation: 'portrait' | 'landscape' = nextH > nextW ? 'portrait' : 'landscape'
+      if (
+        mobileNow &&
+        nextOrientation !== lastOrientationRef.current &&
+        session.autoRotateMobileDisplay !== false &&
+        session.isRealStream &&
+        session.deviceOs === 'macos'
+      ) {
+        lastOrientationRef.current = nextOrientation
+        if (orientReconfigTimerRef.current !== null) {
+          window.clearTimeout(orientReconfigTimerRef.current)
+        }
+        orientReconfigTimerRef.current = window.setTimeout(() => {
+          orientReconfigTimerRef.current = null
+          const dpr = Math.max(1, Number(window.devicePixelRatio || 1))
+          const spec = computeMobileControllerDisplaySpec({
+            cssWidth: nextW || window.innerWidth,
+            cssHeight: nextH || window.innerHeight,
+            dpr,
+            hiDPI: true,
+            coarsePointer: coarse,
+          })
+          void reconfigureRemoteStream({
+            width: spec.logicalWidth,
+            height: spec.logicalHeight,
+            fps: session.fps,
+            maxBitrateMbps: session.customBitrateEnabled ? session.customBitrateMbps : undefined,
+            followHost: false,
+            useMobileVirtualDisplay: true,
+            hiDPI: spec.hiDPI,
+          })
+        }, 550)
+      } else {
+        lastOrientationRef.current = nextOrientation
+      }
+      if (viewZoomRef.current <= 1 && session.windowMode !== 'actual') {
+        viewPanRef.current = { x: 0, y: 0 }
+        setViewPan({ x: 0, y: 0 })
+      } else {
+        const { maxX, maxY } = getPanBounds(viewZoomRef.current)
+        const clamped = {
+          x: Math.max(-maxX, Math.min(maxX, viewPanRef.current.x)),
+          y: Math.max(-maxY, Math.min(maxY, viewPanRef.current.y)),
+        }
+        viewPanRef.current = clamped
+        setViewPan(clamped)
+      }
+    }
+    window.addEventListener('orientationchange', handleViewportResize)
+    window.addEventListener('resize', handleViewportResize)
+    window.visualViewport?.addEventListener('resize', handleViewportResize)
+    return () => {
+      if (orientReconfigTimerRef.current !== null) {
+        window.clearTimeout(orientReconfigTimerRef.current)
+        orientReconfigTimerRef.current = null
+      }
+      window.removeEventListener('orientationchange', handleViewportResize)
+      window.removeEventListener('resize', handleViewportResize)
+      window.visualViewport?.removeEventListener('resize', handleViewportResize)
+    }
+  }, [
+    hasNativeFrame,
+    isRelayMode,
+    reconfigureRemoteStream,
+    session.autoRotateMobileDisplay,
+    session.customBitrateEnabled,
+    session.customBitrateMbps,
+    session.deviceOs,
+    session.fps,
+    session.isRealStream,
+    session.windowMode,
+  ])
 
   // Smooth cursor-follow panning loop when zoomed (>1x) or 1:1 actual viewport overflow (stops when converged)
   useEffect(() => {
@@ -553,9 +791,9 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
   useEffect(() => {
     const el = videoRef.current
     if (!el) return
-    el.muted = Boolean(session.isLoopback || !session.playRemoteAudio)
+    el.muted = !session.playRemoteAudio
     el.volume = Math.max(0, Math.min(1, (session.volume ?? 75) / 100))
-  }, [session.volume, session.playRemoteAudio, session.isLoopback, stream])
+  }, [session.volume, session.playRemoteAudio, stream])
 
   useEffect(() => {
     if (!relayFrame || !relayCanvasRef.current) return
@@ -653,14 +891,14 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
     return () => window.clearInterval(timer)
   }, [sendControlInput, session.gamepadEnabled, session.mode])
 
-  const getNormalizedCoords = (e: { clientX: number; clientY: number }) => {
+  const getVideoRenderRect = () => {
     const activeCanvas = hasNativeFrame
       ? nativeCanvasRef.current
       : isRelayMode
         ? relayCanvasRef.current
         : null
     const el: HTMLElement | null = activeCanvas || videoRef.current
-    if (!el) return { nx: 0.5, ny: 0.5 }
+    if (!el) return null
     const rect = el.getBoundingClientRect()
     const vw = activeCanvas ? activeCanvas.width || rect.width : videoRef.current?.videoWidth || rect.width
     const vh = activeCanvas ? activeCanvas.height || rect.height : videoRef.current?.videoHeight || rect.height
@@ -672,13 +910,7 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
       vw <= 0 ||
       vh <= 0
     ) {
-      return applyEdgeSnap(
-        (e.clientX - rect.left) / Math.max(1, rect.width),
-        (e.clientY - rect.top) / Math.max(1, rect.height),
-        rect.width,
-        rect.height,
-        2
-      )
+      return { rect, renderW: rect.width, renderH: rect.height, offsetX: 0, offsetY: 0 }
     }
 
     const elemRatio = rect.width / Math.max(1, rect.height)
@@ -697,7 +929,13 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
       renderW = rect.height * videoRatio
       offsetX = (rect.width - renderW) / 2
     }
+    return { rect, renderW, renderH, offsetX, offsetY }
+  }
 
+  const getNormalizedCoords = (e: { clientX: number; clientY: number }) => {
+    const geom = getVideoRenderRect()
+    if (!geom) return { nx: 0.5, ny: 0.5 }
+    const { rect, renderW, renderH, offsetX, offsetY } = geom
     return applyEdgeSnap(
       (e.clientX - rect.left - offsetX) / Math.max(1, renderW),
       (e.clientY - rect.top - offsetY) / Math.max(1, renderH),
@@ -786,7 +1024,7 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
                 : undefined
     const payload = { nx, ny, dragging, modifiers: extractModifiers(e) }
     const now = performance.now()
-    if (now - lastMoveTsRef.current >= 8) {
+    if (now - lastMoveTsRef.current >= 3) {
       if (moveTimerRef.current !== null) {
         window.clearTimeout(moveTimerRef.current)
         moveTimerRef.current = null
@@ -805,12 +1043,13 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
             lastMoveTsRef.current = performance.now()
             sendControlInput({ type: 'mouse_move', ...latest })
           }
-        }, 8)
+        }, Math.ceil(3 - (now - lastMoveTsRef.current)))
       }
     }
   }
 
   const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    audioPlayerRef.current?.unlock()
     if (session.mode === 'control') {
       imeInputRef.current?.focus({ preventScroll: true })
     } else {
@@ -848,6 +1087,7 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
       containerRef.current?.requestPointerLock?.()
     }
     const btn = mapButton(e.button)
+    pendingMoveRef.current = null
     pressedMouseButtonsRef.current.add(btn)
     sendControlInput({
       type: 'mouse_down',
@@ -876,6 +1116,7 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
     const { nx, ny } = getNormalizedCoords(e)
     lastMouseNormRef.current = { nx, ny }
     const btn = mapButton(e.button)
+    pendingMoveRef.current = null
     pressedMouseButtonsRef.current.delete(btn)
     sendControlInput({
       type: 'mouse_up',
@@ -885,6 +1126,545 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
       clickCount: e.detail || 1,
       modifiers: extractModifiers(e),
     })
+  }
+
+  const syncVirtualCursorVisual = () => {
+    const el = virtualCursorElRef.current
+    const container = containerRef.current
+    const geom = getVideoRenderRect()
+    if (!container || !geom) return null
+    const cRect = container.getBoundingClientRect()
+    const px = geom.rect.left + geom.offsetX + virtualCursorPosRef.current.nx * geom.renderW - cRect.left
+    const py = geom.rect.top + geom.offsetY + virtualCursorPosRef.current.ny * geom.renderH - cRect.top
+    if (el) {
+      el.style.transform = `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0)`
+    }
+    return { px, py, cRect, geom }
+  }
+
+  useEffect(() => {
+    dragLockRef.current = dragLockActive
+  }, [dragLockActive])
+
+  // Prevent mobile/tablet screen from dimming or sleeping during active remote session
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('wakeLock' in navigator)) return
+    let sentinel: { release: () => Promise<void> } | null = null
+    let cancelled = false
+    const acquireWakeLock = async () => {
+      if (cancelled || document.visibilityState !== 'visible') return
+      try {
+        const wl = await (navigator as any).wakeLock?.request?.('screen')
+        if (cancelled) {
+          await wl?.release?.().catch(() => {})
+          return
+        }
+        sentinel = wl || null
+      } catch {
+        // Ignore if battery saver / OS policy blocks wake lock
+      }
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void acquireWakeLock()
+      }
+    }
+    void acquireWakeLock()
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      cancelled = true
+      document.removeEventListener('visibilitychange', onVisibility)
+      void sentinel?.release?.().catch(() => {})
+    }
+  }, [session.sessionId])
+
+  useEffect(() => {
+    if (session.mode !== 'control' || effectiveTouchMode !== 'pointer' || !hasVisualFrame) {
+      if (dragLockRef.current) {
+        dragLockRef.current = false
+        setDragLockActive(false)
+        pressedMouseButtonsRef.current.delete('left')
+        const { nx, ny } = virtualCursorPosRef.current
+        sendControlInput({ type: 'mouse_up', button: 'left', nx, ny, clickCount: 1, modifiers: [] })
+      }
+    }
+  }, [effectiveTouchMode, hasVisualFrame, sendControlInput, session.mode])
+
+  useEffect(() => {
+    return () => {
+      if (dragLockRef.current) {
+        dragLockRef.current = false
+        pressedMouseButtonsRef.current.delete('left')
+        const { nx, ny } = virtualCursorPosRef.current
+        sendControlInput({ type: 'mouse_up', button: 'left', nx, ny, clickCount: 1, modifiers: [] })
+      }
+    }
+  }, [sendControlInput])
+
+  useEffect(() => {
+    syncVirtualCursorVisual()
+  })
+
+  const emitVirtualCursorClick = (button: 'left' | 'right', clickCount = 1) => {
+    if (button === 'right') triggerHaptic(14)
+    const { nx, ny } = virtualCursorPosRef.current
+    lastMouseNormRef.current = { nx, ny }
+    sendControlInput({ type: 'mouse_move', nx, ny, modifiers: [] })
+    sendControlInput({ type: 'mouse_down', button, nx, ny, clickCount, modifiers: [] })
+    sendControlInput({ type: 'mouse_up', button, nx, ny, clickCount, modifiers: [] })
+  }
+
+  const getCanvasTouches = (touchList: React.TouchList): React.Touch[] => {
+    const blocked = virtualBtnTouchIdsRef.current
+    const out: React.Touch[] = []
+    for (let i = 0; i < touchList.length; i += 1) {
+      const t = touchList[i]
+      if (t && !blocked.has(t.identifier)) out.push(t)
+    }
+    return out
+  }
+
+  const getVirtualButtonCoords = () =>
+    effectiveTouchMode === 'pointer' ? virtualCursorPosRef.current : lastMouseNormRef.current
+
+  const pressVirtualMouseButton = (button: 'left' | 'right', touchId?: number) => {
+    triggerHaptic(button === 'right' ? 14 : 10)
+    if (touchId !== undefined) virtualBtnTouchIdsRef.current.add(touchId)
+    if (button === 'left') setVirtualLeftPressed(true)
+    else setVirtualRightPressed(true)
+    const { nx, ny } = getVirtualButtonCoords()
+    lastMouseNormRef.current = { nx, ny }
+    pressedMouseButtonsRef.current.add(button)
+    sendControlInput({ type: 'mouse_move', nx, ny, modifiers: [] })
+    sendControlInput({ type: 'mouse_down', button, nx, ny, clickCount: 1, modifiers: [] })
+  }
+
+  const releaseVirtualMouseButton = (button: 'left' | 'right', touchId?: number) => {
+    if (touchId !== undefined) virtualBtnTouchIdsRef.current.delete(touchId)
+    if (button === 'left') {
+      setVirtualLeftPressed(false)
+      if (dragLockRef.current) return
+    } else {
+      setVirtualRightPressed(false)
+    }
+    if (!pressedMouseButtonsRef.current.has(button)) return
+    const { nx, ny } = getVirtualButtonCoords()
+    lastMouseNormRef.current = { nx, ny }
+    pressedMouseButtonsRef.current.delete(button)
+    sendControlInput({ type: 'mouse_up', button, nx, ny, clickCount: 1, modifiers: [] })
+  }
+
+  const moveVirtualCursorByDelta = (
+    dxPx: number,
+    dyPx: number,
+    draggingButton: 'left' | 'right' | null = null
+  ) => {
+    const geom = getVideoRenderRect()
+    const renderW = Math.max(1, geom?.renderW || window.innerWidth || 1280)
+    const renderH = Math.max(1, geom?.renderH || window.innerHeight || 720)
+    const baseSpeed = session.touchPointerSpeed ?? 1.35
+    const dist = Math.hypot(dxPx, dyPx)
+    const accel = dist > 14 ? 1.45 : dist > 5 ? 1.15 : 0.92
+    const gain = baseSpeed * accel
+    const clamped = clampNormalizedPoint(
+      virtualCursorPosRef.current.nx + (dxPx * gain) / renderW,
+      virtualCursorPosRef.current.ny + (dyPx * gain) / renderH
+    )
+    const nextPt = applyEdgeSnap(clamped.nx, clamped.ny, renderW, renderH, 2)
+    virtualCursorPosRef.current = nextPt
+    lastMouseNormRef.current = nextPt
+
+    const vis = syncVirtualCursorVisual()
+    if (vis && viewZoomRef.current > 1 && !panFollowLocked) {
+      const margin = 36
+      let shiftX = 0
+      let shiftY = 0
+      if (vis.px < margin) shiftX = Math.min(28, margin - vis.px)
+      else if (vis.px > vis.cRect.width - margin) shiftX = -Math.min(28, vis.px - (vis.cRect.width - margin))
+      if (vis.py < margin) shiftY = Math.min(28, margin - vis.py)
+      else if (vis.py > vis.cRect.height - 72) shiftY = -Math.min(28, vis.py - (vis.cRect.height - 72))
+      if (shiftX !== 0 || shiftY !== 0) {
+        const { maxX, maxY } = getPanBounds(viewZoomRef.current)
+        const nextPan = {
+          x: Math.max(-maxX, Math.min(maxX, viewPanRef.current.x + shiftX)),
+          y: Math.max(-maxY, Math.min(maxY, viewPanRef.current.y + shiftY)),
+        }
+        viewPanRef.current = nextPan
+        setViewPan(nextPan)
+        syncVirtualCursorVisual()
+      }
+    }
+
+    const now = performance.now()
+    if (now - lastMoveTsRef.current >= 4) {
+      lastMoveTsRef.current = now
+      sendControlInput({
+        type: 'mouse_move',
+        nx: nextPt.nx,
+        ny: nextPt.ny,
+        ...(draggingButton ? { dragging: draggingButton } : {}),
+        modifiers: [],
+      })
+    }
+  }
+
+  const toggleDragLock = () => {
+    triggerHaptic(14)
+    const next = !dragLockRef.current
+    dragLockRef.current = next
+    setDragLockActive(next)
+    const { nx, ny } = virtualCursorPosRef.current
+    lastMouseNormRef.current = { nx, ny }
+    if (next) {
+      pressedMouseButtonsRef.current.add('left')
+      sendControlInput({ type: 'mouse_move', nx, ny, modifiers: [] })
+      sendControlInput({ type: 'mouse_down', button: 'left', nx, ny, clickCount: 1, modifiers: [] })
+    } else {
+      pressedMouseButtonsRef.current.delete('left')
+      sendControlInput({ type: 'mouse_up', button: 'left', nx, ny, clickCount: 1, modifiers: [] })
+    }
+  }
+
+  const toggleStickyMod = (modToken: string) => {
+    triggerHaptic(8)
+    setStickyMods((prev) => {
+      const next = prev.includes(modToken) ? prev.filter((m) => m !== modToken) : [...prev, modToken]
+      stickyModsRef.current = next
+      return next
+    })
+  }
+
+  const stopKeyRepeat = () => {
+    if (keyRepeatDelayTimerRef.current !== null) {
+      window.clearTimeout(keyRepeatDelayTimerRef.current)
+      keyRepeatDelayTimerRef.current = null
+    }
+    if (keyRepeatTimerRef.current !== null) {
+      window.clearInterval(keyRepeatTimerRef.current)
+      keyRepeatTimerRef.current = null
+    }
+  }
+
+  useEffect(() => {
+    return () => stopKeyRepeat()
+  }, [])
+
+  const triggerVirtualKey = (code: string, key: string, modifiers: string[] = [], keepSticky = false) => {
+    const mergedMods = Array.from(new Set([...modifiers, ...stickyModsRef.current]))
+    sendControlInput({ type: 'key_event', action: 'down', code, key, modifiers: mergedMods })
+    window.setTimeout(() => {
+      sendControlInput({ type: 'key_event', action: 'up', code, key, modifiers: mergedMods })
+    }, 24)
+    if (!keepSticky && stickyModsRef.current.length > 0) {
+      stickyModsRef.current = []
+      setStickyMods([])
+    }
+  }
+
+  const startKeyRepeat = (code: string, key: string) => {
+    stopKeyRepeat()
+    triggerVirtualKey(code, key, [], true)
+    keyRepeatDelayTimerRef.current = window.setTimeout(() => {
+      keyRepeatDelayTimerRef.current = null
+      keyRepeatTimerRef.current = window.setInterval(() => {
+        triggerVirtualKey(code, key, [], true)
+      }, 70)
+    }, 350)
+  }
+
+  const clearTouchLongPress = () => {
+    const s = touchStateRef.current
+    if (s.longPressTimer !== null) {
+      window.clearTimeout(s.longPressTimer)
+      s.longPressTimer = null
+    }
+  }
+
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    audioPlayerRef.current?.unlock()
+    if (!hasVisualFrame) return
+    if (
+      (e.target as HTMLElement | null)?.closest(
+        'button, input, select, textarea, [role="slider"], [data-mobile-dock="true"]'
+      )
+    ) {
+      return
+    }
+    const s = touchStateRef.current
+    clearTouchLongPress()
+    const activeTouches = getCanvasTouches(e.touches)
+    if (activeTouches.length === 0) return
+    const pointerActive = effectiveTouchMode === 'pointer' && session.mode === 'control' && !annotateMode
+
+    if (activeTouches.length === 1) {
+      const t = activeTouches[0]
+      s.fingers = 1
+      s.mode = 'pending1'
+      s.startX = t.clientX
+      s.startY = t.clientY
+      s.lastX = t.clientX
+      s.lastY = t.clientY
+      s.startTime = Date.now()
+      s.origPanX = viewPanRef.current.x
+      s.origPanY = viewPanRef.current.y
+      s.pointerDragging = false
+      s.canvasOwnedDrag = false
+      s.pointerTapDragCandidate = pointerActive && Date.now() - s.lastTapTs < 280
+
+      if (session.mode === 'control' && !annotateMode && virtualBtnTouchIdsRef.current.size === 0) {
+        const startClientX = t.clientX
+        const startClientY = t.clientY
+        s.longPressTimer = window.setTimeout(() => {
+          s.longPressTimer = null
+          if (touchStateRef.current.mode !== 'pending1') return
+          touchStateRef.current.mode = 'longpress'
+          if (pointerActive) {
+            emitVirtualCursorClick('right', 1)
+            return
+          }
+          const { nx, ny } = getNormalizedCoords({ clientX: startClientX, clientY: startClientY })
+          lastMouseNormRef.current = { nx, ny }
+          sendControlInput({ type: 'mouse_move', nx, ny, modifiers: [] })
+          sendControlInput({ type: 'mouse_down', button: 'right', nx, ny, clickCount: 1, modifiers: [] })
+          sendControlInput({ type: 'mouse_up', button: 'right', nx, ny, clickCount: 1, modifiers: [] })
+        }, 420)
+      }
+      return
+    }
+
+    if (activeTouches.length >= 2) {
+      if ((s.mode === 'drag' || s.pointerDragging) && s.canvasOwnedDrag) {
+        const pt = s.pointerDragging
+          ? virtualCursorPosRef.current
+          : getNormalizedCoords({ clientX: s.lastX, clientY: s.lastY })
+        s.pointerDragging = false
+        s.canvasOwnedDrag = false
+        pressedMouseButtonsRef.current.delete('left')
+        sendControlInput({ type: 'mouse_up', button: 'left', nx: pt.nx, ny: pt.ny, clickCount: 1, modifiers: [] })
+      }
+      const t0 = activeTouches[0]
+      const t1 = activeTouches[1]
+      const midX = (t0.clientX + t1.clientX) / 2
+      const midY = (t0.clientY + t1.clientY) / 2
+      s.fingers = 2
+      s.mode = 'pending2'
+      s.startTime = Date.now()
+      s.twoFingerMoved = false
+      s.startDist = Math.max(10, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY))
+      s.startZoom = viewZoomRef.current || 1
+      s.origPanX = viewPanRef.current.x
+      s.origPanY = viewPanRef.current.y
+      s.startMidX = midX
+      s.startMidY = midY
+      s.lastMidX = midX
+      s.lastMidY = midY
+    }
+  }
+
+  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (!hasVisualFrame) return
+    const s = touchStateRef.current
+    const activeTouches = getCanvasTouches(e.touches)
+    if (activeTouches.length === 0) return
+    const pointerActive = effectiveTouchMode === 'pointer' && session.mode === 'control' && !annotateMode
+
+    if (activeTouches.length >= 2) {
+      e.preventDefault()
+      clearTouchLongPress()
+      const t0 = activeTouches[0]
+      const t1 = activeTouches[1]
+      const dist = Math.max(10, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY))
+      const midX = (t0.clientX + t1.clientX) / 2
+      const midY = (t0.clientY + t1.clientY) / 2
+
+      if (Math.abs(dist - s.startDist) > 10 || Math.hypot(midX - s.startMidX, midY - s.startMidY) > 10) {
+        s.twoFingerMoved = true
+      }
+
+      if (s.mode === 'pending2') {
+        if (Math.abs(dist - s.startDist) > 12) {
+          s.mode = 'pinch'
+        } else if (Math.hypot(midX - s.startMidX, midY - s.startMidY) > 8) {
+          s.mode = session.mode === 'control' ? 'scroll' : 'pinch'
+        }
+      }
+
+      if (s.mode === 'pinch') {
+        const nextZoom = Math.max(0.5, Math.min(3, s.startZoom * (dist / Math.max(10, s.startDist))))
+        applyZoomWithAnchor(nextZoom, midX, midY)
+        const { maxX, maxY } = getPanBounds(nextZoom)
+        if (maxX > 0.5 || maxY > 0.5) {
+          const nextPan = {
+            x: Math.max(-maxX, Math.min(maxX, viewPanRef.current.x + (midX - s.lastMidX))),
+            y: Math.max(-maxY, Math.min(maxY, viewPanRef.current.y + (midY - s.lastMidY))),
+          }
+          viewPanRef.current = nextPan
+          setViewPan(nextPan)
+        }
+        syncVirtualCursorVisual()
+      } else if (s.mode === 'scroll' && session.mode === 'control') {
+        const dx = Math.round((midX - s.lastMidX) * 1.4)
+        const dy = Math.round((midY - s.lastMidY) * 1.4)
+        if (dx !== 0 || dy !== 0) {
+          const pt = pointerActive ? virtualCursorPosRef.current : getNormalizedCoords({ clientX: midX, clientY: midY })
+          sendControlInput({ type: 'mouse_wheel', dx, dy, nx: pt.nx, ny: pt.ny, modifiers: [] })
+        }
+      }
+      s.lastMidX = midX
+      s.lastMidY = midY
+      return
+    }
+
+    if (activeTouches.length === 1) {
+      const t = activeTouches[0]
+      if (s.mode === 'longpress' || s.mode === 'pinch' || s.mode === 'scroll' || s.mode === 'pending2') {
+        return
+      }
+      const moved = Math.hypot(t.clientX - s.startX, t.clientY - s.startY)
+      const heldVirtualBtn: 'left' | 'right' | null =
+        dragLockRef.current || s.pointerDragging || pressedMouseButtonsRef.current.has('left')
+          ? 'left'
+          : pressedMouseButtonsRef.current.has('right')
+            ? 'right'
+            : null
+
+      if (pointerActive) {
+        if (s.mode === 'pending1' && moved >= 4) {
+          clearTouchLongPress()
+          s.mode = 'pointer'
+          if (s.pointerTapDragCandidate && !dragLockRef.current && !pressedMouseButtonsRef.current.has('left')) {
+            s.pointerDragging = true
+            s.canvasOwnedDrag = true
+            const { nx, ny } = virtualCursorPosRef.current
+            pressedMouseButtonsRef.current.add('left')
+            sendControlInput({ type: 'mouse_move', nx, ny, modifiers: [] })
+            sendControlInput({ type: 'mouse_down', button: 'left', nx, ny, clickCount: 1, modifiers: [] })
+          }
+        }
+        if (s.mode === 'pointer') {
+          e.preventDefault()
+          moveVirtualCursorByDelta(t.clientX - s.lastX, t.clientY - s.lastY, heldVirtualBtn)
+        }
+        s.lastX = t.clientX
+        s.lastY = t.clientY
+        return
+      }
+
+      if (s.mode === 'pending1' && moved >= 10) {
+        clearTouchLongPress()
+        if (heldVirtualBtn) {
+          s.mode = 'drag'
+          s.canvasOwnedDrag = false
+        } else if (viewZoomRef.current > 1 || session.windowMode === 'actual' || session.mode === 'view') {
+          s.mode = 'pan'
+        } else if (session.mode === 'control') {
+          s.mode = 'drag'
+          s.canvasOwnedDrag = true
+          const { nx, ny } = getNormalizedCoords({ clientX: s.startX, clientY: s.startY })
+          lastMouseNormRef.current = { nx, ny }
+          pressedMouseButtonsRef.current.add('left')
+          sendControlInput({ type: 'mouse_move', nx, ny, modifiers: [] })
+          sendControlInput({ type: 'mouse_down', button: 'left', nx, ny, clickCount: 1, modifiers: [] })
+        }
+      }
+
+      if (s.mode === 'pan') {
+        e.preventDefault()
+        const { maxX, maxY } = getPanBounds(viewZoomRef.current)
+        const nextPan = {
+          x: Math.max(-maxX, Math.min(maxX, s.origPanX + (t.clientX - s.startX))),
+          y: Math.max(-maxY, Math.min(maxY, s.origPanY + (t.clientY - s.startY))),
+        }
+        viewPanRef.current = nextPan
+        setViewPan(nextPan)
+      } else if (s.mode === 'drag' && session.mode === 'control') {
+        e.preventDefault()
+        const { nx, ny } = getNormalizedCoords(t)
+        lastMouseNormRef.current = { nx, ny }
+        const now = performance.now()
+        if (now - lastMoveTsRef.current >= 4) {
+          lastMoveTsRef.current = now
+          sendControlInput({
+            type: 'mouse_move',
+            nx,
+            ny,
+            dragging: heldVirtualBtn || 'left',
+            modifiers: [],
+          })
+        }
+      }
+      s.lastX = t.clientX
+      s.lastY = t.clientY
+    }
+  }
+
+  const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    const s = touchStateRef.current
+    clearTouchLongPress()
+    if (e.touches.length === 0 && virtualBtnTouchIdsRef.current.size > 0) {
+      virtualBtnTouchIdsRef.current.clear()
+    }
+    const activeTouches = getCanvasTouches(e.touches)
+    const pointerActive = effectiveTouchMode === 'pointer' && session.mode === 'control' && !annotateMode
+
+    if (activeTouches.length === 0) {
+      const changed = e.changedTouches[0]
+      const endX = changed ? changed.clientX : s.lastX
+      const endY = changed ? changed.clientY : s.lastY
+
+      if (pointerActive) {
+        if (s.mode === 'pending1' && Date.now() - s.startTime < 350 && hasVisualFrame) {
+          const now = Date.now()
+          const isDouble =
+            now - s.lastTapTs < 320 && Math.hypot(endX - s.lastTapX, endY - s.lastTapY) < 28
+          s.lastTapTs = now
+          s.lastTapX = endX
+          s.lastTapY = endY
+          emitVirtualCursorClick('left', isDouble ? 2 : 1)
+        } else if (s.mode === 'pointer' && s.pointerDragging && s.canvasOwnedDrag) {
+          const { nx, ny } = virtualCursorPosRef.current
+          lastMouseNormRef.current = { nx, ny }
+          pressedMouseButtonsRef.current.delete('left')
+          sendControlInput({ type: 'mouse_move', nx, ny, dragging: 'left', modifiers: [] })
+          sendControlInput({ type: 'mouse_up', button: 'left', nx, ny, clickCount: 1, modifiers: [] })
+        } else if (s.mode === 'pending2' && !s.twoFingerMoved && Date.now() - s.startTime < 300) {
+          emitVirtualCursorClick('right', 1)
+        }
+      } else {
+        if (s.mode === 'pending1' && Date.now() - s.startTime < 350 && session.mode === 'control' && hasVisualFrame) {
+          const now = Date.now()
+          const isDouble =
+            now - s.lastTapTs < 320 && Math.hypot(endX - s.lastTapX, endY - s.lastTapY) < 24
+          s.lastTapTs = now
+          s.lastTapX = endX
+          s.lastTapY = endY
+          const clickCount = isDouble ? 2 : 1
+          const { nx, ny } = getNormalizedCoords({ clientX: endX, clientY: endY })
+          lastMouseNormRef.current = { nx, ny }
+          sendControlInput({ type: 'mouse_move', nx, ny, modifiers: [] })
+          sendControlInput({ type: 'mouse_down', button: 'left', nx, ny, clickCount, modifiers: [] })
+          sendControlInput({ type: 'mouse_up', button: 'left', nx, ny, clickCount, modifiers: [] })
+        } else if (s.mode === 'drag' && s.canvasOwnedDrag) {
+          const { nx, ny } = getNormalizedCoords({ clientX: endX, clientY: endY })
+          lastMouseNormRef.current = { nx, ny }
+          pressedMouseButtonsRef.current.delete('left')
+          sendControlInput({ type: 'mouse_move', nx, ny, dragging: 'left', modifiers: [] })
+          sendControlInput({ type: 'mouse_up', button: 'left', nx, ny, clickCount: 1, modifiers: [] })
+        }
+      }
+
+      s.fingers = 0
+      s.mode = 'idle'
+      s.pointerDragging = false
+      s.canvasOwnedDrag = false
+      s.pointerTapDragCandidate = false
+      s.twoFingerMoved = false
+    } else {
+      s.fingers = activeTouches.length
+      if (s.mode === 'pinch' || s.mode === 'scroll') {
+        s.mode = 'longpress'
+      }
+    }
   }
 
   const handleKeyEvent = (action: 'down' | 'up', e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -1048,7 +1828,9 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
     session.mode === 'control' &&
     !annotateMode &&
     hasVisualFrame &&
-    (session.mouseMode === 'controlled' || pointerLocked)
+    (session.mouseMode === 'controlled' ||
+      pointerLocked ||
+      (session.mouseMode === 'smart' && remoteCursor?.visible === false))
 
   const dynamicCursorCss = useMemo(() => {
     if (!remoteCursor?.pngBase64 || !remoteCursor.shapeHash) return undefined
@@ -1082,6 +1864,18 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
       onMouseMove={handleMouseMove}
       onMouseDown={handleMouseDown}
       onMouseUp={handleMouseUp}
+      onPointerDown={(e) => {
+        if (e.pointerType === 'mouse' && !externalMouseActive) setExternalMouseActive(true)
+        else if (e.pointerType === 'touch' && externalMouseActive) setExternalMouseActive(false)
+      }}
+      onPointerMove={(e) => {
+        if (e.pointerType === 'mouse' && !externalMouseActive) setExternalMouseActive(true)
+        else if (e.pointerType === 'touch' && externalMouseActive) setExternalMouseActive(false)
+      }}
+      onTouchStart={handleTouchStart}
+      onTouchMove={handleTouchMove}
+      onTouchEnd={handleTouchEnd}
+      onTouchCancel={handleTouchEnd}
       onAuxClick={(e) => {
         if (e.button === 3 || e.button === 4) {
           e.preventDefault()
@@ -1099,7 +1893,7 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
       onContextMenu={(e) => e.preventDefault()}
       onKeyDown={(e) => handleKeyEvent('down', e)}
       onKeyUp={(e) => handleKeyEvent('up', e)}
-      className={`relative flex h-full min-h-0 w-full min-w-0 items-center justify-center overflow-hidden bg-[#060910] outline-none ${cursorClass}`}
+      className={`relative flex h-full min-h-0 w-full min-w-0 touch-none items-center justify-center overflow-hidden bg-[#060910] outline-none ${cursorClass}`}
     >
       {/* Hidden IME Composition Input for Chinese/Unicode Direct Text Injection */}
       <input
@@ -1117,6 +1911,9 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
         onInput={(e) => {
           const el = e.currentTarget
           if (!(e.nativeEvent as InputEvent).isComposing && el.value) {
+            if (isTouchViewport && session.mode === 'control' && hasVisualFrame) {
+              sendControlInput({ type: 'text_input', text: el.value })
+            }
             el.value = ''
           }
         }}
@@ -1295,7 +2092,7 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
                 autoPlay
                 playsInline
                 onLoadedData={() => markFirstFrameRendered()}
-                muted={session.isLoopback || !session.playRemoteAudio}
+                muted={!session.playRemoteAudio}
                 className={mediaClass}
               />
             )}
@@ -1310,25 +2107,26 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
       {hasVisualFrame ? (
         <>
           {session.showNetworkHud !== false && (
-            <div className="pointer-events-none absolute bottom-3 left-4 flex transform-gpu items-center gap-2 rounded-full border border-[#34D399]/35 bg-[#0C0D10]/92 px-3 py-1 text-[11px] text-[#F4F5F7]">
+            <div
+              className={`pointer-events-none absolute left-4 flex transform-gpu items-center gap-2 rounded-full border border-[#34D399]/35 bg-[#0C0D10]/92 px-3 py-1 text-[11px] text-[#F4F5F7] ${
+                isTouchViewport && session.mode === 'control'
+                  ? dockExpanded
+                    ? 'bottom-[74px] max-sm:hidden'
+                    : 'bottom-[54px] max-sm:hidden'
+                  : 'bottom-3'
+              }`}
+            >
               <Radio className="h-3.5 w-3.5 text-[#34D399]" />
               <span className="font-semibold text-[#34D399]">
                 {hasNativeFrame
-                  ? session.nativeDirectMedia
-                    ? 'ScreenCaptureKit · 二进制直连'
-                    : 'ScreenCaptureKit 硬编直出'
-                  : session.transportPath === 'relay-turn'
-                    ? 'TURN 60fps 加速中继'
-                    : isRelayMode
-                      ? 'WS TCP 应急中转'
-                      : session.transportPath === 'p2p-ice'
-                        ? 'WAN P2P 直连'
-                        : 'LAN P2P 直连'}
+                  ? `ScreenCaptureKit · ${nativeRouteLabel}`
+                  : isRelayMode ? 'WS TCP 应急中转' : turn ? 'TURN 60fps 加速中继' : directLabel}
               </span>
               {hasNativeFrame && nativeMetrics ? (
                 <span className="font-metric text-white/85">
                   {nativeMetrics.res} · {nativeMetrics.fps} FPS · {nativeMetrics.mbps} Mbps
-                  {liveStats ? ` · ${liveStats.rttMs} ms` : ''} ·{' '}
+                  {nativeMetrics.route === 'rtc' && liveStats?.iceRttMs !== undefined ? ` · RTT ${liveStats.iceRttMs} ms` : ''}
+                  {nativeMetrics.decodeRenderMs !== undefined ? ` · 解码渲染 ${nativeMetrics.decodeRenderMs.toFixed(1)} ms` : ''} ·{' '}
                   {(session.nativeCodec || 'h264').toUpperCase()} ·{' '}
                   {nativeMetrics.rendererKind === 'webgl2-cas' ? 'WebGL2 CAS' : 'Canvas2D'}
                   {nativeMetrics.displayP3 ? ' P3' : ''} + 48kHz Audio
@@ -1345,10 +2143,63 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
               )}
             </div>
           )}
+          {isTouchViewport &&
+            effectiveTouchMode === 'pointer' &&
+            session.mode === 'control' &&
+            !annotateMode &&
+            !externalMouseActive &&
+            remoteCursor?.visible !== false && (
+            <div
+              ref={virtualCursorElRef}
+              aria-hidden="true"
+              className="pointer-events-none absolute left-0 top-0 z-30 will-change-transform"
+              style={{
+                marginLeft: remoteCursor?.pngBase64 ? `-${Math.round(remoteCursor.hotspotX)}px` : '-3px',
+                marginTop: remoteCursor?.pngBase64 ? `-${Math.round(remoteCursor.hotspotY)}px` : '-2px',
+              }}
+            >
+              {remoteCursor?.pngBase64 ? (
+                <img
+                  src={`data:image/png;base64,${remoteCursor.pngBase64}`}
+                  alt=""
+                  width={remoteCursor.width || 20}
+                  height={remoteCursor.height || 20}
+                  className="drop-shadow-[0_2px_4px_rgba(0,0,0,0.85)]"
+                />
+              ) : (
+                <svg
+                  width="22"
+                  height="22"
+                  viewBox="0 0 24 24"
+                  className="drop-shadow-[0_2px_4px_rgba(0,0,0,0.85)]"
+                >
+                  <path
+                    d="M4 2.5L20 11.5L12.6 13.6L9.4 20.8L4 2.5Z"
+                    fill="#FFFFFF"
+                    stroke="#0B0F17"
+                    strokeWidth="1.8"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              )}
+              {dragLockActive && (
+                <span className="absolute -right-2 -top-1 h-2.5 w-2.5 rounded-full border border-[#0B0F17] bg-[#60A5FA] shadow" />
+              )}
+            </div>
+          )}
+
           {(session.mode === 'view' || viewZoom !== 1 || session.windowMode === 'actual') && (
             <div
+              data-mobile-dock="true"
               onMouseDown={(e) => e.stopPropagation()}
-              className="er-pop-in absolute bottom-3 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1 rounded-full border border-white/[0.14] bg-[#111827]/90 px-2.5 py-1 text-[11px] text-[#F8FAFC] shadow-[0_24px_60px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.10)] backdrop-blur-xl"
+              onTouchStart={(e) => e.stopPropagation()}
+              className={`er-pop-in absolute left-1/2 z-20 flex -translate-x-1/2 items-center gap-1 rounded-full border border-white/[0.14] bg-[#111827]/90 px-2.5 py-1 text-[11px] text-[#F8FAFC] shadow-[0_24px_60px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.10)] backdrop-blur-xl ${
+                isTouchViewport && session.mode === 'control'
+                  ? dockExpanded
+                    ? 'bottom-[74px]'
+                    : 'bottom-[52px]'
+                  : 'bottom-3'
+              }`}
             >
               {session.mode === 'view' && (
                 <button
@@ -1364,21 +2215,21 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
               )}
               <button
                 onClick={() => applyZoomWithAnchor(viewZoom - 0.25)}
-                title="缩小 (⌘-)"
+                title={`缩小 (${modShortcut('-')})`}
                 className="rounded-full p-1 text-white/80 hover:bg-white/10"
               >
                 <ZoomOut className="h-3.5 w-3.5" />
               </button>
               <button
                 onClick={() => applyZoomWithAnchor(1)}
-                title="重置缩放 (⌘0)"
+                title={`重置缩放 (${modShortcut('0')})`}
                 className="font-metric min-w-[42px] text-center font-medium text-[#10B981]"
               >
                 {Math.round(viewZoom * 100)}%
               </button>
               <button
                 onClick={() => applyZoomWithAnchor(viewZoom + 0.25)}
-                title="放大 (⌘=)"
+                title={`放大 (${modShortcut('=')})`}
                 className="rounded-full p-1 text-white/80 hover:bg-white/10"
               >
                 <ZoomIn className="h-3.5 w-3.5" />
@@ -1410,6 +2261,418 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
                     切回操控
                   </button>
                 </>
+              )}
+            </div>
+          )}
+
+          {/* In-Place Seamless Auto-Reconnect Overlay (preserves frozen video frame instead of kicking to home) */}
+          {reconnectOverlay?.active && (
+            <div
+              data-mobile-dock="true"
+              onMouseDown={(e) => e.stopPropagation()}
+              onTouchStart={(e) => e.stopPropagation()}
+              className="er-no-drag absolute inset-0 z-40 flex items-center justify-center bg-[#060910]/65 p-4 backdrop-blur-sm"
+            >
+              <div className="er-pop-in w-[360px] max-w-[calc(100vw-24px)] rounded-2xl border border-white/[0.14] bg-[#111827]/92 p-5 text-center text-[#F8FAFC] shadow-[0_24px_60px_rgba(0,0,0,0.75)] backdrop-blur-xl">
+                <Loader2 className="mx-auto mb-3 h-7 w-7 animate-spin text-[#60A5FA]" />
+                <div className="text-[14px] font-semibold">正在无感重连桌面会话</div>
+                <p className="mt-1 text-[12px] text-[#94A3B8]">{reconnectOverlay.message}</p>
+                <div className="mt-4 flex flex-wrap justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => switchTransportMode(true)}
+                    className="rounded-xl bg-[#60A5FA] px-3.5 py-1.5 text-[12px] font-semibold text-[#0B0F17] hover:brightness-110"
+                  >
+                    立即切换中继
+                  </button>
+                  <button
+                    type="button"
+                    onClick={closeSession}
+                    className="rounded-xl border border-white/[0.14] bg-[#1A2336] px-3.5 py-1.5 text-[12px] font-medium text-white/85 hover:bg-[#212C42]"
+                  >
+                    断开退出
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Ergonomic Draggable Floating Left/Right Virtual Mouse Pod (UU-style) */}
+          {isTouchViewport &&
+            session.mode === 'control' &&
+            !annotateMode &&
+            !externalMouseActive &&
+            showVirtualMouseButtons && (
+              <div
+                data-virtual-mouse-pad="true"
+                data-mobile-dock="true"
+                style={{
+                  transform: `translate3d(${mousePadOffset.x}px, ${mousePadOffset.y}px, 0)`,
+                }}
+                onMouseDown={(e) => e.stopPropagation()}
+                onTouchStart={(e) => e.stopPropagation()}
+                className="er-no-drag pointer-events-auto absolute bottom-[max(72px,calc(env(safe-area-inset-bottom)+62px))] right-3 z-30 flex flex-col items-center rounded-2xl border border-white/[0.16] bg-[#111827]/90 p-1.5 text-[#F8FAFC] shadow-[0_18px_42px_rgba(0,0,0,0.72),inset_0_1px_0_rgba(255,255,255,0.12)] backdrop-blur-xl"
+              >
+                <div
+                  role="button"
+                  tabIndex={-1}
+                  title="拖动调整左右键位置"
+                  onTouchStart={(e) => {
+                    e.stopPropagation()
+                    const t = e.touches[0]
+                    if (!t) return
+                    mousePadDragRef.current = {
+                      startX: t.clientX,
+                      startY: t.clientY,
+                      origX: mousePadOffset.x,
+                      origY: mousePadOffset.y,
+                    }
+                  }}
+                  onTouchMove={(e) => {
+                    e.stopPropagation()
+                    e.preventDefault()
+                    const drag = mousePadDragRef.current
+                    const t = e.touches[0]
+                    if (!drag || !t) return
+                    const maxLeft = -Math.max(80, window.innerWidth - 190)
+                    const maxUp = -Math.max(120, window.innerHeight - 190)
+                    setMousePadOffset({
+                      x: Math.max(maxLeft, Math.min(8, drag.origX + (t.clientX - drag.startX))),
+                      y: Math.max(maxUp, Math.min(48, drag.origY + (t.clientY - drag.startY))),
+                    })
+                  }}
+                  onTouchEnd={(e) => {
+                    e.stopPropagation()
+                    mousePadDragRef.current = null
+                  }}
+                  className="mb-1 flex w-full cursor-grab touch-none items-center justify-between px-1.5 py-0.5 text-[10px] text-white/50 active:cursor-grabbing"
+                >
+                  <span>虚拟按键</span>
+                  <GripHorizontal className="h-3.5 w-3.5 text-white/60" />
+                </div>
+
+                <div className="flex items-stretch gap-1">
+                  <button
+                    type="button"
+                    aria-label="虚拟鼠标左键"
+                    onTouchStart={(e) => {
+                      e.stopPropagation()
+                      e.preventDefault()
+                      const touch = e.changedTouches[0]
+                      pressVirtualMouseButton('left', touch?.identifier)
+                    }}
+                    onTouchEnd={(e) => {
+                      e.stopPropagation()
+                      e.preventDefault()
+                      const touch = e.changedTouches[0]
+                      releaseVirtualMouseButton('left', touch?.identifier)
+                    }}
+                    onTouchCancel={(e) => {
+                      e.stopPropagation()
+                      const touch = e.changedTouches[0]
+                      releaseVirtualMouseButton('left', touch?.identifier)
+                    }}
+                    onMouseDown={(e) => {
+                      if (e.button !== 0) return
+                      e.stopPropagation()
+                      pressVirtualMouseButton('left')
+                    }}
+                    onMouseUp={(e) => {
+                      if (e.button !== 0) return
+                      e.stopPropagation()
+                      releaseVirtualMouseButton('left')
+                    }}
+                    className={`flex h-11 min-w-[54px] touch-none select-none items-center justify-center rounded-xl border text-[12px] font-semibold transition ${
+                      virtualLeftPressed || dragLockActive
+                        ? 'border-[#93C5FD] bg-[#60A5FA] text-[#0B0F17] shadow-[0_0_16px_rgba(96,165,250,0.45)]'
+                        : 'border-white/10 bg-[#1A2336]/95 text-white'
+                    }`}
+                  >
+                    左键
+                  </button>
+
+                  <div
+                    role="slider"
+                    aria-label="中键滚轮条"
+                    aria-valuenow={0}
+                    onTouchStart={(e) => {
+                      e.stopPropagation()
+                      const t = e.touches[0]
+                      if (!t) return
+                      virtualBtnTouchIdsRef.current.add(t.identifier)
+                      wheelPadRef.current = { lastX: t.clientX, lastY: t.clientY }
+                    }}
+                    onTouchMove={(e) => {
+                      e.stopPropagation()
+                      e.preventDefault()
+                      const t = e.touches[0]
+                      if (!t || !wheelPadRef.current) return
+                      const dx = Math.round((t.clientX - wheelPadRef.current.lastX) * 1.5)
+                      const dy = Math.round((t.clientY - wheelPadRef.current.lastY) * 1.8)
+                      wheelPadRef.current = { lastX: t.clientX, lastY: t.clientY }
+                      if (dx !== 0 || dy !== 0) {
+                        const { nx, ny } = getVirtualButtonCoords()
+                        sendControlInput({ type: 'mouse_wheel', dx, dy, nx, ny, modifiers: [] })
+                      }
+                    }}
+                    onTouchEnd={(e) => {
+                      e.stopPropagation()
+                      const t = e.changedTouches[0]
+                      if (t) virtualBtnTouchIdsRef.current.delete(t.identifier)
+                      wheelPadRef.current = null
+                    }}
+                    onTouchCancel={(e) => {
+                      e.stopPropagation()
+                      const t = e.changedTouches[0]
+                      if (t) virtualBtnTouchIdsRef.current.delete(t.identifier)
+                      wheelPadRef.current = null
+                    }}
+                    className="flex h-11 w-6 touch-none select-none items-center justify-center rounded-lg border border-white/10 bg-[#0B101B] text-[11px] font-semibold text-[#93C5FD]"
+                    title="上下滑动滚轮"
+                  >
+                    ⇅
+                  </div>
+
+                  <button
+                    type="button"
+                    aria-label="虚拟鼠标右键"
+                    onTouchStart={(e) => {
+                      e.stopPropagation()
+                      e.preventDefault()
+                      const touch = e.changedTouches[0]
+                      pressVirtualMouseButton('right', touch?.identifier)
+                    }}
+                    onTouchEnd={(e) => {
+                      e.stopPropagation()
+                      e.preventDefault()
+                      const touch = e.changedTouches[0]
+                      releaseVirtualMouseButton('right', touch?.identifier)
+                    }}
+                    onTouchCancel={(e) => {
+                      e.stopPropagation()
+                      const touch = e.changedTouches[0]
+                      releaseVirtualMouseButton('right', touch?.identifier)
+                    }}
+                    onMouseDown={(e) => {
+                      if (e.button !== 0) return
+                      e.stopPropagation()
+                      pressVirtualMouseButton('right')
+                    }}
+                    onMouseUp={(e) => {
+                      if (e.button !== 0) return
+                      e.stopPropagation()
+                      releaseVirtualMouseButton('right')
+                    }}
+                    className={`flex h-11 min-w-[54px] touch-none select-none items-center justify-center rounded-xl border text-[12px] font-semibold transition ${
+                      virtualRightPressed
+                        ? 'border-[#6EE7B7] bg-[#10B981] text-[#052E16] shadow-[0_0_16px_rgba(16,185,129,0.45)]'
+                        : 'border-white/10 bg-[#1A2336]/95 text-white'
+                    }`}
+                  >
+                    右键
+                  </button>
+                </div>
+              </div>
+            )}
+
+          {/* Mobile Dual-Mode (Touch / Virtual Mouse) & Action Dock */}
+          {isTouchViewport && session.mode === 'control' && !annotateMode && (
+            <div
+              data-mobile-dock="true"
+              onMouseDown={(e) => e.stopPropagation()}
+              onTouchStart={(e) => e.stopPropagation()}
+              className="er-no-drag pointer-events-auto absolute bottom-[max(10px,env(safe-area-inset-bottom))] left-1/2 z-30 flex max-w-[calc(100vw-16px)] -translate-x-1/2 flex-col items-center gap-1.5"
+            >
+              {dockExpanded && keyboardBarOpen && (
+                <div className="flex max-w-full items-center gap-1 overflow-x-auto rounded-2xl border border-white/[0.12] bg-[#0B101B]/92 px-2 py-1.5 text-[11px] text-[#F8FAFC] shadow-[0_14px_34px_rgba(0,0,0,0.65)] backdrop-blur-xl [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                  {(
+                    [
+                      [session.deviceOs === 'macos' ? 'Cmd' : 'Ctrl', session.deviceOs === 'macos' ? 'meta' : 'ctrl'],
+                      ['Shift', 'shift'],
+                      ['Alt', 'alt'],
+                    ] as Array<[string, string]>
+                  ).map(([mLabel, mToken]) => {
+                    const activeMod = stickyMods.includes(mToken)
+                    return (
+                      <button
+                        key={mToken}
+                        type="button"
+                        onClick={() => toggleStickyMod(mToken)}
+                        className={`shrink-0 rounded-lg px-2.5 py-1 font-semibold transition ${
+                          activeMod
+                            ? 'bg-[#60A5FA] text-[#0B0F17]'
+                            : 'bg-[#1A2336] text-white/90 hover:bg-[#212C42]'
+                        }`}
+                      >
+                        {mLabel}
+                      </button>
+                    )
+                  })}
+                  {(
+                    [
+                      ['Esc', 'Escape', 'Escape', []],
+                      ['Tab', 'Tab', 'Tab', []],
+                      ['复制', 'KeyC', 'c', [session.deviceOs === 'macos' ? 'meta' : 'ctrl']],
+                      ['粘贴', 'KeyV', 'v', [session.deviceOs === 'macos' ? 'meta' : 'ctrl']],
+                    ] as Array<[string, string, string, string[]]>
+                  ).map(([label, code, key, mods]) => (
+                    <button
+                      key={label}
+                      type="button"
+                      onClick={() => triggerVirtualKey(code, key, mods)}
+                      className="shrink-0 rounded-lg bg-[#1A2336] px-2.5 py-1 font-medium text-white/90 active:bg-[#60A5FA] active:text-[#0B0F17]"
+                    >
+                      {label}
+                    </button>
+                  ))}
+                  {(
+                    [
+                      ['←', 'ArrowLeft', 'ArrowLeft'],
+                      ['↑', 'ArrowUp', 'ArrowUp'],
+                      ['↓', 'ArrowDown', 'ArrowDown'],
+                      ['→', 'ArrowRight', 'ArrowRight'],
+                      ['退格', 'Backspace', 'Backspace'],
+                    ] as Array<[string, string, string]>
+                  ).map(([rLabel, rCode, rKey]) => (
+                    <button
+                      key={rCode}
+                      type="button"
+                      onTouchStart={(e) => {
+                        e.stopPropagation()
+                        startKeyRepeat(rCode, rKey)
+                      }}
+                      onTouchEnd={(e) => {
+                        e.stopPropagation()
+                        stopKeyRepeat()
+                        if (stickyModsRef.current.length > 0) {
+                          stickyModsRef.current = []
+                          setStickyMods([])
+                        }
+                      }}
+                      onTouchCancel={(e) => {
+                        e.stopPropagation()
+                        stopKeyRepeat()
+                      }}
+                      className="shrink-0 rounded-lg bg-[#1A2336] px-2.5 py-1 font-medium text-white/90 active:bg-[#60A5FA] active:text-[#0B0F17]"
+                    >
+                      {rLabel}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => triggerVirtualKey('Enter', 'Enter', [])}
+                    className="shrink-0 rounded-lg bg-[#1A2336] px-2.5 py-1 font-medium text-white/90 active:bg-[#60A5FA] active:text-[#0B0F17]"
+                  >
+                    回车
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => imeInputRef.current?.focus({ preventScroll: true })}
+                    className="shrink-0 rounded-lg bg-[#60A5FA] px-2.5 py-1 font-semibold text-[#0B0F17]"
+                  >
+                    软键盘
+                  </button>
+                </div>
+              )}
+
+              {dockExpanded ? (
+                <div className="flex max-w-full items-center gap-1 overflow-x-auto rounded-full border border-white/[0.14] bg-[#111827]/92 px-2 py-1 text-[11px] text-[#F8FAFC] shadow-[0_20px_50px_rgba(0,0,0,0.72),inset_0_1px_0_rgba(255,255,255,0.10)] backdrop-blur-xl [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                  <div className="flex shrink-0 items-center rounded-full bg-[#0B101B] p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        triggerHaptic(8)
+                        updateSession({ touchInputMode: 'touch' })
+                      }}
+                      className={`flex items-center gap-1 rounded-full px-2.5 py-1 font-semibold transition ${
+                        effectiveTouchMode === 'touch'
+                          ? 'bg-[#10B981] text-[#052E16]'
+                          : 'text-white/70 hover:text-white'
+                      }`}
+                    >
+                      <Hand className="h-3 w-3" />
+                      <span>触控模式</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        triggerHaptic(8)
+                        updateSession({ touchInputMode: 'pointer' })
+                      }}
+                      className={`flex items-center gap-1 rounded-full px-2.5 py-1 font-semibold transition ${
+                        effectiveTouchMode === 'pointer'
+                          ? 'bg-[#60A5FA] text-[#0B0F17]'
+                          : 'text-white/70 hover:text-white'
+                      }`}
+                    >
+                      <MousePointer2 className="h-3 w-3" />
+                      <span>虚拟鼠标</span>
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic(8)
+                      setShowVirtualMouseButtons((v) => !v)
+                    }}
+                    className={`shrink-0 rounded-full px-2.5 py-1 font-medium transition ${
+                      showVirtualMouseButtons
+                        ? 'bg-[#60A5FA]/25 text-[#93C5FD]'
+                        : 'bg-[#1A2336] text-white/75'
+                    }`}
+                  >
+                    左右键
+                  </button>
+
+                  {effectiveTouchMode === 'pointer' && (
+                    <button
+                      type="button"
+                      onClick={toggleDragLock}
+                      className={`flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 font-medium transition ${
+                        dragLockActive
+                          ? 'bg-[#F59E0B] font-semibold text-[#0B0F17]'
+                          : 'bg-[#1A2336] text-white/85'
+                      }`}
+                    >
+                      {dragLockActive ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}
+                      <span>拖拽锁</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setKeyboardBarOpen((v) => !v)}
+                    className={`flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 font-medium ${
+                      keyboardBarOpen ? 'bg-[#60A5FA]/25 text-[#93C5FD]' : 'bg-[#1A2336] text-white/85'
+                    }`}
+                  >
+                    <Keyboard className="h-3 w-3" />
+                    <span>键盘</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    title="收起虚拟鼠标条"
+                    onClick={() => {
+                      setKeyboardBarOpen(false)
+                      setDockExpanded(false)
+                    }}
+                    className="shrink-0 rounded-full p-1 text-white/60 hover:bg-white/10 hover:text-white"
+                  >
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setDockExpanded(true)}
+                  className="flex items-center gap-1 rounded-full border border-white/[0.14] bg-[#111827]/90 px-3 py-1 text-[11px] font-medium text-[#93C5FD] shadow-lg backdrop-blur-xl"
+                >
+                  <MousePointer2 className="h-3 w-3" />
+                  <span>虚拟鼠标</span>
+                  <ChevronUp className="h-3 w-3" />
+                </button>
               )}
             </div>
           )}
@@ -1479,12 +2742,6 @@ export const LiveVideoViewport: React.FC<LiveVideoViewportProps> = ({
                   <span className="[writing-mode:vertical-rl]">传回</span>
                 </button>
               )}
-            </div>
-          )}
-          {session.isLoopback && (
-            <div className="pointer-events-none absolute bottom-3 right-4 flex transform-gpu items-center gap-1.5 rounded-full border border-white/[0.10] bg-[#0C0D10]/92 px-3 py-1 text-[11px] text-[#9DA3B0]">
-              <ShieldAlert className="h-3.5 w-3.5 text-[#5E97FF]" />
-              <span>已启用窗口隔离防止递归闪屏</span>
             </div>
           )}
         </>

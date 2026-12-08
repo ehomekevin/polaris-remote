@@ -51,32 +51,53 @@ function tryWindowsDpapiProtect(plainText) {
     ].join(' ')
     const out = execFileSync('powershell.exe', ['-NoProfile', '-Command', script], {
       encoding: 'utf8',
-      timeout: 2500,
+      timeout: 8000,
+      windowsHide: true,
     }).trim()
-    return out ? `dpapi:${out}` : ''
+    if (!out) return ''
+    dpapiPlainCache.set(out, String(plainText))
+    return `dpapi:${out}`
   } catch {
     return ''
   }
 }
 
+// DPAPI runs in a PowerShell child (~0.3-1 s cold, longer under antivirus scanning or a busy login). An empty result
+// makes callers treat the secret as lost; loadOrCreateDeviceIdentity then mints and saves a new device key, which
+// silently breaks every trust relationship. So: remember results for the process lifetime (the ciphertext names the
+// plaintext, and the device key is read on every system-info call), give the cold start a generous timeout, and retry
+// once before giving up.
+const DPAPI_UNPROTECT_TIMEOUTS_MS = [8000, 15000]
+const dpapiPlainCache = new Map()
+
 function tryWindowsDpapiUnprotect(dpapiPayload) {
   if (process.platform !== 'win32' || !String(dpapiPayload).startsWith('dpapi:')) return ''
-  try {
-    const rawB64 = String(dpapiPayload).slice('dpapi:'.length).trim()
-    if (!/^[A-Za-z0-9+/=]+$/.test(rawB64)) return ''
-    const script = [
-      'Add-Type -AssemblyName System.Security;',
-      `$p=[Convert]::FromBase64String('${rawB64}');`,
-      '$b=[System.Security.Cryptography.ProtectedData]::Unprotect($p,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser);',
-      '[System.Text.Encoding]::UTF8.GetString($b)',
-    ].join(' ')
-    return execFileSync('powershell.exe', ['-NoProfile', '-Command', script], {
-      encoding: 'utf8',
-      timeout: 2500,
-    }).replace(/\r?\n$/, '')
-  } catch {
-    return ''
+  const rawB64 = String(dpapiPayload).slice('dpapi:'.length).trim()
+  if (!/^[A-Za-z0-9+/=]+$/.test(rawB64)) return ''
+  const cached = dpapiPlainCache.get(rawB64)
+  if (cached !== undefined) return cached
+  const script = [
+    'Add-Type -AssemblyName System.Security;',
+    `$p=[Convert]::FromBase64String('${rawB64}');`,
+    '$b=[System.Security.Cryptography.ProtectedData]::Unprotect($p,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser);',
+    '[System.Text.Encoding]::UTF8.GetString($b)',
+  ].join(' ')
+  for (const timeout of DPAPI_UNPROTECT_TIMEOUTS_MS) {
+    try {
+      const plain = execFileSync('powershell.exe', ['-NoProfile', '-Command', script], {
+        encoding: 'utf8',
+        timeout,
+        windowsHide: true,
+      }).replace(/\r?\n$/, '')
+      if (plain) {
+        dpapiPlainCache.set(rawB64, plain)
+        return plain
+      }
+    } catch {
+      // retry once with the longer timeout
+    }
   }
+  return ''
 }
 
 export function getCredentialBackendInfo() {
@@ -193,6 +214,7 @@ export function loadSecrets() {
     clientSecurityLockPassword: decryptSecret(sealed.clientSecurityLockPassword || ''),
     proxyPassword: decryptSecret(sealed.proxyPassword || ''),
     signalingToken: decryptSecret(sealed.signalingToken || ''),
+    selfHostedSignalingToken: decryptSecret(sealed.selfHostedSignalingToken || ''),
     accountToken: decryptSecret(sealed.accountToken || ''),
     customRelayCredentials,
   }
@@ -214,6 +236,13 @@ export function saveSecrets(patch = {}) {
       next.signalingToken = encryptSecret(patch.signalingToken)
     } else if (patch.clearSignalingToken === true) {
       next.signalingToken = ''
+    }
+  }
+  if (typeof patch.selfHostedSignalingToken === 'string') {
+    if (patch.selfHostedSignalingToken.trim()) {
+      next.selfHostedSignalingToken = encryptSecret(patch.selfHostedSignalingToken)
+    } else if (patch.clearSelfHostedSignalingToken === true) {
+      next.selfHostedSignalingToken = ''
     }
   }
   if (typeof patch.accountToken === 'string') {
@@ -259,6 +288,7 @@ export function loadConfig() {
       : {}),
     ...(secrets.proxyPassword ? { proxyPassword: secrets.proxyPassword } : {}),
     ...(resolvedToken ? { signalingToken: resolvedToken } : {}),
+    ...(secrets.selfHostedSignalingToken ? { selfHostedSignalingToken: secrets.selfHostedSignalingToken } : {}),
   }
 }
 
@@ -287,6 +317,20 @@ export function saveConfig(patch = {}) {
   if (patch.clearSignalingToken === true) {
     secretPatch.signalingToken = ''
     secretPatch.clearSignalingToken = true
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'selfHostedSignalingToken')) {
+    const incomingSelfTok = String(patch.selfHostedSignalingToken || '')
+    if (incomingSelfTok.trim()) {
+      secretPatch.selfHostedSignalingToken = incomingSelfTok
+    } else if (patch.clearSelfHostedSignalingToken === true) {
+      secretPatch.selfHostedSignalingToken = ''
+      secretPatch.clearSelfHostedSignalingToken = true
+    }
+    delete sanitized.selfHostedSignalingToken
+  }
+  if (patch.clearSelfHostedSignalingToken === true) {
+    secretPatch.selfHostedSignalingToken = ''
+    secretPatch.clearSelfHostedSignalingToken = true
   }
   if (Array.isArray(patch.customRelayServers)) {
     const credMap = {}
@@ -333,6 +377,7 @@ export function saveConfig(patch = {}) {
   delete sanitized.clientSecurityLockPassword
   delete sanitized.proxyPassword
   delete sanitized.signalingToken
+  delete sanitized.selfHostedSignalingToken
   delete sanitized.clearSignalingToken
   delete sanitized.clearAccountToken
   if (Object.keys(secretPatch).length > 0) {

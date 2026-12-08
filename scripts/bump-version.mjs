@@ -112,6 +112,13 @@ function main() {
   )
 
   replaceInFile(
+    'runtime/subsystems/localLanHost.mjs',
+    (s) => s.replace(`version: '${current}'`, `version: '${next}'`),
+    dryRun,
+    changed
+  )
+
+  replaceInFile(
     'electron/updater.cjs',
     (s) => s.replace(`return '${current}'`, `return '${next}'`),
     dryRun,
@@ -145,6 +152,27 @@ function main() {
   replaceInFile(
     'src/components/settings/SettingsModal.tsx',
     (s) => s.split(`'${current}'`).join(`'${next}'`),
+    dryRun,
+    changed
+  )
+
+  for (const readmeFile of ['README.md', 'README.en.md']) {
+    replaceInFile(
+      readmeFile,
+      (s) =>
+        s
+          .split(`release-v${current}`)
+          .join(`release-v${next}`)
+          .split(`Version v${current}`)
+          .join(`Version v${next}`),
+      dryRun,
+      changed
+    )
+  }
+
+  replaceInFile(
+    'site/index.html',
+    (s) => s.split(`v${current}`).join(`v${next}`),
     dryRun,
     changed
   )

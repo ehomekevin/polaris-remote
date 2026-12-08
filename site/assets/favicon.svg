@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" role="img" aria-label="北极星 Polaris Favicon">
+  <title>北极星 · Polaris</title>
+  <defs>
+    <linearGradient id="polaris-bg" x1="12" y1="2" x2="52" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#172554" />
+      <stop offset="48%" stop-color="#0F172A" />
+      <stop offset="100%" stop-color="#080D1A" />
+    </linearGradient>
+    <radialGradient id="polaris-glow" cx="32" cy="18" r="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA" stop-opacity="0.46" />
+      <stop offset="55%" stop-color="#3B82F6" stop-opacity="0.14" />
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="polaris-rim" x1="32" y1="2" x2="32" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#BFDBFE" stop-opacity="0.54" />
+      <stop offset="35%" stop-color="#60A5FA" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06" />
+    </linearGradient>
+    <linearGradient id="polaris-facet" x1="20" y1="14" x2="48" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#93C5FD" />
+      <stop offset="55%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+    <linearGradient id="polaris-sub" x1="20" y1="21" x2="44" y2="45" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#BFDBFE" stop-opacity="0.65" />
+      <stop offset="100%" stop-color="#3B82F6" stop-opacity="0.28" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#polaris-bg)" />
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#polaris-glow)" />
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="15.25" stroke="url(#polaris-rim)" stroke-width="1.5" />
+  <g stroke="#93C5FD" stroke-opacity="0.42" stroke-width="1.4" stroke-linecap="round">
+    <path d="M 36.84 13.59 A 20 20 0 0 1 51.41 28.16" />
+    <path d="M 51.41 37.84 A 20 20 0 0 1 36.84 52.41" />
+    <path d="M 27.16 52.41 A 20 20 0 0 1 12.59 37.84" />
+    <path d="M 12.59 28.16 A 20 20 0 0 1 27.16 13.59" />
+  </g>
+  <path
+    d="M 21.5 22.5 L 30.2 29.8 L 32 33 L 28.8 31.2 Z
+       M 42.5 22.5 L 35.2 31.2 L 32 33 L 33.8 29.8 Z
+       M 42.5 43.5 L 33.8 36.2 L 32 33 L 35.2 34.8 Z
+       M 21.5 43.5 L 28.8 34.8 L 32 33 L 30.2 36.2 Z"
+    fill="url(#polaris-sub)"
+  />
+  <path
+    d="M 32 33 L 27.4 28.4 L 32 8.5 Z
+       M 32 33 L 36.6 28.4 L 53.5 33 Z
+       M 32 33 L 32 54.5 L 27.4 37.6 Z
+       M 32 33 L 10.5 33 L 27.4 28.4 Z"
+    fill="#FFFFFF"
+  />
+  <path
+    d="M 32 33 L 32 8.5 L 36.6 28.4 Z
+       M 32 33 L 53.5 33 L 36.6 37.6 Z
+       M 32 33 L 36.6 37.6 L 32 54.5 Z
+       M 32 33 L 27.4 37.6 L 10.5 33 Z"
+    fill="url(#polaris-facet)"
+  />
+  <circle cx="32" cy="33" r="2.3" fill="#FFFFFF" />
+</svg>

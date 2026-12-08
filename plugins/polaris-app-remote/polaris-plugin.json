@@ -1,0 +1,71 @@
+{
+  "protocolVersion": 1,
+  "id": "polaris.app.remote",
+  "name": "AI 与任意桌面软件远控",
+  "version": "1.0.0",
+  "description": "像远控 Chrome 一样独立远控 Claude、Codex、Orca、T3、Cursor 等 AI 软件与电脑里的任意应用；同时支持 CDP 零抢占后台操控与 ScreenCaptureKit 单窗口直采。",
+  "author": "Polaris Official",
+  "icon": "Bot",
+  "category": "app-remote",
+  "driverType": "stdio-driver",
+  "runtime": "node",
+  "entry": "driver.mjs",
+  "streamMode": "frames",
+  "permissions": ["screen-capture", "input-control", "subprocess", "network", "filesystem"],
+  "capabilities": {
+    "discover": true,
+    "launch": true,
+    "video": true,
+    "input": true,
+    "remoteRelay": true
+  },
+  "configSchema": [
+    {
+      "key": "cdpPorts",
+      "label": "CDP 调试端口扫描列表",
+      "type": "string",
+      "default": "9222,9223,9224,9225,9226,9229,9333",
+      "description": "自动探测已开启 --remote-debugging-port 的 Electron/Chromium 应用（Claude/Codex/Cursor/Orca/T3），走 CDP 后台不抢本机鼠标"
+    },
+    {
+      "key": "fps",
+      "label": "单窗口采集帧率 (FPS)",
+      "type": "number",
+      "default": 15,
+      "description": "原生单窗口推流帧率（推荐 12~30）"
+    },
+    {
+      "key": "quality",
+      "label": "画面 JPEG 清晰度 (35-92)",
+      "type": "number",
+      "default": 76
+    },
+    {
+      "key": "maxWidth",
+      "label": "最大输出宽度 (px)",
+      "type": "number",
+      "default": 1440
+    },
+    {
+      "key": "preferCdp",
+      "label": "优先使用 CDP 零抢占鼠标通道",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "key": "customApps",
+      "label": "自定义常用应用（逗号分隔名称或路径）",
+      "type": "string",
+      "default": "Claude, Codex, Orca, T3, Cursor, Antigravity, ChatGPT",
+      "placeholder": "例如: Claude, Codex, Orca, T3"
+    }
+  ],
+  "quickActions": [
+    { "id": "focus", "label": "前置窗口", "icon": "Eye" },
+    { "id": "refresh", "label": "刷新画面", "icon": "RotateCw" },
+    { "id": "select_all", "label": "全选", "icon": "CheckSquare", "shortcut": "Cmd/Ctrl+A" },
+    { "id": "copy", "label": "复制", "icon": "Copy", "shortcut": "Cmd/Ctrl+C" },
+    { "id": "paste", "label": "粘贴", "icon": "ClipboardPaste", "shortcut": "Cmd/Ctrl+V" },
+    { "id": "submit_enter", "label": "回车发送", "icon": "CornerDownLeft", "shortcut": "Enter" }
+  ]
+}

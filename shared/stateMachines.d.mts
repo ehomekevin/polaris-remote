@@ -53,6 +53,7 @@ export function createRemoteSessionStateMachine(
 export type SecondScreenFsmState =
   | 'idle'
   | 'provisioning'
+  | 'waiting_receiver'
   | 'streaming_native'
   | 'streaming_fallback'
   | 'streaming_rtc'
@@ -62,6 +63,7 @@ export type SecondScreenFsmState =
 export declare const SECOND_SCREEN_STATES: {
   readonly IDLE: 'idle'
   readonly PROVISIONING: 'provisioning'
+  readonly WAITING_RECEIVER: 'waiting_receiver'
   readonly STREAMING_NATIVE: 'streaming_native'
   readonly STREAMING_FALLBACK: 'streaming_fallback'
   readonly STREAMING_RTC: 'streaming_rtc'

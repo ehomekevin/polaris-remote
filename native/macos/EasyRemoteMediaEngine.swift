@@ -21,8 +21,12 @@ struct EngineOptions {
   var audioOnly: Bool = false
   var jpegQuality: Double = 0.72
   var stillSkip: Bool = true
+  var showsCursor: Bool = false
   var probeOnly: Bool = false
   var screenshotOnly: Bool = false
+  var listWindowsOnly: Bool = false
+  var windowId: CGWindowID = 0
+  var windowScreenshotOnly: Bool = false
 }
 
 func parseOptions() -> EngineOptions {
@@ -43,6 +47,12 @@ func parseOptions() -> EngineOptions {
       opts.probeOnly = true
     case "--screenshot":
       opts.screenshotOnly = true
+    case "--list-windows":
+      opts.listWindowsOnly = true
+    case "--window-screenshot":
+      opts.windowScreenshotOnly = true
+    case "--window-id":
+      if let v = nextVal(), let n = UInt32(v) { opts.windowId = n }
     case "--display-id":
       if let v = nextVal(), let n = UInt32(v) { opts.displayId = n }
     case "--width":
@@ -70,6 +80,8 @@ func parseOptions() -> EngineOptions {
       if let v = nextVal(), let d = Double(v) { opts.jpegQuality = min(0.95, max(0.2, d)) }
     case "--still-skip":
       if let v = nextVal() { opts.stillSkip = (v != "0" && v.lowercased() != "false") }
+    case "--shows-cursor":
+      if let v = nextVal() { opts.showsCursor = (v == "1" || v.lowercased() == "true") }
     default:
       break
     }
@@ -82,8 +94,13 @@ final class FrameEmitter: @unchecked Sendable {
   private let lock = NSLock()
   private let startNs = DispatchTime.now().uptimeNanoseconds
 
-  func emit(packetType: UInt8, codecId: UInt8, payload: Data) {
-    let tsMs = UInt32((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000)
+  var elapsedTime: CMTime {
+    CMTimeMake(value: Int64(DispatchTime.now().uptimeNanoseconds - startNs), timescale: 1_000_000_000)
+  }
+
+  func emit(packetType: UInt8, codecId: UInt8, payload: Data, pts: CMTime? = nil) {
+    let ms = CMTimeConvertScale(pts ?? elapsedTime, timescale: 1000, method: .roundTowardZero)
+    let tsMs = UInt32(truncatingIfNeeded: ms.value)
     var header = Data(count: 12)
     header[0] = 0x45  // 'E'
     header[1] = 0x52  // 'R'
@@ -113,11 +130,17 @@ final class VideoToolboxEncoder {
   private var session: VTCompressionSession?
   private let emitter: FrameEmitter
   private let codec: String
+  private let colorMode: String
+  private let hdr: Bool
   private(set) var codecId: UInt8
   private(set) var trueColorActive: Bool = false
   private(set) var hdrActive: Bool = false
   private var forceKeyframeNext = true
-  private var ptsCounter: Int64 = 0
+  private let sessionLock = NSLock()
+  private var encWidth: Int32
+  private var encHeight: Int32
+  private var frameRate: Int32
+  private var bitrate: Int32
 
   init(
     width: Int32,
@@ -130,6 +153,12 @@ final class VideoToolboxEncoder {
     emitter: FrameEmitter
   ) {
     self.emitter = emitter
+    self.encWidth = max(64, width & ~1)
+    self.encHeight = max(64, height & ~1)
+    self.frameRate = max(5, min(144, fps))
+    self.bitrate = min(120_000_000, max(500_000, bitrate))
+    self.colorMode = colorMode
+    self.hdr = hdr
     let effectiveHevc = hdr || colorMode == "truecolor" || codec == "hevc"
     self.codec = effectiveHevc ? "hevc" : codec
     if hdr {
@@ -139,14 +168,25 @@ final class VideoToolboxEncoder {
     } else {
       self.codecId = (self.codec == "hevc") ? 2 : 1
     }
+    sessionLock.lock()
+    createSessionLocked()
+    sessionLock.unlock()
+  }
+
+  private func createSessionLocked() {
+    if let old = session {
+      VTCompressionSessionCompleteFrames(old, untilPresentationTimeStamp: .invalid)
+      VTCompressionSessionInvalidate(old)
+      session = nil
+    }
     let vtCodec: CMVideoCodecType = (self.codec == "hevc") ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
 
     var sessOut: VTCompressionSession?
     let refcon = Unmanaged.passUnretained(self).toOpaque()
     let status = VTCompressionSessionCreate(
       allocator: kCFAllocatorDefault,
-      width: width,
-      height: height,
+      width: encWidth,
+      height: encHeight,
       codecType: vtCodec,
       encoderSpecification: nil,
       imageBufferAttributes: nil,
@@ -159,13 +199,13 @@ final class VideoToolboxEncoder {
       VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
       VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
       VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
-      VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanFalse)
+      VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
       VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
       let bytesPerSec = max(250_000, Int(Double(bitrate) * 1.5 / 8.0))
       VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_DataRateLimits, value: [bytesPerSec, 1] as CFArray)
-      VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: fps as CFNumber)
-      VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (fps * 10) as CFNumber)
-      VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 10.0 as CFNumber)
+      VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: frameRate as CFNumber)
+      VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (frameRate * 4) as CFNumber)
+      VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 4.0 as CFNumber)
       if hdr {
         if VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main10_AutoLevel) == noErr {
           self.hdrActive = true
@@ -186,37 +226,69 @@ final class VideoToolboxEncoder {
       } else {
         let profile = (self.codec == "hevc") ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: profile)
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
       }
       VTCompressionSessionPrepareToEncodeFrames(sess)
       self.session = sess
+      self.forceKeyframeNext = true
+    }
+  }
+
+  func reconfigureSize(width: Int32, height: Int32) {
+    let nextW = max(64, width & ~1)
+    let nextH = max(64, height & ~1)
+    sessionLock.lock()
+    defer { sessionLock.unlock() }
+    if nextW != encWidth || nextH != encHeight || session == nil {
+      encWidth = nextW
+      encHeight = nextH
+      createSessionLocked()
+    } else {
+      forceKeyframeNext = true
     }
   }
 
   func updateBitrateAndFps(bitrate: Int32?, fps: Int32?) {
+    sessionLock.lock()
+    defer { sessionLock.unlock() }
     guard let sess = session else { return }
     if let br = bitrate {
       let clampedBr = min(120_000_000, max(500_000, br))
+      self.bitrate = clampedBr
       VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: clampedBr as CFNumber)
       let bytesPerSec = max(250_000, Int(Double(clampedBr) * 1.5 / 8.0))
       VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_DataRateLimits, value: [bytesPerSec, 1] as CFArray)
     }
     if let fr = fps {
       let clamped = max(5, min(144, fr))
+      frameRate = clamped
       VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: clamped as CFNumber)
-      VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (clamped * 10) as CFNumber)
+      VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (clamped * 4) as CFNumber)
     }
     forceKeyframeNext = true
   }
 
   func requestKeyframe() {
+    sessionLock.lock()
+    defer { sessionLock.unlock() }
     forceKeyframeNext = true
   }
 
-  func encode(pixelBuffer: CVPixelBuffer, fps: Int32) {
+  func encode(pixelBuffer: CVPixelBuffer) {
+    sessionLock.lock()
+    defer { sessionLock.unlock() }
+    let pbW = Int32(CVPixelBufferGetWidth(pixelBuffer)) & ~1
+    let pbH = Int32(CVPixelBufferGetHeight(pixelBuffer)) & ~1
+    if pbW >= 64 && pbH >= 64 && (pbW != encWidth || pbH != encHeight || session == nil) {
+      encWidth = pbW
+      encHeight = pbH
+      createSessionLocked()
+    }
     guard let sess = session else { return }
-    let pts = CMTime(value: ptsCounter, timescale: fps)
-    let dur = CMTime(value: 1, timescale: fps)
-    ptsCounter += 1
+    let pts = emitter.elapsedTime
+    let dur = CMTimeMake(value: 1, timescale: frameRate)
 
     var frameProps: CFDictionary?
     if forceKeyframeNext {
@@ -235,6 +307,8 @@ final class VideoToolboxEncoder {
   }
 
   func invalidate() {
+    sessionLock.lock()
+    defer { sessionLock.unlock() }
     if let sess = session {
       VTCompressionSessionCompleteFrames(sess, untilPresentationTimeStamp: .invalid)
       VTCompressionSessionInvalidate(sess)
@@ -303,7 +377,7 @@ final class VideoToolboxEncoder {
       offset += nalLen
     }
 
-    encoder.emitter.emit(packetType: isKey ? 1 : 2, codecId: encoder.codecId, payload: out)
+    encoder.emitter.emit(packetType: isKey ? 1 : 2, codecId: encoder.codecId, payload: out, pts: CMSampleBufferGetPresentationTimeStamp(sb))
   }
 }
 
@@ -357,6 +431,23 @@ final class CaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
     sharpWorkItem = nil
   }
 
+  func needsKeyframeSnapshot() -> Bool {
+    lastJpegLock.lock()
+    defer { lastJpegLock.unlock() }
+    return !displayAsleep && (emittedFrameCount == 0 || (vtEncoder != nil && lastVideoPixelBuffer == nil))
+  }
+
+  func emitCachedVideoKeyframe() -> Bool {
+    lastJpegLock.lock()
+    let asleepNow = displayAsleep
+    let cachedPb = lastVideoPixelBuffer
+    lastJpegLock.unlock()
+    if asleepNow { return false }
+    guard let pb = cachedPb, let vt = vtEncoder else { return false }
+    vt.encode(pixelBuffer: pb)
+    return true
+  }
+
   func hasEmittedFrame() -> Bool {
     lastJpegLock.lock()
     let has = emittedFrameCount > 0
@@ -375,8 +466,9 @@ final class CaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
 
   func emitJpegFromCGImage(_ cgImg: CGImage) {
     var img = CIImage(cgImage: cgImg)
-    if img.extent.width > 1440 || img.extent.height > 1440 {
-      let scale = 1440.0 / max(img.extent.width, img.extent.height)
+    let maxAllowed = Double(max(1920, min(3840, max(opts.width, opts.height))))
+    if img.extent.width > maxAllowed || img.extent.height > maxAllowed {
+      let scale = maxAllowed / max(img.extent.width, img.extent.height)
       img = img.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
     }
     let sharpQuality = max(opts.jpegQuality, 0.78)
@@ -437,7 +529,7 @@ final class CaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
     lastJpegLock.lock()
     emittedFrameCount += 1
     lastJpegLock.unlock()
-    vt.encode(pixelBuffer: pb, fps: Int32(opts.fps))
+    vt.encode(pixelBuffer: pb)
   }
 
   private func isIdleOrEmptyScreenSample(_ sampleBuffer: CMSampleBuffer) -> Bool {
@@ -456,9 +548,6 @@ final class CaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
       if frameStatus == .idle || frameStatus == .blank || frameStatus == .suspended {
         return true
       }
-    }
-    if let dirty = info[.dirtyRects] as? [Any], dirty.isEmpty {
-      return true
     }
     return false
   }
@@ -563,19 +652,103 @@ final class CaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate, @unchec
           let asleepNow = self.displayAsleep
           self.lastJpegLock.unlock()
           if !asleepNow, let latest = cachedPb {
-            self.vtEncoder?.encode(pixelBuffer: latest, fps: Int32(self.opts.fps))
+            self.vtEncoder?.encode(pixelBuffer: latest)
           }
         }
         videoStillRefineItem = refineWork
         DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.18, execute: refineWork)
         lastJpegLock.unlock()
-        vtEncoder?.encode(pixelBuffer: pb, fps: Int32(opts.fps))
+        vtEncoder?.encode(pixelBuffer: pb)
       }
     } else if type == .audio {
-      if let pcmData = extractPcmInt16IfAudible(sampleBuffer) {
-        emitter.emit(packetType: 4, codecId: 4, payload: pcmData)
+      if let pcmData = extractPcmInt16IfAudible(sampleBuffer),
+         let adpcmData = encodeStereoImaAdpcm(pcmData) {
+        emitter.emit(packetType: 4, codecId: 7, payload: adpcmData)
       }
     }
+  }
+
+  private static let imaIndexTable: [Int32] = [
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8,
+  ]
+
+  private static let imaStepTable: [Int32] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,
+    34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+    157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658,
+    724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024,
+    3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+  ]
+
+  @inline(__always)
+  private func encodeImaSample(_ sample: Int32, predictor: inout Int32, index: inout Int32) -> UInt8 {
+    let step = Self.imaStepTable[Int(index)]
+    var diff = sample - predictor
+    var code: Int32 = 0
+    if diff < 0 {
+      code = 8
+      diff = -diff
+    }
+    var delta = step >> 3
+    if diff >= step {
+      code |= 4
+      diff -= step
+      delta += step
+    }
+    let step2 = step >> 1
+    if diff >= step2 {
+      code |= 2
+      diff -= step2
+      delta += step2
+    }
+    let step4 = step >> 2
+    if diff >= step4 {
+      code |= 1
+      delta += step4
+    }
+    if (code & 8) != 0 {
+      predictor -= delta
+    } else {
+      predictor += delta
+    }
+    if predictor > 32767 { predictor = 32767 }
+    else if predictor < -32768 { predictor = -32768 }
+    index += Self.imaIndexTable[Int(code)]
+    if index < 0 { index = 0 }
+    else if index > 88 { index = 88 }
+    return UInt8(code & 0x0F)
+  }
+
+  /// Compresses interleaved stereo Int16 PCM (1.54 Mbps) into 4:1 stereo IMA-ADPCM (384 kbps).
+  private func encodeStereoImaAdpcm(_ pcm: Data) -> Data? {
+    let frameCount = pcm.count / 4
+    guard frameCount >= 1 else { return nil }
+    var out = Data(count: 12 + (frameCount - 1))
+    pcm.withUnsafeBytes { rawIn in
+      let samples = rawIn.bindMemory(to: Int16.self)
+      var leftPred = Int32(samples[0])
+      var rightPred = Int32(samples[1])
+      var leftIdx: Int32 = 0
+      var rightIdx: Int32 = 0
+      out.withUnsafeMutableBytes { rawOut in
+        guard let p = rawOut.baseAddress else { return }
+        p.storeBytes(of: Int16(leftPred).littleEndian, toByteOffset: 0, as: Int16.self)
+        p.storeBytes(of: UInt8(0), toByteOffset: 2, as: UInt8.self)
+        p.storeBytes(of: UInt8(0), toByteOffset: 3, as: UInt8.self)
+        p.storeBytes(of: Int16(rightPred).littleEndian, toByteOffset: 4, as: Int16.self)
+        p.storeBytes(of: UInt8(0), toByteOffset: 6, as: UInt8.self)
+        p.storeBytes(of: UInt8(0), toByteOffset: 7, as: UInt8.self)
+        p.storeBytes(of: UInt32(frameCount).littleEndian, toByteOffset: 8, as: UInt32.self)
+        for i in 1..<frameCount {
+          let lCode = encodeImaSample(Int32(samples[i * 2]), predictor: &leftPred, index: &leftIdx)
+          let rCode = encodeImaSample(Int32(samples[i * 2 + 1]), predictor: &rightPred, index: &rightIdx)
+          p.storeBytes(of: lCode | (rCode << 4), toByteOffset: 12 + (i - 1), as: UInt8.self)
+        }
+      }
+    }
+    return out
   }
 
   private func extractPcmInt16IfAudible(_ sb: CMSampleBuffer) -> Data? {
@@ -680,6 +853,13 @@ struct EasyRemoteMediaEngineMain {
     }
   }
 
+  static func privacyExcludedWindows(from content: SCShareableContent) -> [SCWindow] {
+    return content.windows.filter { win in
+      guard let title = win.title else { return false }
+      return title.contains("PolarisPrivacyCurtain")
+    }
+  }
+
   static func runOneShotScreenshot(opts: EngineOptions) async {
     guard CGPreflightScreenCaptureAccess() else {
       printJson(["ok": false, "error": "screen_recording_permission_denied"])
@@ -702,7 +882,8 @@ struct EasyRemoteMediaEngineMain {
       let thumbW = max(2, Int(Double(dw) * min(1.0, scale)) & ~1)
       let thumbH = max(2, Int(Double(dh) * min(1.0, scale)) & ~1)
 
-      let filter = SCContentFilter(display: display, excludingWindows: [])
+      let excluded = privacyExcludedWindows(from: content)
+      let filter = SCContentFilter(display: display, excludingWindows: excluded)
       let cfg = SCStreamConfiguration()
       cfg.width = thumbW
       cfg.height = thumbH
@@ -734,8 +915,149 @@ struct EasyRemoteMediaEngineMain {
     }
   }
 
+  static func runListWindows() async {
+    let preflight = CGPreflightScreenCaptureAccess()
+    let excludedApps: Set<String> = [
+      "Window Server", "WindowServer", "Dock", "Control Center", "ControlCenter",
+      "SystemUIServer", "NotificationCenter", "Spotlight", "Wallpaper", "loginwindow"
+    ]
+    if preflight {
+      do {
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+        var out: [[String: Any]] = []
+        for win in content.windows {
+          let frame = win.frame
+          if frame.width < 120 || frame.height < 80 { continue }
+          if win.windowLayer != 0 { continue }
+          let appName = win.owningApplication?.applicationName ?? ""
+          if appName.isEmpty || excludedApps.contains(appName) { continue }
+          let bundleId = win.owningApplication?.bundleIdentifier ?? ""
+          let title = win.title ?? ""
+          out.append([
+            "windowId": Int(win.windowID),
+            "pid": Int(win.owningApplication?.processID ?? 0),
+            "appName": appName,
+            "bundleId": bundleId,
+            "title": title.isEmpty ? appName : title,
+            "x": Int(round(frame.origin.x)),
+            "y": Int(round(frame.origin.y)),
+            "width": Int(round(frame.size.width)),
+            "height": Int(round(frame.size.height)),
+            "onScreen": win.isOnScreen,
+          ])
+        }
+        printJson(["ok": true, "screenCapturePreflight": true, "windows": out])
+        return
+      } catch {
+        // fallback to CGWindowList below
+      }
+    }
+
+    var fallbackOut: [[String: Any]] = []
+    if let list = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+      for w in list {
+        let layer = (w[kCGWindowLayer as String] as? Int) ?? 0
+        if layer != 0 { continue }
+        let owner = (w[kCGWindowOwnerName as String] as? String) ?? ""
+        if owner.isEmpty || excludedApps.contains(owner) { continue }
+        let bounds = (w[kCGWindowBounds as String] as? [String: Any]) ?? [:]
+        let width = (bounds["Width"] as? Double) ?? 0
+        let height = (bounds["Height"] as? Double) ?? 0
+        if width < 120 || height < 80 { continue }
+        let x = (bounds["X"] as? Double) ?? 0
+        let y = (bounds["Y"] as? Double) ?? 0
+        let wid = (w[kCGWindowNumber as String] as? Int) ?? 0
+        let pid = (w[kCGWindowOwnerPID as String] as? Int) ?? 0
+        let title = (w[kCGWindowName as String] as? String) ?? ""
+        let onScreen = (w[kCGWindowIsOnscreen as String] as? Bool) ?? false
+        fallbackOut.append([
+          "windowId": wid,
+          "pid": pid,
+          "appName": owner,
+          "bundleId": "",
+          "title": title.isEmpty ? owner : title,
+          "x": Int(round(x)),
+          "y": Int(round(y)),
+          "width": Int(round(width)),
+          "height": Int(round(height)),
+          "onScreen": onScreen,
+        ])
+      }
+    }
+    printJson(["ok": true, "screenCapturePreflight": preflight, "windows": fallbackOut])
+  }
+
+  static func runOneShotWindowScreenshot(opts: EngineOptions) async {
+    guard CGPreflightScreenCaptureAccess() else {
+      printJson(["ok": false, "error": "screen_recording_permission_denied"])
+      return
+    }
+    guard opts.windowId != 0 else {
+      printJson(["ok": false, "error": "missing_window_id"])
+      return
+    }
+    do {
+      let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+      guard let scWin = content.windows.first(where: { $0.windowID == opts.windowId }) else {
+        printJson(["ok": false, "error": "window_not_found"])
+        return
+      }
+      let frame = scWin.frame
+      let maxEdge = max(240, min(1920, opts.width))
+      let dw = max(1.0, frame.size.width)
+      let dh = max(1.0, frame.size.height)
+      let scale = Double(maxEdge) / max(dw, dh)
+      let thumbW = max(2, Int(dw * min(1.0, scale)) & ~1)
+      let thumbH = max(2, Int(dh * min(1.0, scale)) & ~1)
+      let filter = SCContentFilter(desktopIndependentWindow: scWin)
+      let cfg = SCStreamConfiguration()
+      cfg.width = thumbW
+      cfg.height = thumbH
+      cfg.showsCursor = false
+      cfg.capturesAudio = false
+      if #available(macOS 14.0, *) {
+        let cgImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        let ciCtx = CIContext(options: [.useSoftwareRenderer: false])
+        let img = CIImage(cgImage: cgImg)
+        let q = min(0.92, max(0.35, opts.jpegQuality))
+        if let jpg = ciCtx.jpegRepresentation(
+          of: img,
+          colorSpace: CGColorSpaceCreateDeviceRGB(),
+          options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: q]
+        ) {
+          printJson([
+            "ok": true,
+            "windowId": Int(scWin.windowID),
+            "dataUrl": "data:image/jpeg;base64,\(jpg.base64EncodedString())",
+            "width": Int(img.extent.width),
+            "height": Int(img.extent.height),
+            "x": Int(round(frame.origin.x)),
+            "y": Int(round(frame.origin.y)),
+            "boundsWidth": Int(round(frame.size.width)),
+            "boundsHeight": Int(round(frame.size.height)),
+          ])
+          return
+        }
+      }
+      printJson(["ok": false, "error": "window_screenshot_unsupported"])
+    } catch {
+      printJson(["ok": false, "error": error.localizedDescription])
+    }
+  }
+
   static func main() async {
+    // Window capture (SCContentFilter(desktopIndependentWindow:)) asserts CGS_REQUIRE_INIT in a plain CLI unless
+    // CoreGraphics has opened its window-server connection; the display path did that by accident via CGMainDisplayID.
+    _ = CGMainDisplayID()
     let opts = parseOptions()
+    if opts.listWindowsOnly {
+      await runListWindows()
+      return
+    }
+    if opts.windowScreenshotOnly {
+      await runOneShotWindowScreenshot(opts: opts)
+      return
+    }
     if opts.screenshotOnly {
       await runOneShotScreenshot(opts: opts)
       return
@@ -757,53 +1079,82 @@ struct EasyRemoteMediaEngineMain {
 
     let emitter = FrameEmitter()
     do {
-      var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-      if opts.displayId != 0 && !content.displays.contains(where: { $0.displayID == opts.displayId }) {
-        for _ in 0..<12 {
-          try await Task.sleep(nanoseconds: 150_000_000)
-          content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-          if content.displays.contains(where: { $0.displayID == opts.displayId }) {
-            break
+      var content = try await SCShareableContent.excludingDesktopWindows(opts.windowId != 0, onScreenWindowsOnly: opts.windowId == 0)
+      var scDisplay: SCDisplay? = nil
+      var scWindow: SCWindow? = nil
+
+      if opts.windowId != 0 {
+        scWindow = content.windows.first(where: { $0.windowID == opts.windowId })
+        if scWindow == nil {
+          emitter.emitStatus(["ok": false, "error": "window_not_found", "windowId": Int(opts.windowId)])
+          exit(1)
+        }
+      } else {
+        if opts.displayId != 0 && !content.displays.contains(where: { $0.displayID == opts.displayId }) {
+          for _ in 0..<12 {
+            try await Task.sleep(nanoseconds: 150_000_000)
+            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            if content.displays.contains(where: { $0.displayID == opts.displayId }) {
+              break
+            }
           }
         }
+        scDisplay =
+          content.displays.first(where: { $0.displayID == opts.displayId }) ??
+          content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ??
+          content.displays.first
+        if scDisplay == nil {
+          emitter.emitStatus(["ok": false, "error": "no_sc_display_available"])
+          exit(1)
+        }
       }
-      let targetDisplay =
-        content.displays.first(where: { $0.displayID == opts.displayId }) ??
-        content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ??
-        content.displays.first
 
-      guard let display = targetDisplay else {
-        emitter.emitStatus(["ok": false, "error": "no_sc_display_available"])
-        exit(1)
+      let filter: SCContentFilter
+      var resolvedCapW = opts.width
+      var resolvedCapH = opts.height
+      if let targetWin = scWindow {
+        filter = SCContentFilter(desktopIndependentWindow: targetWin)
+        let f = targetWin.frame
+        let winW = max(2.0, f.size.width * 2.0)
+        let winH = max(2.0, f.size.height * 2.0)
+        let maxW = Double(max(320, opts.width))
+        let maxH = Double(max(240, opts.height))
+        let scale = min(1.0, min(maxW / winW, maxH / winH))
+        resolvedCapW = max(2, Int(winW * scale) & ~1)
+        resolvedCapH = max(2, Int(winH * scale) & ~1)
+      } else {
+        let excluded = privacyExcludedWindows(from: content)
+        filter = SCContentFilter(display: scDisplay!, excludingWindows: excluded)
       }
 
-      let filter = SCContentFilter(display: display, excludingWindows: [])
       let cfg = SCStreamConfiguration()
       if opts.audioOnly {
         cfg.width = 64
         cfg.height = 64
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 2)
+        cfg.minimumFrameInterval = CMTimeMake(value: 1, timescale: 2)
         cfg.showsCursor = false
         cfg.capturesAudio = true
       } else {
-        var capW = opts.width
-        var capH = opts.height
+        var capW = resolvedCapW
+        var capH = resolvedCapH
         if opts.codec == "jpeg" {
           let maxEdge = max(capW, capH)
-          if maxEdge > 1440 {
-            let scale = 1440.0 / Double(maxEdge)
+          if maxEdge > 3840 {
+            let scale = 3840.0 / Double(maxEdge)
             capW = max(2, Int(Double(capW) * scale) & ~1)
             capH = max(2, Int(Double(capH) * scale) & ~1)
           }
         }
+        resolvedCapW = capW
+        resolvedCapH = capH
         cfg.width = capW
         cfg.height = capH
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: Int32(opts.fps))
-        cfg.showsCursor = true
-        cfg.capturesAudio = opts.captureAudio
+        cfg.minimumFrameInterval = CMTimeMake(value: 1, timescale: Int32(opts.fps))
+        cfg.showsCursor = opts.showsCursor
+        cfg.capturesAudio = scWindow != nil ? false : opts.captureAudio
         if #available(macOS 14.0, *), opts.codec != "jpeg" {
           cfg.captureResolution = .best
-          cfg.scalesToFit = false
+          cfg.scalesToFit = true
         }
       }
       if !opts.audioOnly && opts.hdr {
@@ -817,7 +1168,7 @@ struct EasyRemoteMediaEngineMain {
       } else {
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
       }
-      cfg.queueDepth = 1
+      cfg.queueDepth = 4
       cfg.excludesCurrentProcessAudio = true
       cfg.sampleRate = 48000
       cfg.channelCount = 2
@@ -837,9 +1188,12 @@ struct EasyRemoteMediaEngineMain {
 
       let delegate = CaptureDelegate(opts: opts, emitter: emitter, vtEncoder: vtEncoder)
       if !opts.audioOnly {
+        let targetDisplayForInit = scDisplay ?? content.displays.first
         delegate.onNeedSharpRefresh = {
           Task {
-            await captureInitialFrame(display: display, filter: filter, cfg: cfg, delegate: delegate)
+            if let d = targetDisplayForInit {
+              await captureInitialFrame(display: d, filter: filter, cfg: cfg, delegate: delegate)
+            }
           }
         }
       }
@@ -849,7 +1203,7 @@ struct EasyRemoteMediaEngineMain {
       if !opts.audioOnly {
         try stream.addStreamOutput(delegate, type: .screen, sampleHandlerQueue: videoQueue)
       }
-      if opts.captureAudio || opts.audioOnly {
+      if scWindow == nil && (opts.captureAudio || opts.audioOnly) {
         try stream.addStreamOutput(delegate, type: .audio, sampleHandlerQueue: audioQueue)
       }
       let wsCenter = NSWorkspace.shared.notificationCenter
@@ -866,14 +1220,15 @@ struct EasyRemoteMediaEngineMain {
 
       try await stream.startCapture()
 
-      emitter.emitStatus([
+      var startedPayload: [String: Any] = [
         "ok": true,
         "event": "started",
-        "displayId": Int(display.displayID),
-        "width": opts.width,
-        "height": opts.height,
-        "pixelWidth": opts.width,
-        "pixelHeight": opts.height,
+        "displayId": Int(scDisplay?.displayID ?? 0),
+        "windowId": Int(scWindow?.windowID ?? 0),
+        "width": resolvedCapW,
+        "height": resolvedCapH,
+        "pixelWidth": resolvedCapW,
+        "pixelHeight": resolvedCapH,
         "fps": opts.fps,
         "bitrate": opts.bitrate,
         "codec": opts.codec,
@@ -882,16 +1237,24 @@ struct EasyRemoteMediaEngineMain {
         "hdr": opts.hdr,
         "hdrActive": vtEncoder?.hdrActive ?? false,
         "maxGopSec": 10,
-        "audio": opts.captureAudio,
+        "showsCursor": opts.showsCursor,
+        "audio": scWindow == nil && opts.captureAudio,
         "audioOnly": opts.audioOnly
-      ])
+      ]
+      if let targetWin = scWindow {
+        startedPayload["windowX"] = Int(round(targetWin.frame.origin.x))
+        startedPayload["windowY"] = Int(round(targetWin.frame.origin.y))
+        startedPayload["windowW"] = Int(round(targetWin.frame.size.width))
+        startedPayload["windowH"] = Int(round(targetWin.frame.size.height))
+      }
+      emitter.emitStatus(startedPayload)
 
-      if !opts.audioOnly {
+      if !opts.audioOnly, let initDisplay = scDisplay ?? content.displays.first {
         Task {
-          await captureInitialFrame(display: display, filter: filter, cfg: cfg, delegate: delegate)
+          await captureInitialFrame(display: initDisplay, filter: filter, cfg: cfg, delegate: delegate)
           try? await Task.sleep(nanoseconds: 400_000_000)
           if !delegate.hasEmittedFrame() {
-            await captureInitialFrame(display: display, filter: filter, cfg: cfg, delegate: delegate)
+            await captureInitialFrame(display: initDisplay, filter: filter, cfg: cfg, delegate: delegate)
           }
         }
       }
@@ -906,9 +1269,13 @@ struct EasyRemoteMediaEngineMain {
           vtEncoder?.requestKeyframe()
           if opts.codec == "jpeg" {
             delegate.reemitLastJpeg()
+          } else if !opts.audioOnly && delegate.emitCachedVideoKeyframe() {
+            continue
           }
-          if !opts.audioOnly && !delegate.hasEmittedFrame() {
-            await captureInitialFrame(display: display, filter: filter, cfg: cfg, delegate: delegate)
+          if !opts.audioOnly && delegate.needsKeyframeSnapshot() {
+            if let kd = scDisplay ?? content.displays.first {
+              await captureInitialFrame(display: kd, filter: filter, cfg: cfg, delegate: delegate)
+            }
           }
         } else if cmd == "reconfigure" {
           let newBr = (json["bitrate"] as? NSNumber)?.int32Value
@@ -918,7 +1285,7 @@ struct EasyRemoteMediaEngineMain {
           vtEncoder?.updateBitrateAndFps(bitrate: newBr, fps: newFps)
           var needStreamUpdate = false
           if let f = newFps, !opts.audioOnly {
-            cfg.minimumFrameInterval = CMTime(value: 1, timescale: max(5, min(144, f)))
+            cfg.minimumFrameInterval = CMTimeMake(value: 1, timescale: max(5, min(144, f)))
             needStreamUpdate = true
           }
           if let rw = newW, let rh = newH, rw > 0, rh > 0, !opts.audioOnly {
@@ -926,20 +1293,27 @@ struct EasyRemoteMediaEngineMain {
             var capH = rh
             if opts.codec == "jpeg" {
               let maxEdge = max(capW, capH)
-              if maxEdge > 1440 {
-                let scale = 1440.0 / Double(maxEdge)
+              if maxEdge > 3840 {
+                let scale = 3840.0 / Double(maxEdge)
                 capW = max(2, Int(Double(capW) * scale) & ~1)
                 capH = max(2, Int(Double(capH) * scale) & ~1)
               }
             }
             cfg.width = capW & ~1
             cfg.height = capH & ~1
+            vtEncoder?.reconfigureSize(width: Int32(cfg.width), height: Int32(cfg.height))
             needStreamUpdate = true
+          }
+          if let sc = (json["showsCursor"] as? NSNumber)?.boolValue, !opts.audioOnly {
+            if cfg.showsCursor != sc {
+              cfg.showsCursor = sc
+              needStreamUpdate = true
+            }
           }
           if needStreamUpdate {
             try? await stream.updateConfiguration(cfg)
-            if !opts.audioOnly {
-              await captureInitialFrame(display: display, filter: filter, cfg: cfg, delegate: delegate)
+            if !opts.audioOnly, let rd = scDisplay ?? content.displays.first {
+              await captureInitialFrame(display: rd, filter: filter, cfg: cfg, delegate: delegate)
             }
           }
           emitter.emitStatus([
@@ -948,7 +1322,8 @@ struct EasyRemoteMediaEngineMain {
             "width": cfg.width,
             "height": cfg.height,
             "bitrate": Int(newBr ?? Int32(opts.bitrate)),
-            "fps": Int(newFps ?? Int32(opts.fps))
+            "fps": Int(newFps ?? Int32(opts.fps)),
+            "showsCursor": cfg.showsCursor
           ])
         } else if cmd == "stop" {
           try? await stream.stopCapture()

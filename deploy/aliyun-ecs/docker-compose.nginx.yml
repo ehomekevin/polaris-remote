@@ -16,6 +16,11 @@ services:
       EASYREMOTE_AUTH_TOKEN: "${EASYREMOTE_AUTH_TOKEN:-}"
       EASYREMOTE_TURN_URL: "${EASYREMOTE_TURN_URL:-}"
       EASYREMOTE_TURN_SECRET: "${EASYREMOTE_TURN_SECRET:-}"
+      # Set to 5349 only after the --cert/--pkey lines of easyremote-coturn are enabled (see README).
+      EASYREMOTE_TURN_TLS_PORT: "${EASYREMOTE_TURN_TLS_PORT:-}"
+      EASYREMOTE_TURN_TLS_HOST: "${EASYREMOTE_TURN_TLS_HOST:-}"
+      POLARIS_UPDATE_PUBKEY_HEX: "${POLARIS_UPDATE_PUBKEY_HEX:-}"
+      POLARIS_TEAM_ID: "${POLARIS_TEAM_ID:-}"
 
   easyremote-coturn:
     image: coturn/coturn:latest

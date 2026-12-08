@@ -117,7 +117,7 @@ function readEcsAdminToken(buildHost, ecsHost) {
  * Runs build + codesign + Apple notarization + DMG packaging inside the macOS build host's active Aqua GUI session
  * via `launchctl bootstrap gui/$UID` so Developer ID keychain access succeeds without SSH errSecInternalComponent.
  */
-function runBuildAndSignOnBuildHostAqua({ buildHost, remoteDir, version, zipName, dmgName }) {
+function runBuildAndSignOnBuildHostAqua({ buildHost, remoteDir, version, zipName, dmgName, edition }) {
   const tag = `${version.replace(/\./g, '-')}-${Date.now()}`
   const label = `com.polaris.ship.${tag}`
   const runnerScript = `/tmp/polaris-ship-${tag}.sh`
@@ -150,7 +150,7 @@ function runBuildAndSignOnBuildHostAqua({ buildHost, remoteDir, version, zipName
     '      node node_modules/electron/install.js',
     '    fi',
     '  fi',
-    '  bash scripts/pack-mac-app.sh',
+    `  POLARIS_EDITION=${shQuote(edition)} bash scripts/pack-mac-app.sh`,
     `  bash scripts/sign-notarize-mac.sh "dist-app/Polaris.app" "scripts/entitlements.mac.plist" "dist-app/${zipName}" "dist-app/${dmgName}"`,
     ')',
     'RC=$?',
@@ -238,6 +238,18 @@ async function main() {
   loadPrivateReleaseEnv()
   const flags = parseFlags(process.argv.slice(2))
   const version = String(flags.version || PKG.version || '').trim()
+  const hasPrivateCommercial = fs.existsSync(path.join(REPO_ROOT, 'private', 'commercial', 'index.mjs'))
+  const rawEdition = String(flags.edition || process.env.POLARIS_EDITION || '')
+    .trim()
+    .toLowerCase()
+  const releaseEdition =
+    !rawEdition || rawEdition === 'auto' ? (hasPrivateCommercial ? 'commercial' : 'community') : rawEdition
+  if (!['community', 'commercial'].includes(releaseEdition)) {
+    throw new Error(`Invalid release edition: ${releaseEdition} (expected community|commercial)`)
+  }
+  if (releaseEdition === 'commercial' && !hasPrivateCommercial) {
+    throw new Error('Commercial release requested, but private/commercial/index.mjs is missing')
+  }
   const minSupported = String(flags['min-supported'] || '1.0.0').trim()
   const notes = String(flags.notes || `北极星 Polaris v${version} 正式签名版`).trim()
   const keyPath = path.resolve(
@@ -247,22 +259,35 @@ async function main() {
   const ecsHost = String(flags['ecs-host'] || process.env.POLARIS_ECS_HOST || '').trim()
   const endpoint = String(flags.endpoint || process.env.POLARIS_ENDPOINT || '').replace(/\/+$/, '')
   const remoteDir = String(flags['remote-dir'] || '~/easyremote-build').trim()
+  const githubRepo = String(
+    flags['github-repo'] || process.env.POLARIS_UPDATE_GITHUB_REPO || 'ehomekevin/polaris-remote'
+  ).trim()
   const storageFlag = String(flags.storage || process.env.POLARIS_RELEASE_STORAGE || 'auto')
     .trim()
     .toLowerCase()
   const ossCfg = resolveOssConfig(process.env, { preferPublic: true })
-  const useOss = storageFlag === 'oss' || (storageFlag === 'auto' && ossCfg.configured)
+  const useGithub = storageFlag === 'github'
+  const useOss = !useGithub && (storageFlag === 'oss' || (storageFlag === 'auto' && ossCfg.configured))
+  const resolvedStorage = useGithub ? 'github' : useOss ? 'oss' : 'ecs'
   const executeLive = Boolean(flags.yes)
+  // Optional Windows NSIS installer built elsewhere (CI windows-latest or 103):
+  // uploaded next to the DMG and bound into the manifest's signed platforms map.
+  const winInstallerPath = flags['win-installer']
+    ? path.resolve(expandHome(String(flags['win-installer'])))
+    : ''
 
   if (storageFlag === 'oss' && !ossCfg.configured) {
     throw new Error(
       'Missing OSS release config: set POLARIS_OSS_BUCKET, POLARIS_OSS_REGION, POLARIS_OSS_ACCESS_KEY_ID, POLARIS_OSS_ACCESS_KEY_SECRET'
     )
   }
-  if (!buildHost || !endpoint || (!useOss && !ecsHost)) {
+  if (!buildHost || (!useGithub && (!endpoint || (!useOss && !ecsHost)))) {
     throw new Error(
-      'Missing release target config: set POLARIS_BUILD_HOST, POLARIS_ENDPOINT, and either POLARIS_OSS_* or POLARIS_ECS_HOST (via ~/.polaris-release/release.env or CLI flags)'
+      'Missing release target config: set POLARIS_BUILD_HOST, POLARIS_ENDPOINT, and either --storage github, POLARIS_OSS_*, or POLARIS_ECS_HOST'
     )
+  }
+  if (useGithub && (!githubRepo || !githubRepo.includes('/'))) {
+    throw new Error(`Invalid --github-repo: ${githubRepo}`)
   }
   if (!isValidVersion(version) || !isValidVersion(minSupported)) {
     throw new Error(`Invalid version/min-supported: ${version} / ${minSupported}`)
@@ -289,8 +314,38 @@ async function main() {
   const dmgOssKey = `${ossCfg.releasePrefix}${dmgName}`
   const dmgAliasOssKey = `${ossCfg.releasePrefix}${dmgAliasName}`
   const zipOssKey = `${ossCfg.releasePrefix}${zipName}`
-  const downloadUrl = useOss ? buildPublicObjectUrl(ossCfg, dmgOssKey) : `${endpoint}/downloads/${dmgName}`
-  const aliasUrl = useOss ? buildPublicObjectUrl(ossCfg, dmgAliasOssKey) : `${endpoint}/downloads/${dmgAliasName}`
+  const downloadUrl = useGithub
+    ? `https://github.com/${githubRepo}/releases/download/v${version}/${dmgName}`
+    : useOss
+      ? buildPublicObjectUrl(ossCfg, dmgOssKey)
+      : `${endpoint}/downloads/${dmgName}`
+  const aliasUrl = useGithub
+    ? `https://github.com/${githubRepo}/releases/latest/download/${dmgAliasName}`
+    : useOss
+      ? buildPublicObjectUrl(ossCfg, dmgAliasOssKey)
+      : `${endpoint}/downloads/${dmgAliasName}`
+  const winName = winInstallerPath ? path.basename(winInstallerPath) : ''
+  let winSha = ''
+  if (winInstallerPath) {
+    if (!fs.existsSync(winInstallerPath)) throw new Error(`Windows installer missing: ${winInstallerPath}`)
+    if (!/\.exe$/i.test(winName) || !winName.includes(`-${version}-`)) {
+      throw new Error(`Windows installer name must be *-${version}-*.exe, got ${winName}`)
+    }
+    winSha = sha256FileSync(winInstallerPath)
+    const shaSidecar = `${winInstallerPath}.sha256`
+    if (fs.existsSync(shaSidecar)) {
+      const expected = fs.readFileSync(shaSidecar, 'utf8').trim().split(/\s+/)[0].toLowerCase()
+      if (expected !== winSha) throw new Error(`Windows installer SHA-256 mismatch with ${shaSidecar}`)
+    }
+  }
+  const winOssKey = winName ? `${ossCfg.releasePrefix}${winName}` : ''
+  const winDownloadUrl = !winName
+    ? ''
+    : useGithub
+      ? `https://github.com/${githubRepo}/releases/download/v${version}/${winName}`
+      : useOss
+        ? buildPublicObjectUrl(ossCfg, winOssKey)
+        : `${endpoint}/downloads/${winName}`
   const localDistApp = path.join(REPO_ROOT, 'dist-app')
   const localDmgPath = path.join(localDistApp, dmgName)
   const localZipPath = path.join(localDistApp, zipName)
@@ -298,13 +353,16 @@ async function main() {
 
   const summary = {
     mode: executeLive ? 'LIVE_EXECUTE' : 'DRY_RUN',
-    storage: useOss ? 'oss' : 'ecs',
+    edition: releaseEdition,
+    storage: resolvedStorage,
     version,
     minSupported,
     notes,
-    endpoint,
+    endpoint: endpoint || null,
     downloadUrl,
     aliasUrl,
+    ...(winName ? { winInstaller: winInstallerPath, winDownloadUrl, winSha256: winSha } : { winInstaller: null }),
+    ...(useGithub ? { githubRepo } : {}),
     ...(useOss
       ? {
           ossBucket: ossCfg.bucket,
@@ -321,10 +379,14 @@ async function main() {
       `2. Aqua GUI LaunchAgent on ${buildHost}: pack Polaris.app + codesign + Apple notarize + ULMO DMG (${dmgName}) + codesign/notarize/staple DMG`,
       `3. Pull ${dmgName} & ${zipName} to local dist-app/ and verify SHA-256 + spctl`,
       `4. Sign Ed25519 update manifest -> ${manifestOutPath}`,
-      useOss
-        ? `5. Stream-upload ${dmgName}, ${dmgAliasName}, ${zipName} -> Aliyun OSS (${ossCfg.bucket}/${ossCfg.releasePrefix})`
-        : `5. Upload ${dmgName}, ${dmgAliasName}, ${zipName} to ${ecsHost}:/opt/easyremote/downloads/ via ${buildHost}`,
-      `6. POST ${endpoint}/api/v1/admin/update/publish and verify HTTP 200 + Range 206 + Ed25519 signature`,
+      useGithub
+        ? `5. Publish ${dmgName}, ${dmgAliasName}, ${zipName}, manifest-${version}.json -> GitHub Release v${version} (${githubRepo})`
+        : useOss
+          ? `5. Stream-upload ${dmgName}, ${dmgAliasName}, ${zipName} -> Aliyun OSS (${ossCfg.bucket}/${ossCfg.releasePrefix})`
+          : `5. Upload ${dmgName}, ${dmgAliasName}, ${zipName} to ${ecsHost}:/opt/easyremote/downloads/ via ${buildHost}`,
+      useGithub && !endpoint
+        ? `6. Verify GitHub Release asset HTTP 200 + Range 206 + manifest signature`
+        : `6. POST ${endpoint}/api/v1/admin/update/publish and verify HTTP 200 + Range 206 + Ed25519 signature`,
     ],
   }
 
@@ -360,8 +422,15 @@ async function main() {
     `${buildHost}:${absRemoteDir}/`,
   ])
 
-  console.log(`[ship-release] 2/6 Building & notarizing on ${buildHost}...`)
-  runBuildAndSignOnBuildHostAqua({ buildHost, remoteDir: absRemoteDir, version, zipName, dmgName })
+  console.log(`[ship-release] 2/6 Building & notarizing (${releaseEdition}) on ${buildHost}...`)
+  runBuildAndSignOnBuildHostAqua({
+    buildHost,
+    remoteDir: absRemoteDir,
+    version,
+    zipName,
+    dmgName,
+    edition: releaseEdition,
+  })
 
   console.log('[ship-release] 3/6 Pulling notarized DMG/ZIP and verifying locally...')
   fs.mkdirSync(localDistApp, { recursive: true })
@@ -398,9 +467,51 @@ async function main() {
     keyPath,
     '--out',
     manifestOutPath,
+    ...(winName ? ['--win-installer', winInstallerPath, '--win-download-url', winDownloadUrl] : []),
   ])
 
-  if (useOss) {
+  if (useGithub) {
+    console.log(`[ship-release] 5/6 Uploading release artifacts to GitHub Releases (${githubRepo} v${version})...`)
+    const localAliasPath = path.join(localDistApp, dmgAliasName)
+    fs.copyFileSync(localDmgPath, localAliasPath)
+    const releaseTag = `v${version}`
+    const relNotes = `${notes}\n\n- 文件名：\`${dmgName}\`（以及固定最新链接 \`${dmgAliasName}\`）\n- SHA-256：\`${localSha}\``
+    const existsCheck = spawnSync('gh', ['release', 'view', releaseTag, '-R', githubRepo], { encoding: 'utf8' })
+    if (existsCheck.status === 0) {
+      runOrThrow('gh', [
+        'release',
+        'upload',
+        releaseTag,
+        '-R',
+        githubRepo,
+        '--clobber',
+        localDmgPath,
+        localAliasPath,
+        localZipPath,
+        ...(winName ? [winInstallerPath] : []),
+        manifestOutPath,
+      ])
+      runOrThrow('gh', ['release', 'edit', releaseTag, '-R', githubRepo, '--latest', '--notes', relNotes])
+    } else {
+      runOrThrow('gh', [
+        'release',
+        'create',
+        releaseTag,
+        '-R',
+        githubRepo,
+        '--title',
+        `北极星 Polaris v${version}`,
+        '--notes',
+        relNotes,
+        '--latest',
+        localDmgPath,
+        localAliasPath,
+        localZipPath,
+        ...(winName ? [winInstallerPath] : []),
+        manifestOutPath,
+      ])
+    }
+  } else if (useOss) {
     console.log(`[ship-release] 5/6 Streaming artifacts directly to Aliyun OSS (${ossCfg.bucket}/${ossCfg.releasePrefix})...`)
     const artifactAcl = ossCfg.objectAcl || ''
     await putObjectFile(ossCfg, {
@@ -427,8 +538,27 @@ async function main() {
       cacheControl: 'no-cache',
       acl: artifactAcl,
     })
+    if (winName) {
+      await putObjectFile(ossCfg, {
+        key: winOssKey,
+        filePath: winInstallerPath,
+        contentType: 'application/vnd.microsoft.portable-executable',
+        contentDisposition: `attachment; filename="${winName}"`,
+        cacheControl: 'no-cache',
+        acl: artifactAcl,
+      })
+    }
   } else {
     console.log(`[ship-release] 5/6 Uploading artifacts to ECS ${ecsHost}...`)
+    if (winName) {
+      runOrThrow('scp', [winInstallerPath, `${buildHost}:${absRemoteDir}/dist-app/${winName}`])
+      runOrThrow('ssh', [
+        '-o',
+        'BatchMode=yes',
+        buildHost,
+        `scp ${shQuote(`${absRemoteDir}/dist-app/${winName}`)} ${shQuote(`${ecsHost}:/opt/easyremote/downloads/${winName}`)} && ssh ${shQuote(ecsHost)} ${shQuote(`chmod 644 /opt/easyremote/downloads/${winName}`)}`,
+      ])
+    }
     runOrThrow('ssh', [
       '-o',
       'BatchMode=yes',
@@ -438,26 +568,50 @@ async function main() {
   }
 
   console.log(`[ship-release] 6/6 Publishing signed manifest & running live verification...`)
-  const adminToken =
-    String(flags.token || process.env.POLARIS_ADMIN_TOKEN || process.env.EASYREMOTE_AUTH_TOKEN || '').trim() ||
-    (ecsHost ? readEcsAdminToken(buildHost, ecsHost) : '')
-  if (!adminToken) {
-    throw new Error('Could not resolve EASYREMOTE_AUTH_TOKEN from env or ECS .env')
-  }
+  let healthJson = null
+  if (endpoint) {
+    const adminToken =
+      String(flags.token || process.env.POLARIS_ADMIN_TOKEN || process.env.EASYREMOTE_AUTH_TOKEN || '').trim() ||
+      (ecsHost ? readEcsAdminToken(buildHost, ecsHost) : '')
+    if (!adminToken) {
+      throw new Error('Could not resolve EASYREMOTE_AUTH_TOKEN from env or ECS .env')
+    }
 
-  runOrThrow(
-    'node',
-    [
-      path.join(REPO_ROOT, 'scripts', 'release-update.mjs'),
-      'publish',
-      '--manifest',
-      manifestOutPath,
-      '--endpoint',
-      endpoint,
-      '--yes',
-    ],
-    { env: { EASYREMOTE_AUTH_TOKEN: adminToken } }
-  )
+    runOrThrow(
+      'node',
+      [
+        path.join(REPO_ROOT, 'scripts', 'release-update.mjs'),
+        'publish',
+        '--manifest',
+        manifestOutPath,
+        '--endpoint',
+        endpoint,
+        '--yes',
+      ],
+      { env: { EASYREMOTE_AUTH_TOKEN: adminToken } }
+    )
+
+    const healthRes = await fetch(`${endpoint}/health`)
+    if (!healthRes.ok) {
+      throw new Error(`Live server /health check failed: ${healthRes.status}`)
+    }
+    healthJson = await healthRes.json()
+    if (releaseEdition === 'commercial' && !(healthJson?.edition === 'commercial' && healthJson?.authEnabled === true)) {
+      throw new Error(
+        `Live server edition mismatch: expected commercial with authEnabled=true, got edition=${healthJson?.edition} authEnabled=${healthJson?.authEnabled}`
+      )
+    }
+
+    const manifestRes = await fetch(`${endpoint}/api/v1/update/manifest`)
+    const manifestJson = await manifestRes.json()
+    const finalVer = verifyUpdateManifest(manifestJson.manifest, { publicKeyHex: embeddedPub })
+    if (!finalVer.ok || finalVer.payload.dmgSha256 !== localSha) {
+      throw new Error('Final live manifest verification failed')
+    }
+    if (winName && finalVer.platforms?.['win32-x64']?.sha256 !== winSha) {
+      throw new Error('Final live manifest is missing the signed Windows installer entry')
+    }
+  }
 
   const headRes = await fetch(downloadUrl, { method: 'HEAD' })
   if (!headRes.ok) throw new Error(`Live DMG HEAD failed: ${headRes.status}`)
@@ -465,22 +619,26 @@ async function main() {
   if (rangeRes.status !== 206) {
     throw new Error(`Expected Range 206 on DMG download, got ${rangeRes.status}`)
   }
-  const manifestRes = await fetch(`${endpoint}/api/v1/update/manifest`)
-  const manifestJson = await manifestRes.json()
-  const finalVer = verifyUpdateManifest(manifestJson.manifest, { publicKeyHex: embeddedPub })
-  if (!finalVer.ok || finalVer.payload.dmgSha256 !== localSha) {
-    throw new Error('Final live manifest verification failed')
+
+  if (winName) {
+    const winRange = await fetch(winDownloadUrl, { headers: { Range: 'bytes=0-63' } })
+    if (winRange.status !== 206) {
+      throw new Error(`Expected Range 206 on Windows installer download, got ${winRange.status}`)
+    }
   }
 
   console.log(
     JSON.stringify(
       {
         ok: true,
-        storage: useOss ? 'oss' : 'ecs',
+        edition: releaseEdition,
+        serverEdition: healthJson?.edition || null,
+        storage: resolvedStorage,
         released: version,
         dmgUrl: downloadUrl,
         aliasUrl,
         dmgSha256: localSha,
+        ...(winName ? { winUrl: winDownloadUrl, winSha256: winSha } : {}),
         rangeStatus: rangeRes.status,
       },
       null,

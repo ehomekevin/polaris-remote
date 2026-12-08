@@ -23,7 +23,7 @@
     <img src="https://img.shields.io/github/actions/workflow/status/ehomekevin/polaris-remote/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=9CC2FF&label=CI&labelColor=13151A" alt="CI Status" />
   </a>
   <a href="https://github.com/ehomekevin/polaris-remote/releases">
-    <img src="https://img.shields.io/badge/release-v1.0.3-5E97FF?style=flat-square&logo=apple&logoColor=F4F5F7&labelColor=13151A" alt="Version v1.0.3" />
+    <img src="https://img.shields.io/badge/release-v1.0.9-5E97FF?style=flat-square&logo=apple&logoColor=F4F5F7&labelColor=13151A" alt="Version v1.0.9" />
   </a>
   <img src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Web-1C1F26?style=flat-square&labelColor=13151A" alt="Platform macOS Web" />
   <a href="./LICENSE">
@@ -35,6 +35,8 @@
 </p>
 
 <p>
+  <a href="https://polaris-remote.pages.dev"><strong>Official Website</strong></a> &nbsp;·&nbsp;
+  <a href="https://github.com/ehomekevin/polaris-remote/releases/latest/download/Polaris-macOS-arm64.dmg"><strong>Download macOS (.dmg)</strong></a> &nbsp;·&nbsp;
   <a href="#key-capabilities">Capabilities</a> &nbsp;·&nbsp;
   <a href="#why-polaris">Comparison</a> &nbsp;·&nbsp;
   <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
@@ -59,6 +61,8 @@
 ## Key Capabilities
 
 **Polaris Remote** (**北极星 Polaris**) unifies native macOS hardware video capture, low-latency browser decoding, proxy-safe dual-stack P2P, and remote developer tooling inside a fully self-hostable codebase with zero vendor lock-in.
+
+> **Open-Source Community Edition**: This MIT repository contains the complete self-hostable core engine for self-hosting and custom builds, using device codes, signaling tokens, and LAN/dual-stack P2P (without the hosted commercial account system).
 
 <table>
   <tr>
@@ -91,7 +95,7 @@
     <td width="50%" valign="top">
       <h4>Zero-Trust Security & Atomic Updates</h4>
       <ul>
-        <li><strong>Encrypted Local Vault</strong>: <code>X-Account-Token</code> HMAC session binding; tokens, unlock passwords, and TURN secrets remain sealed in local <code>secrets.enc</code>.</li>
+        <li><strong>Encrypted Local Vault</strong>: Device-code / signaling-token access control; tokens, unlock passwords, and TURN secrets remain sealed in local <code>secrets.enc</code>.</li>
         <li><strong>Privacy & Focus Controls</strong>: Remote privacy curtain, auto-lock on disconnect, OS-level always-on-top PiP window, and guided permission checks.</li>
         <li><strong>Ed25519 + Apple Notarization</strong>: Anti-downgrade signed manifests, HTTP <code>Range</code> resume, and <code>codesign</code> Team ID enforcement.</li>
       </ul>

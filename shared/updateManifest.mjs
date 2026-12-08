@@ -5,6 +5,7 @@ const mod = require('./updateManifest.cjs')
 
 export const {
   UPDATE_SIGNATURE_TAG,
+  PLATFORMS_SIGNATURE_TAG,
   PRODUCTION_UPDATE_ED25519_PUBKEY_HEX,
   POLARIS_BUNDLE_ID,
   POLARIS_TEAM_ID,
@@ -18,4 +19,8 @@ export const {
   validateUpdatePayload,
   signUpdateManifest,
   verifyUpdateManifest,
+  validatePlatforms,
+  canonicalPlatformsString,
+  selectPlatformAsset,
+  canonicalVerifiedManifest,
 } = mod

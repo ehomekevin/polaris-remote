@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import {
   Activity,
+  ChevronLeft,
   Clipboard,
   Copy,
   ExternalLink,
@@ -11,6 +12,7 @@ import {
   Globe,
   Home,
   Keyboard,
+  LayoutGrid,
   Lock,
   Maximize2,
   Minimize2,
@@ -45,6 +47,7 @@ import { PRIVACY_SCREENSAVER_PRESETS } from '../../data/mockData'
 import { useApp } from '../../context/AppContext'
 import { PrecisionSlider } from '../common/SlidingControls'
 import { compressImageToDataUrl } from '../../utils/wallpaperCompress'
+import { computeMobileControllerDisplaySpec } from '../../../shared/mobileResolution.mjs'
 
 interface FloatingControlBarProps {
   device: Device
@@ -62,7 +65,7 @@ interface FloatingControlBarProps {
   hasTopTabBar?: boolean
 }
 
-type PopoverKey = null | 'network' | 'screen' | 'display' | 'peripheral' | 'security' | 'audio'
+type PopoverKey = null | 'network' | 'display' | 'peripheral' | 'tools' | 'security' | 'audio'
 
 export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
   device,
@@ -104,9 +107,29 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
     sendControlInput,
   } = useApp()
   const [openPopover, setOpenPopover] = useState<PopoverKey>(null)
+  const [displayTab, setDisplayTab] = useState<'quality' | 'screen'>('quality')
   const [conflictModal, setConflictModal] = useState<null | 'enableTrueColor' | 'enableHdr'>(null)
   const [confirmDisconnect, setConfirmDisconnect] = useState(false)
   const [syncHostDisplay, setSyncHostDisplay] = useState<boolean>(true)
+  // Y1 (networking.md D7): what the session can actually claim about who is on the other end and the channel.
+  const identity = (() => {
+    const level = session.identityLevel || 'unverified'
+    const bound = level !== 'unverified'
+    const viaRelay = session.transportPath === 'relay-tcp' || Boolean(session.nativeDirectMedia)
+    const encrypted = viaRelay ? bound && session.tunnelEncrypted !== false : true
+    return {
+      level,
+      label: level === 'verified' ? '已验证身份' : level === 'session' ? '本次会话已绑定' : '未验证身份（对方版本较旧）',
+      encrypted,
+      channel: viaRelay
+        ? encrypted
+          ? 'AES-256-GCM 端到端（经中转）'
+          : '中转未加密'
+        : bound
+          ? 'DTLS 端到端，已绑定设备密钥'
+          : 'DTLS 加密，未验证对端身份',
+    }
+  })()
   const [liveLatency, setLiveLatency] = useState(device.latencyMs || 11)
   const [peakLatency, setPeakLatency] = useState(device.latencyMs || 11)
   const [elapsedSec, setElapsedSec] = useState(0)
@@ -259,6 +282,55 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
     window.addEventListener('mouseup', onUp)
   }
 
+  const startFloatingBallTouch = (e: React.TouchEvent<HTMLButtonElement>) => {
+    if (e.touches.length !== 1) return
+    const rect = e.currentTarget.getBoundingClientRect()
+    const startX = e.touches[0].clientX
+    const startY = e.touches[0].clientY
+    const origX = ballPos?.x ?? rect.left
+    const origY = ballPos?.y ?? rect.top
+    let moved = false
+    let latestX = origX
+    let latestY = origY
+
+    const onMove = (ev: TouchEvent) => {
+      if (ev.touches.length !== 1) return
+      const dx = ev.touches[0].clientX - startX
+      const dy = ev.touches[0].clientY - startY
+      if (Math.abs(dx) > 6 || Math.abs(dy) > 6) moved = true
+      if (!moved) return
+      ev.preventDefault()
+      latestX = Math.max(0, Math.min(window.innerWidth - rect.width, origX + dx))
+      latestY = Math.max(8, Math.min(window.innerHeight - rect.height - 8, origY + dy))
+      setBallDockSide(null)
+      setBallPos({ x: latestX, y: latestY })
+    }
+
+    const onEnd = () => {
+      window.removeEventListener('touchmove', onMove)
+      window.removeEventListener('touchend', onEnd)
+      window.removeEventListener('touchcancel', onEnd)
+      if (!moved) {
+        updateSession({ toolbarExpanded: true })
+        return
+      }
+      if (latestY < 64) {
+        setBallDockSide('top')
+        setBallPos({ x: latestX, y: 4 })
+      } else if (latestX + rect.width / 2 < window.innerWidth / 2) {
+        setBallDockSide('left')
+        setBallPos({ x: 0, y: latestY })
+      } else {
+        setBallDockSide('right')
+        setBallPos({ x: Math.max(0, window.innerWidth - rect.width), y: latestY })
+      }
+    }
+
+    window.addEventListener('touchmove', onMove, { passive: false })
+    window.addEventListener('touchend', onEnd)
+    window.addEventListener('touchcancel', onEnd)
+  }
+
   const deviceSecretKey = device.clientId || device.id
   useEffect(() => {
     let cancelled = false
@@ -279,8 +351,19 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
 
   const hotkeyPassthrough = settings.systemShortcutPriority === 'remote'
   useEffect(() => {
-    window.easyRemoteNative?.setSystemHotkeyCapture?.(hotkeyPassthrough).catch(() => {})
+    const syncHotkeyCapture = () => {
+      const focused = typeof document === 'undefined' ? true : document.hasFocus()
+      window.easyRemoteNative?.setSystemHotkeyCapture?.(hotkeyPassthrough && focused).catch(() => {})
+    }
+    const handleBlur = () => {
+      window.easyRemoteNative?.setSystemHotkeyCapture?.(false).catch(() => {})
+    }
+    syncHotkeyCapture()
+    window.addEventListener('focus', syncHotkeyCapture)
+    window.addEventListener('blur', handleBlur)
     return () => {
+      window.removeEventListener('focus', syncHotkeyCapture)
+      window.removeEventListener('blur', handleBlur)
       window.easyRemoteNative?.setSystemHotkeyCapture?.(false).catch(() => {})
     }
   }, [hotkeyPassthrough])
@@ -429,6 +512,7 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
       >
         <button
           onMouseDown={startFloatingBallDrag}
+          onTouchStart={startFloatingBallTouch}
           title="拖动可贴边半隐停靠，点击展开工具条（Ctrl+Opt+G 显隐）"
           className="er-pop-in group flex transform-gpu cursor-grab items-center gap-2 rounded-full border border-white/[0.12] bg-[#0C0D10]/95 px-3.5 py-2 text-[#F4F5F7] shadow-[0_18px_40px_rgba(0,0,0,0.65)] transition hover:border-[#5E97FF]/50 hover:bg-[#13151A] active:cursor-grabbing"
         >
@@ -454,21 +538,22 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
       style={{
         transform: `translate(calc(-50% + ${toolbarOffset.x}px), ${toolbarOffset.y}px)`,
       }}
-      className={`er-no-drag pointer-events-auto fixed left-1/2 z-50 w-max max-w-[calc(100vw-24px)] cursor-default select-none ${
+      className={`er-no-drag pointer-events-auto fixed left-1/2 z-50 w-max max-w-[calc(100vw-20px)] cursor-default select-none ${
         hasTopTabBar ? 'top-12' : 'top-3'
       }`}
     >
-      {/* Main Dark Glass Toolbar */}
+      {/* Main Streamlined Dark Glass Toolbar (3 Zones, Low Clutter) */}
       <div
+        data-toolbar-layout="compact"
         onMouseDown={(e) => {
           e.stopPropagation()
           if (!(e.target as HTMLElement).closest('input, select, textarea, button, [role="slider"]')) {
             e.preventDefault()
           }
         }}
-        className="flex transform-gpu flex-nowrap items-center gap-1 whitespace-nowrap rounded-full border border-white/[0.12] bg-[#0C0D10]/94 px-3 py-1.5 text-[#F4F5F7] shadow-[0_18px_40px_rgba(0,0,0,0.65)]"
+        className="flex transform-gpu flex-nowrap items-center gap-1 overflow-x-auto whitespace-nowrap rounded-full border border-white/[0.14] bg-[#0B0F19]/88 px-2 py-1.5 text-[#F4F5F7] shadow-[0_18px_44px_rgba(0,0,0,0.68),inset_0_1px_0_rgba(255,255,255,0.12)] backdrop-blur-2xl [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
-        {/* Drag Handle (double click to reset center) */}
+        {/* Zone 1: Drag Handle, Home & Live Telemetry */}
         <div
           onMouseDown={startToolbarDrag}
           onDoubleClick={() => setToolbarOffset({ x: 0, y: 0 })}
@@ -484,50 +569,85 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
             <span className="h-1 w-1 rounded-full bg-current" />
           </span>
         </div>
-        {/* Back to Main Window */}
+
         <button
           onClick={minimizeSession}
           title="返回主界面"
-          className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-[12px] text-white/85 transition hover:bg-white/10 hover:text-white"
+          className="shrink-0 rounded-full p-1.5 text-white/80 transition hover:bg-white/10 hover:text-white"
         >
-          <Home className="h-3.5 w-3.5 shrink-0" />
-          <span className="hidden sm:inline">主页</span>
+          <Home className="h-3.5 w-3.5" />
         </button>
 
-        <div className="mx-0.5 h-5 w-px shrink-0 bg-white/15" />
-
-        {/* Network Signal Pill */}
         <button
           onClick={() => togglePopover('network')}
-          className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-[12px] transition ${
-            openPopover === 'network' ? 'bg-[#454752]' : 'hover:bg-white/10'
+          title="查看实时网络质量与传输路径"
+          className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-[12px] transition ${
+            openPopover === 'network' ? 'bg-white/18 text-white' : 'hover:bg-white/10'
           }`}
         >
           <span className="h-2 w-2 shrink-0 rounded-full bg-[#34D399] shadow-[0_0_6px_#34D399]" />
-          <span className="max-w-[110px] truncate font-medium">{session.deviceName}</span>
+          {identity.level === 'verified' ? (
+            <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#34D399]" aria-label={identity.label} />
+          ) : identity.level === 'session' ? (
+            <Shield className="h-3.5 w-3.5 shrink-0 text-[#93C5FD]" aria-label={identity.label} />
+          ) : (
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-[#FBBF24]" aria-label={identity.label} />
+          )}
+          <span className="hidden max-w-[96px] truncate font-medium sm:inline">{session.deviceName}</span>
           <span className="font-metric shrink-0 text-[11px] font-semibold text-[#34D399]">
             {liveLatency}ms · {liveStats ? liveStats.fps : session.fps}fps
           </span>
         </button>
 
-        {/* Screen Switch & Quick Cycle */}
-        <div className="flex shrink-0 items-center">
+        {isRecording && onToggleRecording && (
           <button
-            onClick={() => togglePopover('screen')}
-            className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-[12px] transition ${
-              openPopover === 'screen' ? 'bg-[#60A5FA] text-[#0B0F17] font-semibold' : 'text-white/85 hover:bg-white/10'
+            onClick={() => {
+              setOpenPopover(null)
+              onToggleRecording()
+            }}
+            title="点击停止并保存录屏"
+            className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-[#EF4444] px-2.5 py-1 text-[11px] font-semibold text-white transition hover:brightness-110"
+          >
+            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" />
+            <span className="font-metric">REC {formatDuration(recordingSec)}</span>
+          </button>
+        )}
+
+        {annotateMode && onToggleAnnotate && (
+          <button
+            onClick={() => {
+              clearAnnotations()
+              onToggleAnnotate()
+            }}
+            title="退出并清空屏幕批注"
+            className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-[#F87171]/90 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:brightness-110"
+          >
+            <PenTool className="h-3 w-3" />
+            <span>退出批注</span>
+          </button>
+        )}
+
+        <div className="mx-0.5 h-4 w-px shrink-0 bg-white/12" />
+
+        {/* Zone 2: 4 Core Categorized Controls */}
+        <div className="flex shrink-0 items-center gap-0.5">
+          <button
+            onClick={() => togglePopover('display')}
+            title="画质、帧率、分辨率与显示器切换"
+            className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1.5 text-[12px] transition ${
+              openPopover === 'display' ? 'bg-[#60A5FA] font-semibold text-[#0B0F17]' : 'text-white/85 hover:bg-white/10'
             }`}
           >
-            <Monitor className="h-3.5 w-3.5 shrink-0" />
-            <span>屏幕</span>
+            <Sliders className="h-3.5 w-3.5 shrink-0" />
+            <span>画面</span>
           </button>
           {device.monitors.length > 1 && (
             <button
               onClick={cycleMonitorDisplay}
               title={`一键循环切换显示器（${settings.cycleDisplayShortcut || 'Ctrl + Option + ArrowRight'}）`}
-              className="ml-0.5 flex shrink-0 items-center gap-1 rounded-lg bg-white/10 px-1.5 py-1 text-[10px] font-medium text-[#93C5FD] transition hover:bg-[#60A5FA]/30 hover:text-white"
+              className="flex shrink-0 items-center gap-0.5 rounded-full bg-white/10 px-1.5 py-1 text-[10px] font-medium text-[#93C5FD] transition hover:bg-[#60A5FA]/30 hover:text-white"
             >
-              <RefreshCw className="h-3 w-3" />
+              <RefreshCw className="h-2.5 w-2.5" />
               <span className="font-metric">
                 {Math.max(0, device.monitors.findIndex((m) => m.id === session.activeMonitorId)) + 1}/{device.monitors.length}
               </span>
@@ -535,206 +655,53 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
           )}
         </div>
 
-        {/* One-Click System Hotkey Passthrough Toggle */}
-        <button
-          onClick={toggleHotkeyPriority}
-          title={
-            hotkeyPassthrough
-              ? '当前：系统热键透传开启（Cmd+Tab / Space 发送给远端，点击切回本机优先）'
-              : '当前：本机系统热键优先（点击开启一键透传 Cmd+Tab / Space 至被控端）'
-          }
-          className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl px-2 py-1.5 text-[11px] font-medium transition ${
-            hotkeyPassthrough
-              ? 'bg-[#10B981]/20 text-[#34D399] ring-1 ring-[#10B981]/40 hover:bg-[#10B981]/30'
-              : 'text-white/75 hover:bg-white/10 hover:text-white'
-          }`}
-        >
-          <Keyboard className="h-3.5 w-3.5 shrink-0" />
-          <span>{hotkeyPassthrough ? '热键透传' : '本机热键'}</span>
-        </button>
-
-        {/* Quality & Display */}
-        <button
-          onClick={() => togglePopover('display')}
-          className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-[12px] transition ${
-            openPopover === 'display' ? 'bg-[#60A5FA] text-[#0B0F17] font-semibold' : 'text-white/85 hover:bg-white/10'
-          }`}
-        >
-          <Sliders className="h-3.5 w-3.5 shrink-0" />
-          <span>画质</span>
-        </button>
-
-        {/* Peripherals */}
         <button
           onClick={() => togglePopover('peripheral')}
-          className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-[12px] transition ${
-            openPopover === 'peripheral' ? 'bg-[#60A5FA] text-[#0B0F17] font-semibold' : 'text-white/85 hover:bg-white/10'
+          title="鼠标、热键透传、移动触控与手柄"
+          className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1.5 text-[12px] transition ${
+            openPopover === 'peripheral' ? 'bg-[#60A5FA] font-semibold text-[#0B0F17]' : 'text-white/85 hover:bg-white/10'
           }`}
         >
           <MousePointer className="h-3.5 w-3.5 shrink-0" />
-          <span>外设</span>
-        </button>
-
-        {/* Security Status */}
-        <button
-          onClick={() => togglePopover('security')}
-          className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-[12px] transition ${
-            openPopover === 'security' ? 'bg-[#60A5FA] text-[#0B0F17] font-semibold' : 'text-white/85 hover:bg-white/10'
-          }`}
-        >
-          {securityProtected ? (
-            <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#10B981]" />
-          ) : (
-            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-[#F59E0B]" />
+          <span>操控</span>
+          {(hotkeyPassthrough || session.gameMouseMode) && openPopover !== 'peripheral' && (
+            <span className="h-1.5 w-1.5 rounded-full bg-[#34D399]" />
           )}
-          <span>安全</span>
         </button>
 
-        {/* Audio */}
         <button
           onClick={() => togglePopover('audio')}
-          className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-[12px] transition ${
-            openPopover === 'audio' ? 'bg-[#60A5FA] text-[#0B0F17] font-semibold' : 'text-white/85 hover:bg-white/10'
+          title="音频与麦克风控制"
+          className={`shrink-0 rounded-full p-1.5 transition ${
+            openPopover === 'audio' ? 'bg-[#60A5FA] text-[#0B0F17]' : 'text-white/85 hover:bg-white/10'
           }`}
         >
           {session.playRemoteAudio ? (
-            <Volume2 className="h-3.5 w-3.5 shrink-0" />
+            <Volume2 className="h-3.5 w-3.5" />
           ) : (
-            <VolumeX className="h-3.5 w-3.5 shrink-0 text-white/50" />
+            <VolumeX className="h-3.5 w-3.5 text-white/50" />
           )}
-          <span>声音</span>
         </button>
 
-        {/* File Transfer */}
         <button
-          onClick={() => {
-            setOpenPopover(null)
-            openFileTransfer(device.id)
-          }}
-          className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-[12px] text-white/85 transition hover:bg-white/10"
-        >
-          <FolderSync className="h-3.5 w-3.5 shrink-0" />
-          <span>文件</span>
-        </button>
-
-        {/* Remote Terminal */}
-        <button
-          onClick={() => {
-            setOpenPopover(null)
-            openTerminal(device.id)
-          }}
-          title="打开远程多标签终端 (PTY / tmux)"
-          className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-[12px] text-white/85 transition hover:bg-white/10"
-        >
-          <Terminal className="h-3.5 w-3.5 shrink-0 text-[#34D399]" />
-          <span>终端</span>
-        </button>
-
-        {/* Remote Chrome */}
-        <button
-          onClick={() => {
-            setOpenPopover(null)
-            openChrome(device.id)
-          }}
-          title="打开远程 Chrome 浏览器（不抢占远端键鼠）"
-          className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-[12px] text-white/85 transition hover:bg-white/10"
-        >
-          <Globe className="h-3.5 w-3.5 shrink-0 text-[#60A5FA]" />
-          <span>Chrome</span>
-        </button>
-
-        {/* DrawOverlay Annotation Pen */}
-        {onToggleAnnotate && (
-          <button
-            onClick={() => {
-              if (annotateMode) clearAnnotations()
-              onToggleAnnotate()
-            }}
-            title={annotateMode ? '退出并清空屏幕批注' : '开启屏幕批注画笔'}
-            className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl px-2 py-1.5 text-[12px] transition ${
-              annotateMode ? 'bg-[#F87171] text-white' : 'text-white/85 hover:bg-white/10'
-            }`}
-          >
-            <PenTool className="h-3.5 w-3.5 shrink-0" />
-            <span>批注</span>
-          </button>
-        )}
-
-        {/* Session Recording */}
-        {onToggleRecording && (
-          <button
-            onClick={() => {
-              setOpenPopover(null)
-              onToggleRecording()
-            }}
-            title={isRecording ? '点击停止并保存录屏' : '一键录制当前远控画面为 .webm'}
-            className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2 py-1.5 text-[12px] transition ${
-              isRecording
-                ? 'bg-[#F87171] font-semibold text-white'
-                : 'text-white/85 hover:bg-white/10'
-            }`}
-          >
-            {isRecording ? (
-              <>
-                <span className="h-2 w-2 animate-pulse rounded-full bg-white" />
-                <span className="font-metric">REC {formatDuration(recordingSec)}</span>
-              </>
-            ) : (
-              <>
-                <Video className="h-3.5 w-3.5 shrink-0 text-[#F472B6]" />
-                <span>录屏</span>
-              </>
-            )}
-          </button>
-        )}
-
-        {/* Pop-out Standalone Desktop Window */}
-        {!standaloneMode && onPopOutDesktop && (
-          <button
-            onClick={() => {
-              setOpenPopover(null)
-              onPopOutDesktop()
-            }}
-            title="在独立窗口打开此远程桌面（可同时管理多个设备）"
-            className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl px-2 py-1.5 text-[12px] text-white/85 transition hover:bg-white/10"
-          >
-            <ExternalLink className="h-3.5 w-3.5 shrink-0 text-[#34D399]" />
-            <span>新窗</span>
-          </button>
-        )}
-
-        <div className="mx-0.5 h-5 w-px shrink-0 bg-white/15" />
-
-        {/* Collapse to Floating Ball */}
-        <button
-          onClick={() => {
-            setOpenPopover(null)
-            updateSession({ toolbarExpanded: false })
-          }}
-          title="收起为悬浮球"
-          className="shrink-0 rounded-xl p-1.5 text-white/75 transition hover:bg-white/10 hover:text-white"
-        >
-          <Radio className="h-3.5 w-3.5" />
-        </button>
-
-        {/* Quick Fill / Adaptive Toggle */}
-        <button
-          onClick={() => {
-            const nextMode: WindowMode = session.windowMode === 'fill' ? 'adaptive' : 'fill'
-            updateSession({ windowMode: nextMode })
-            pushToast('info', nextMode === 'fill' ? '已切换为铺满画面（无黑边）' : '已切换为等比居中显示')
-          }}
-          title={session.windowMode === 'fill' ? '当前：铺满画面（点击切为等比居中）' : '点击一键铺满窗口画面'}
-          className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl px-2 py-1.5 text-[11px] font-medium transition ${
-            session.windowMode === 'fill'
-              ? 'bg-[#60A5FA]/85 text-[#0B0F17] font-semibold hover:bg-[#60A5FA]'
-              : 'text-white/80 hover:bg-white/10 hover:text-white'
+          onClick={() => togglePopover('tools')}
+          title="文件、终端、Chrome、批注、录屏与隐私安全"
+          className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1.5 text-[12px] transition ${
+            openPopover === 'tools' || openPopover === 'security'
+              ? 'bg-[#60A5FA] font-semibold text-[#0B0F17]'
+              : 'text-white/85 hover:bg-white/10'
           }`}
         >
-          <span>{session.windowMode === 'fill' ? '铺满' : '等比'}</span>
+          <LayoutGrid className="h-3.5 w-3.5 shrink-0" />
+          <span>工具</span>
+          {securityProtected && openPopover !== 'tools' && openPopover !== 'security' && (
+            <span className="h-1.5 w-1.5 rounded-full bg-[#34D399]" />
+          )}
         </button>
 
-        {/* Fullscreen toggle */}
+        <div className="mx-0.5 h-4 w-px shrink-0 bg-white/12" />
+
+        {/* Zone 3: Fullscreen, Collapse & Disconnect */}
         <button
           onClick={() =>
             updateSession({
@@ -743,28 +710,38 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
             })
           }
           title={session.fullscreen ? '退出全屏' : '系统全屏'}
-          className="shrink-0 rounded-xl p-1.5 text-white/75 transition hover:bg-white/10 hover:text-white"
+          className="shrink-0 rounded-full p-1.5 text-white/80 transition hover:bg-white/10 hover:text-white"
         >
           {session.fullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
         </button>
 
-        {/* Disconnect */}
+        <button
+          onClick={() => {
+            setOpenPopover(null)
+            updateSession({ toolbarExpanded: false })
+          }}
+          title="收起为悬浮球"
+          className="shrink-0 rounded-full p-1.5 text-white/75 transition hover:bg-white/10 hover:text-white"
+        >
+          <Radio className="h-3.5 w-3.5" />
+        </button>
+
         <button
           onClick={() => {
             setOpenPopover(null)
             setConfirmDisconnect(true)
           }}
           title="退出远程连接"
-          className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl bg-[#EF4444] px-2.5 py-1.5 text-[12px] font-semibold text-white transition hover:brightness-105"
+          className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-[#EF4444] px-2.5 py-1.5 text-[12px] font-semibold text-white transition hover:brightness-105"
         >
           <PhoneOff className="h-3.5 w-3.5 shrink-0" />
-          <span>断开</span>
+          <span className="hidden sm:inline">断开</span>
         </button>
       </div>
 
       {/* Popover Panels */}
       {openPopover === 'network' && (
-        <div className="er-pop-in mt-2 w-80 rounded-2xl border border-white/[0.12] bg-[#111827]/90 p-4 text-[12px] text-[#F8FAFC] shadow-[0_24px_60px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.10)] backdrop-blur-xl">
+        <div className="er-pop-in mx-auto mt-2 w-80 max-w-[calc(100vw-24px)] rounded-2xl border border-white/[0.12] bg-[#111827]/90 p-4 text-[12px] text-[#F8FAFC] shadow-[0_24px_60px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.10)] backdrop-blur-xl">
           <div className="mb-3 flex items-center justify-between border-b border-white/10 pb-2">
             <span className="flex items-center gap-1.5 font-semibold">
               <Activity className="h-4 w-4 text-[#34D399]" /> 实时连接信息
@@ -773,8 +750,18 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
           </div>
           <div className="space-y-1.5 text-white/80">
             <div className="flex justify-between">
+              <span className="text-white/55">对端身份</span>
+              <span className={identity.level === 'unverified' ? 'text-[#FBBF24]' : 'text-[#34D399]'}>{identity.label}</span>
+            </div>
+            {identity.level === 'session' && session.e2eVerificationCode && (
+              <div className="flex justify-between">
+                <span className="text-white/55">核验码（与对方屏幕比对）</span>
+                <span className="font-metric tracking-[0.2em]">{session.e2eVerificationCode}</span>
+              </div>
+            )}
+            <div className="flex justify-between">
               <span className="text-white/55">加密通道</span>
-              <span>AES-256-GCM 端到端</span>
+              <span className={identity.encrypted ? '' : 'text-[#FBBF24]'}>{identity.channel}</span>
             </div>
             <div className="flex justify-between">
               <span className="text-white/55">连接方式</span>
@@ -844,67 +831,90 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
         </div>
       )}
 
-      {openPopover === 'screen' && (
-        <div className="er-pop-in mx-auto mt-2 w-72 rounded-2xl border border-white/[0.12] bg-[#111827]/90 p-4 text-[12px] text-[#F8FAFC] shadow-[0_24px_60px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.10)] backdrop-blur-xl">
-          <div className="mb-2.5 font-semibold text-white/90">显示器切换 ({device.monitors.length})</div>
-          <div className="space-y-1.5">
-            {device.monitors.map((m, idx) => (
-              <button
-                key={m.id}
-                onClick={() => {
-                  updateSession({ activeMonitorId: m.id })
-                  switchRemoteDisplay(idx)
-                  pushToast('info', `已切换到「${m.name}」`)
-                }}
-                className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left transition ${
-                  session.activeMonitorId === m.id
-                    ? 'bg-[#60A5FA] text-[#0B0F17] font-semibold'
-                    : 'bg-[#1A2336]/75 text-white/80 hover:bg-[#212C42]'
-                }`}
-              >
-                <div>
-                  <div className="font-medium">{m.name}</div>
-                  <div className="font-metric text-[11px] opacity-75">
-                    {m.resolution} · {Math.round(m.refreshRate)}Hz
-                  </div>
-                </div>
-                {m.isVirtual && (
-                  <span className="rounded bg-black/25 px-1.5 py-0.5 text-[10px]">虚拟屏</span>
-                )}
-              </button>
-            ))}
-          </div>
-          <div className="mt-3 flex gap-1.5 border-t border-white/10 pt-2.5">
-            <button
-              onClick={async () => {
-                try {
-                  const res = await createRemoteVirtualDisplay({ width: 1920, height: 1080, refreshRate: 60 })
-                  if (res.ok) pushToast('success', `已创建系统虚拟屏 (ID: ${res.displayId})`)
-                  else pushToast('warning', res.error || '创建虚拟屏受系统限制')
-                } catch (err: any) {
-                  pushToast('error', `创建失败：${err?.message || '不支持'}`)
-                }
-              }}
-              className="flex-1 rounded-lg bg-[#60A5FA]/85 py-1.5 text-[11px] font-semibold text-[#0B0F17] hover:bg-[#60A5FA]"
-            >
-              + 创建 1080P 虚拟屏
-            </button>
-            <button
-              onClick={async () => {
-                await removeRemoteVirtualDisplay().catch(() => {})
-                pushToast('info', '已清理虚拟屏')
-              }}
-              className="rounded-lg bg-[#1A2336] px-2.5 py-1.5 text-[11px] hover:bg-[#212C42]"
-            >
-              移除
-            </button>
-          </div>
-        </div>
-      )}
-
       {openPopover === 'display' && (
-        <div className="er-pop-in mx-auto mt-2 w-[360px] rounded-2xl border border-white/[0.12] bg-[#111827]/90 p-4 text-[12px] text-[#F8FAFC] shadow-[0_24px_60px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.10)] backdrop-blur-xl">
-          <div className="space-y-3.5">
+        <div className="er-pop-in mx-auto mt-2 max-h-[75dvh] w-[360px] max-w-[calc(100vw-24px)] overflow-y-auto rounded-2xl border border-white/[0.12] bg-[#111827]/92 p-4 text-[12px] text-[#F8FAFC] shadow-[0_24px_60px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.10)] backdrop-blur-xl">
+          <div className="mb-3 grid grid-cols-2 gap-1 rounded-xl bg-[#0B101B] p-1">
+            <button
+              type="button"
+              onClick={() => setDisplayTab('quality')}
+              className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-[11px] font-medium transition ${
+                displayTab === 'quality'
+                  ? 'bg-[#60A5FA] font-semibold text-[#0B0F17]'
+                  : 'text-white/70 hover:text-white'
+              }`}
+            >
+              <Sliders className="h-3 w-3" /> 画质与帧率
+            </button>
+            <button
+              type="button"
+              onClick={() => setDisplayTab('screen')}
+              className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-[11px] font-medium transition ${
+                displayTab === 'screen'
+                  ? 'bg-[#60A5FA] font-semibold text-[#0B0F17]'
+                  : 'text-white/70 hover:text-white'
+              }`}
+            >
+              <Monitor className="h-3 w-3" /> 显示器 ({device.monitors.length})
+            </button>
+          </div>
+
+          {displayTab === 'screen' ? (
+            <div>
+              <div className="space-y-1.5">
+                {device.monitors.map((m, idx) => (
+                  <button
+                    key={m.id}
+                    onClick={() => {
+                      updateSession({ activeMonitorId: m.id })
+                      switchRemoteDisplay(idx)
+                      pushToast('info', `已切换到「${m.name}」`)
+                    }}
+                    className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left transition ${
+                      session.activeMonitorId === m.id
+                        ? 'bg-[#60A5FA] font-semibold text-[#0B0F17]'
+                        : 'bg-[#1A2336]/75 text-white/80 hover:bg-[#212C42]'
+                    }`}
+                  >
+                    <div>
+                      <div className="font-medium">{m.name}</div>
+                      <div className="font-metric text-[11px] opacity-75">
+                        {m.resolution} · {Math.round(m.refreshRate)}Hz
+                      </div>
+                    </div>
+                    {m.isVirtual && (
+                      <span className="rounded bg-black/25 px-1.5 py-0.5 text-[10px]">虚拟屏</span>
+                    )}
+                  </button>
+                ))}
+              </div>
+              <div className="mt-3 flex gap-1.5 border-t border-white/10 pt-2.5">
+                <button
+                  onClick={async () => {
+                    try {
+                      const res = await createRemoteVirtualDisplay({ width: 1920, height: 1080, refreshRate: 60 })
+                      if (res.ok) pushToast('success', `已创建系统虚拟屏 (ID: ${res.displayId})`)
+                      else pushToast('warning', res.error || '创建虚拟屏受系统限制')
+                    } catch (err: any) {
+                      pushToast('error', `创建失败：${err?.message || '不支持'}`)
+                    }
+                  }}
+                  className="flex-1 rounded-lg bg-[#60A5FA]/85 py-1.5 text-[11px] font-semibold text-[#0B0F17] hover:bg-[#60A5FA]"
+                >
+                  + 创建 1080P 虚拟屏
+                </button>
+                <button
+                  onClick={async () => {
+                    await removeRemoteVirtualDisplay().catch(() => {})
+                    pushToast('info', '已清理虚拟屏')
+                  }}
+                  className="rounded-lg bg-[#1A2336] px-2.5 py-1.5 text-[11px] hover:bg-[#212C42]"
+                >
+                  移除
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-3.5">
             <div>
               <div className="mb-1.5 flex items-center justify-between">
                 <span className="text-[#9DA3B0]">画质调节</span>
@@ -1004,15 +1014,26 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
                 <button
                   onClick={() => {
                     const dpr = Math.max(1, Number(window.devicePixelRatio || 1))
-                    const w = Math.min(3840, Math.round((window.screen?.width || 1920) * dpr))
-                    const h = Math.min(2400, Math.round((window.screen?.height || 1080) * dpr))
-                    const label = `${w}×${h}`
+                    const coarse = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches)
+                    const vvW = Number(window.visualViewport?.width || window.innerWidth || 0)
+                    const vvH = Number(window.visualViewport?.height || window.innerHeight || 0)
+                    const spec = computeMobileControllerDisplaySpec({
+                      cssWidth: vvW > 0 && (vvW < 900 || coarse) ? vvW : (window.screen?.width || vvW || 1920),
+                      cssHeight: vvH > 0 && (vvH < 900 || coarse) ? vvH : (window.screen?.height || vvH || 1080),
+                      dpr,
+                      hiDPI: true,
+                      coarsePointer: coarse,
+                    })
+                    const label = spec.isMobile
+                      ? `${spec.logicalWidth}×${spec.logicalHeight}`
+                      : `${spec.pixelWidth}×${spec.pixelHeight}`
                     updateSession({ resolutionMode: 'controller', customResolution: label })
                     reconfigureRemoteStream({
-                      width: w,
-                      height: h,
+                      width: spec.pixelWidth,
+                      height: spec.pixelHeight,
                       fps: session.fps,
-                      switchHostDisplay: syncHostDisplay,
+                      switchHostDisplay: syncHostDisplay || (spec.isMobile && device.os === 'macos'),
+                      useMobileVirtualDisplay: spec.isMobile,
                     })
                   }}
                   className={`rounded-lg border py-1.5 text-[11px] font-medium transition ${
@@ -1154,8 +1175,8 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
               <div className="grid grid-cols-2 gap-1.5">
                 {(
                   [
-                    ['fill', '铺满画面'],
-                    ['adaptive', '等比居中'],
+                    ['adaptive', '等比适配'],
+                    ['fill', '铺满拉伸'],
                     ['actual', '实际大小 1:1'],
                     ['small', '小窗模式'],
                   ] as [WindowMode, string][]
@@ -1285,12 +1306,26 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
               />
             </div>
           </div>
+          )}
         </div>
       )}
 
       {openPopover === 'peripheral' && (
-        <div className="er-pop-in mx-auto mt-2 w-[340px] rounded-2xl border border-white/[0.12] bg-[#111827]/90 p-4 text-[12px] text-[#F8FAFC] shadow-[0_24px_60px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.10)] backdrop-blur-xl">
+        <div className="er-pop-in mx-auto mt-2 w-[340px] max-w-[calc(100vw-24px)] rounded-2xl border border-white/[0.12] bg-[#111827]/92 p-4 text-[12px] text-[#F8FAFC] shadow-[0_24px_60px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.10)] backdrop-blur-xl">
           <div className="space-y-3">
+            <div className="flex items-center justify-between rounded-xl border border-white/10 bg-[#0B101B]/65 px-3 py-2">
+              <div>
+                <div className="flex items-center gap-1.5 font-medium">
+                  <Keyboard className="h-3.5 w-3.5 text-[#34D399]" /> 系统热键透传
+                </div>
+                <div className="text-[10px] text-white/55">开启后 Cmd+Tab / Spotlight 直接发往被控端</div>
+              </div>
+              <button
+                type="button"
+                onClick={toggleHotkeyPriority}
+                className={`er-switch sm dark-track emerald ${hotkeyPassthrough ? 'on' : ''}`}
+              />
+            </div>
             <div>
               <div className="mb-1.5 text-[#94A3B8]">鼠标模式</div>
               <div className="space-y-1.5">
@@ -1344,6 +1379,55 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
                   </div>
                   <span className="font-metric w-9 text-right text-[11px] text-[#34D399]">
                     {(session.gameMouseSpeed ?? 1).toFixed(1)}x
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-2 rounded-xl border border-white/10 bg-[#0B101B]/65 p-2.5">
+              <div className="flex items-center justify-between text-[11px] text-[#94A3B8]">
+                <span>移动端操作模式</span>
+                <span className="font-metric text-[10px] text-[#93C5FD]">
+                  {(session.touchInputMode || 'pointer') === 'pointer' ? '虚拟鼠标模式' : '触控模式'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {[
+                  ['touch', '触控模式'],
+                  ['pointer', '虚拟鼠标模式'],
+                ].map(([tMode, tLabel]) => {
+                  const active = (session.touchInputMode || 'pointer') === tMode
+                  return (
+                    <button
+                      key={tMode}
+                      type="button"
+                      onClick={() => updateSession({ touchInputMode: tMode as 'pointer' | 'touch' })}
+                      className={`rounded-lg py-1.5 text-[11px] font-medium transition ${
+                        active ? 'bg-[#60A5FA] font-semibold text-[#0B0F17]' : 'bg-[#1A2336] text-white/75 hover:bg-[#212C42]'
+                      }`}
+                    >
+                      {tLabel}
+                    </button>
+                  )
+                })}
+              </div>
+              {(session.touchInputMode || 'pointer') === 'pointer' && (
+                <div className="flex items-center gap-2 pt-0.5">
+                  <span className="text-[11px] text-white/65">指针灵敏度</span>
+                  <div className="flex-1">
+                    <PrecisionSlider
+                      compact
+                      accent="blue"
+                      min={0.6}
+                      max={2.5}
+                      step={0.05}
+                      value={session.touchPointerSpeed ?? 1.35}
+                      ariaLabel="虚拟鼠标灵敏度"
+                      onChange={(val) => updateSession({ touchPointerSpeed: val })}
+                    />
+                  </div>
+                  <span className="font-metric w-9 text-right text-[11px] text-[#93C5FD]">
+                    {(session.touchPointerSpeed ?? 1.35).toFixed(2)}x
                   </span>
                 </div>
               )}
@@ -1421,12 +1505,168 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
         </div>
       )}
 
+      {openPopover === 'tools' && (
+        <div className="er-pop-in mx-auto mt-2 w-[320px] max-w-[calc(100vw-24px)] rounded-2xl border border-white/[0.12] bg-[#111827]/92 p-4 text-[12px] text-[#F8FAFC] shadow-[0_24px_60px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.10)] backdrop-blur-xl">
+          <div className="mb-2.5 flex items-center justify-between">
+            <span className="font-semibold text-white/90">快捷工具箱</span>
+            <button
+              type="button"
+              onClick={() => {
+                const nextMode: WindowMode = session.windowMode === 'fill' ? 'adaptive' : 'fill'
+                updateSession({ windowMode: nextMode })
+                pushToast('info', nextMode === 'fill' ? '已切换为铺满画面（无黑边）' : '已切换为等比居中显示')
+              }}
+              className={`rounded-lg px-2 py-0.5 text-[11px] font-medium transition ${
+                session.windowMode === 'fill'
+                  ? 'bg-[#60A5FA] font-semibold text-[#0B0F17]'
+                  : 'bg-[#1A2336] text-white/80 hover:bg-[#212C42]'
+              }`}
+            >
+              {session.windowMode === 'fill' ? '画面：铺满' : '画面：等比'}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setOpenPopover(null)
+                openFileTransfer(device.id)
+              }}
+              className="flex flex-col items-center gap-1.5 rounded-xl border border-white/10 bg-[#1A2336]/80 py-2.5 text-[11px] text-white/90 transition hover:bg-[#212C42]"
+            >
+              <FolderSync className="h-4 w-4 text-[#60A5FA]" />
+              <span>文件传输</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setOpenPopover(null)
+                openTerminal(device.id)
+              }}
+              className="flex flex-col items-center gap-1.5 rounded-xl border border-white/10 bg-[#1A2336]/80 py-2.5 text-[11px] text-white/90 transition hover:bg-[#212C42]"
+            >
+              <Terminal className="h-4 w-4 text-[#34D399]" />
+              <span>远程终端</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setOpenPopover(null)
+                openChrome(device.id)
+              }}
+              className="flex flex-col items-center gap-1.5 rounded-xl border border-white/10 bg-[#1A2336]/80 py-2.5 text-[11px] text-white/90 transition hover:bg-[#212C42]"
+            >
+              <Globe className="h-4 w-4 text-[#93C5FD]" />
+              <span>远程浏览器</span>
+            </button>
+
+            {onToggleAnnotate && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOpenPopover(null)
+                  if (annotateMode) clearAnnotations()
+                  onToggleAnnotate()
+                }}
+                className={`flex flex-col items-center gap-1.5 rounded-xl border py-2.5 text-[11px] transition ${
+                  annotateMode
+                    ? 'border-[#F87171]/60 bg-[#F87171]/25 text-white'
+                    : 'border-white/10 bg-[#1A2336]/80 text-white/90 hover:bg-[#212C42]'
+                }`}
+              >
+                <PenTool className="h-4 w-4 text-[#F87171]" />
+                <span>{annotateMode ? '退出批注' : '屏幕批注'}</span>
+              </button>
+            )}
+
+            {onToggleRecording && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOpenPopover(null)
+                  onToggleRecording()
+                }}
+                className={`flex flex-col items-center gap-1.5 rounded-xl border py-2.5 text-[11px] transition ${
+                  isRecording
+                    ? 'border-[#EF4444]/60 bg-[#EF4444]/25 text-white'
+                    : 'border-white/10 bg-[#1A2336]/80 text-white/90 hover:bg-[#212C42]'
+                }`}
+              >
+                <Video className="h-4 w-4 text-[#F472B6]" />
+                <span>{isRecording ? '停止录屏' : '桌面录屏'}</span>
+              </button>
+            )}
+
+            {!standaloneMode && onPopOutDesktop && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOpenPopover(null)
+                  onPopOutDesktop()
+                }}
+                className="flex flex-col items-center gap-1.5 rounded-xl border border-white/10 bg-[#1A2336]/80 py-2.5 text-[11px] text-white/90 transition hover:bg-[#212C42]"
+              >
+                <ExternalLink className="h-4 w-4 text-[#34D399]" />
+                <span>独立新窗</span>
+              </button>
+            )}
+          </div>
+
+          <div className="mt-3 flex items-center gap-2 border-t border-white/10 pt-2.5">
+            <button
+              type="button"
+              onClick={() => setOpenPopover('security')}
+              className="flex flex-1 items-center justify-between rounded-xl bg-[#0B101B]/80 px-3 py-2 text-left transition hover:bg-[#1A2336]"
+            >
+              <span className="flex items-center gap-1.5 font-medium">
+                {securityProtected ? (
+                  <ShieldCheck className="h-4 w-4 text-[#10B981]" />
+                ) : (
+                  <ShieldAlert className="h-4 w-4 text-[#F59E0B]" />
+                )}
+                <span>隐私防窥与安全</span>
+              </span>
+              <span
+                className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                  securityProtected ? 'bg-[#10B981]/20 text-[#34D399]' : 'bg-white/10 text-white/60'
+                }`}
+              >
+                {securityProtected ? '已防护' : '设置 →'}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setOpenPopover(null)
+                onLockRemote()
+              }}
+              title="立即锁定被控端屏幕"
+              className="shrink-0 rounded-xl bg-[#1A2336] p-2 text-white/85 transition hover:bg-[#212C42]"
+            >
+              <Lock className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {openPopover === 'security' && (
-        <div className="er-pop-in mx-auto mt-2 w-[340px] rounded-2xl border border-white/[0.12] bg-[#111827]/90 p-4 text-[12px] text-[#F8FAFC] shadow-[0_24px_60px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.10)] backdrop-blur-xl">
+        <div className="er-pop-in mx-auto mt-2 max-h-[75dvh] w-[340px] max-w-[calc(100vw-24px)] overflow-y-auto rounded-2xl border border-white/[0.12] bg-[#111827]/92 p-4 text-[12px] text-[#F8FAFC] shadow-[0_24px_60px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.10)] backdrop-blur-xl">
           <div className="mb-3 flex items-center justify-between">
-            <span className="flex items-center gap-1.5 font-semibold">
-              <Shield className="h-4 w-4 text-[#10B981]" /> 安全状态
-            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setOpenPopover('tools')}
+                className="flex items-center gap-0.5 rounded-lg bg-white/10 px-1.5 py-0.5 text-[11px] text-white/75 hover:bg-white/18 hover:text-white"
+              >
+                <ChevronLeft className="h-3 w-3" /> 工具
+              </button>
+              <span className="flex items-center gap-1.5 font-semibold">
+                <Shield className="h-4 w-4 text-[#10B981]" /> 安全与防窥
+              </span>
+            </div>
             <span
               className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
                 securityProtected ? 'bg-[#10B981]/20 text-[#34D399]' : 'bg-[#F59E0B]/20 text-[#FBBF24]'
@@ -1601,7 +1841,7 @@ export const FloatingControlBar: React.FC<FloatingControlBarProps> = ({
       )}
 
       {openPopover === 'audio' && (
-        <div className="er-pop-in mx-auto mt-2 w-72 rounded-2xl border border-white/[0.12] bg-[#111827]/90 p-4 text-[12px] text-[#F8FAFC] shadow-[0_24px_60px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.10)] backdrop-blur-xl">
+        <div className="er-pop-in mx-auto mt-2 w-72 max-w-[calc(100vw-24px)] rounded-2xl border border-white/[0.12] bg-[#111827]/90 p-4 text-[12px] text-[#F8FAFC] shadow-[0_24px_60px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.10)] backdrop-blur-xl">
           <div className="space-y-3">
             <div className="flex items-center justify-between">
               <span>本机播放被控端声音</span>

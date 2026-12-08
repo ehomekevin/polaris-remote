@@ -327,6 +327,10 @@ async function main() {
             case 'chrome:input':
               res = await chrome.injectInput(p.targetId, p.event || p)
               break
+            case 'chrome:ack_frame':
+            case 'chrome:frame_ack': // name older controllers send
+              res = chrome.ackFrame(p.targetId, { frameSeq: Number(p.frameSeq || 0), ts: p.ts })
+              break
             case 'port:open': {
               const connId = p.connId
               portOwners.set(connId, msg.fromClientId)

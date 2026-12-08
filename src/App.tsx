@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, ChevronUp, Loader2, Lock, MonitorCheck, PhoneOff, ShieldCheck } from 'lucide-react'
-import { AppProvider, StandaloneDesktopTarget, useApp } from './context/AppContext'
+import { AppProvider, resolveStoredHubCredentials, StandaloneDesktopTarget, useApp } from './context/AppContext'
 import { TitleBar } from './components/layout/TitleBar'
 import { Sidebar } from './components/layout/Sidebar'
 import { DeviceListView } from './components/devices/DeviceListView'
 import { SecondScreenView } from './components/secondscreen/SecondScreenView'
+import { SecondScreenPairDialog } from './components/secondscreen/SecondScreenPairDialog'
 import { RemoteAssistView } from './components/assist/RemoteAssistView'
 import { RemoteSessionOverlay } from './components/session/RemoteSessionOverlay'
 import { FileTransferModal } from './components/tools/FileTransferModal'
@@ -12,12 +13,29 @@ import { RemoteTerminalModal } from './components/tools/RemoteTerminalModal'
 import { TerminalRpcFn, TerminalWorkspace } from './components/tools/TerminalWorkspace'
 import { RemoteChromeModal } from './components/tools/RemoteChromeModal'
 import { ChromeRpcFn, ChromeWorkspace } from './components/tools/ChromeWorkspace'
+import { PluginCenterView } from './components/plugins/PluginCenterView'
+import { PluginSessionModal } from './components/plugins/PluginSessionModal'
 import { PortMappingModal } from './components/tools/PortMappingModal'
+import { NasControlModal } from './components/tools/NasControlModal'
 import { SettingsModal } from './components/settings/SettingsModal'
+import { AccountDeviceApprovalPrompt, DeviceEnrollmentPendingBanner } from './components/settings/AccountDevicePrompts'
 import { ToastContainer } from './components/common/BrandIcons'
 import { CommandPalette } from './components/common/CommandPalette'
 import { PasteFileProcessToast } from './components/common/PasteFileProcessToast'
 import { SignalingClient } from './services/signalingClient'
+
+const POP_OUT_LOGIN_REQUIRED = '云端信令需要登录：请在主窗口登录账号后重新打开此窗口'
+
+/**
+ * Signaling client for a pop-out terminal / Chrome window. The user's authority hub gets the account credentials the
+ * main window saved; any other hub gets none. With no credentials for the authority hub there is nothing to connect
+ * with (it would answer 4001 forever), so this returns null and the window asks for a login instead.
+ */
+function createPopOutSignalingClient(signalUrl: string): SignalingClient | null {
+  const creds = resolveStoredHubCredentials(signalUrl)
+  if (creds.authority && !creds.hubToken && !creds.accountToken) return null
+  return new SignalingClient(signalUrl, creds.hubToken, creds.accountToken)
+}
 
 const formatElapsed = (startedAt: number, nowMs: number) => {
   const sec = Math.max(0, Math.floor((nowMs - startedAt) / 1000))
@@ -51,7 +69,7 @@ const ControlledStatusBanner: React.FC = () => {
   return (
     <div className="fixed bottom-4 right-4 z-[85] flex flex-col items-end gap-2">
       {expanded && (
-        <div className="w-[340px] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)]/95 p-3.5 text-[var(--er-text)] shadow-[var(--er-popover-shadow)] backdrop-blur-md">
+        <div className="w-[340px] max-w-[calc(100vw-24px)] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)]/95 p-3.5 text-[var(--er-text)] shadow-[var(--er-popover-shadow)] backdrop-blur-md">
           <div className="mb-2.5 flex items-center justify-between border-b border-[var(--er-border)] pb-2">
             <span className="text-[12px] font-semibold text-[var(--er-text)]">
               当前接入本机的远控端 ({controlledSessions.length})
@@ -80,7 +98,7 @@ const ControlledStatusBanner: React.FC = () => {
                           : 'bg-[var(--er-warn-tint)] text-[var(--er-warn)]'
                       }`}
                     >
-                      {sess.sameAccount ? '同账号设备' : '外部协助设备'}
+                      {sess.kind === 'tv' ? '电视 · 键盘鼠标' : sess.sameAccount ? '同账号设备' : '外部协助设备'}
                     </span>
                   </div>
                   <div className="font-metric mt-0.5 text-[11px] text-[var(--er-text-2)]">
@@ -151,36 +169,87 @@ const IncomingAssistModal: React.FC = () => {
   const { incomingRequest, respondIncomingRequest } = useApp()
   if (!incomingRequest) return null
   const isWebGesture = incomingRequest.reason === 'web_gesture'
+  if (isWebGesture) {
+    return (
+      <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/45 p-3 backdrop-blur-sm">
+        <div className="w-[400px] max-w-[calc(100vw-24px)] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-6 shadow-[var(--er-popover-shadow)]">
+          <h3 className="text-[16px] font-semibold text-[var(--er-text)]">浏览器端需授权屏幕共享</h3>
+          <p className="mt-2 text-[13px] leading-relaxed text-[var(--er-text-2)]">
+            已识别来自同账号设备 <strong className="text-[var(--er-text)]">{incomingRequest.fromName}</strong>{' '}
+            的免确认连接；因当前运行在浏览器中，需点击一次以触发浏览器的屏幕共享授权（使用 Polaris 桌面客户端即可完全静默无人值守直连）。
+          </p>
+          <div className="mt-5 flex flex-wrap justify-end gap-2">
+            <button
+              onClick={() => respondIncomingRequest(false)}
+              className="rounded-xl border border-[var(--er-border)] bg-[var(--er-subtle)] px-3.5 py-2 text-[13px] font-medium text-[var(--er-text-2)] transition hover:bg-[var(--er-hover)] hover:text-[var(--er-text)]"
+            >
+              拒绝
+            </button>
+            <button
+              onClick={() => respondIncomingRequest(true)}
+              className="rounded-xl bg-[var(--er-cta-bg)] px-4 py-2 text-[13px] font-semibold text-[var(--er-cta-text)] transition hover:opacity-90"
+            >
+              同意并共享屏幕
+            </button>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
   return (
-    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/45 backdrop-blur-sm">
-      <div className="w-[400px] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-6 shadow-[var(--er-popover-shadow)]">
-        <h3 className="text-[16px] font-semibold text-[var(--er-text)]">
-          {isWebGesture ? '浏览器端需授权屏幕共享' : '收到远程协助请求'}
-        </h3>
-        <p className="mt-2 text-[13px] leading-relaxed text-[var(--er-text-2)]">
-          {isWebGesture ? (
-            <>
-              已识别来自同账号设备 <strong className="text-[var(--er-text)]">{incomingRequest.fromName}</strong> 的免确认连接；因当前运行在浏览器中，需点击一次以触发浏览器的屏幕共享授权（使用 EasyRemote 桌面客户端即可完全静默无人值守直连）。
-            </>
-          ) : (
-            <>
-              <strong className="text-[var(--er-text)]">{incomingRequest.fromName}</strong> 请求
-              {incomingRequest.mode === 'view' ? '观看' : '控制'}本机桌面并建立 WebRTC 加密连接，是否允许？
-            </>
+    <div className="er-macos-banner-in fixed right-4 top-12 z-[90] w-[368px] max-w-[calc(100vw-24px)] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)]/95 p-4 shadow-[var(--er-popover-shadow)] backdrop-blur-xl">
+      <div className="flex items-start gap-3">
+        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--er-accent-tint)] text-[var(--er-accent)]">
+          <MonitorCheck className="h-5 w-5" />
+        </div>
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[13px] font-semibold text-[var(--er-text)]">
+              {incomingRequest.isLanDirect ? 'Polaris 隔空直连请求' : '收到远程连接请求'}
+            </span>
+            {incomingRequest.verifyCode && (
+              <span className="font-metric rounded-md bg-[var(--er-accent-tint)] px-2 py-0.5 text-[12px] font-bold tracking-wider text-[var(--er-accent)]">
+                核验码 {incomingRequest.verifyCode}
+              </span>
+            )}
+          </div>
+          <p className="text-[12px] leading-relaxed text-[var(--er-text-2)]">
+            <strong className="text-[var(--er-text)]">{incomingRequest.fromName}</strong> 请求
+            {incomingRequest.mode === 'view' ? '观看' : '控制'}本机桌面
+          </p>
+          {incomingRequest.fromFingerprint && (
+            <div className="font-metric truncate text-[10.5px] text-[var(--er-text-3)]">
+              指纹：{incomingRequest.fromFingerprint}
+            </div>
           )}
-        </p>
-        <div className="mt-5 flex justify-end gap-2.5">
+          {!(incomingRequest.peerAuth as { e2e?: unknown } | null | undefined)?.e2e && (
+            <div className="text-[10.5px] text-[var(--er-warning,#B45309)]">对方版本较旧，无法验证身份；本次连接不能传送密码等敏感信息</div>
+          )}
+        </div>
+      </div>
+
+      <div className="mt-3.5 space-y-1.5">
+        {incomingRequest.fromPublicKeyHex && (
           <button
-            onClick={() => respondIncomingRequest(false)}
-            className="rounded-xl border border-[var(--er-border)] bg-[var(--er-subtle)] px-4 py-2 text-[13px] font-medium text-[var(--er-text-2)] transition hover:bg-[var(--er-hover)] hover:text-[var(--er-text)]"
+            onClick={() => respondIncomingRequest(true, { trustPeer: true })}
+            className="w-full rounded-xl bg-[var(--er-cta-bg)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--er-cta-text)] transition hover:opacity-90"
           >
-            拒绝
+            接受并永久信任（自动交换公钥）
           </button>
+        )}
+        <div className="grid grid-cols-2 gap-1.5">
           <button
             onClick={() => respondIncomingRequest(true)}
-            className="rounded-xl bg-[var(--er-cta-bg)] px-4 py-2 text-[13px] font-semibold text-[var(--er-cta-text)] transition hover:opacity-90"
+            className="rounded-xl border border-[var(--er-border-strong)] bg-[var(--er-bg)] px-3 py-1.5 text-[12px] font-medium text-[var(--er-text)] transition hover:bg-[var(--er-hover)]"
           >
-            同意并共享屏幕
+            {incomingRequest.fromPublicKeyHex ? '仅本次允许' : '同意并共享屏幕'}
+          </button>
+          <button
+            onClick={() => respondIncomingRequest(false)}
+            className="rounded-xl border border-[var(--er-danger)]/35 bg-[var(--er-danger-tint)] px-3 py-1.5 text-[12px] font-medium text-[var(--er-danger)] transition hover:opacity-90"
+          >
+            拒绝
           </button>
         </div>
       </div>
@@ -252,7 +321,7 @@ const MainShell: React.FC = () => {
   const { activeTab } = useApp()
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--er-sidebar)] text-[var(--er-text)]">
+    <div className="flex h-[100dvh] w-screen flex-col overflow-hidden bg-[var(--er-sidebar)] text-[var(--er-text)]">
       <TitleBar />
       <div className="flex min-h-0 flex-1">
         <Sidebar />
@@ -262,6 +331,7 @@ const MainShell: React.FC = () => {
           )}
           {activeTab === 'secondScreen' && <SecondScreenView />}
           {activeTab === 'assist' && <RemoteAssistView />}
+          {activeTab === 'plugins' && <PluginCenterView />}
         </main>
       </div>
 
@@ -269,11 +339,16 @@ const MainShell: React.FC = () => {
       <FileTransferModal />
       <RemoteTerminalModal />
       <RemoteChromeModal />
+      <PluginSessionModal />
       <PortMappingModal />
+      <NasControlModal />
       <SettingsModal />
       <CommandPalette />
       <ControlledStatusBanner />
       <IncomingAssistModal />
+      <AccountDeviceApprovalPrompt />
+      <DeviceEnrollmentPendingBanner />
+      <SecondScreenPairDialog />
       <ClientSecurityLockOverlay />
       <PasteFileProcessToast />
       <ToastContainer />
@@ -291,6 +366,7 @@ const StandaloneTerminalWindow: React.FC = () => {
   const initialSessionId = params.get('sessionId') || undefined
 
   const [ready, setReady] = useState(isLocal)
+  const [loginRequired, setLoginRequired] = useState(false)
   const clientRef = useRef<SignalingClient | null>(null)
   const outListenersRef = useRef<Set<(p: { termId: string; data: string }) => void>>(new Set())
   const exitListenersRef = useRef<Set<(p: { termId: string; code: number }) => void>>(new Set())
@@ -298,8 +374,13 @@ const StandaloneTerminalWindow: React.FC = () => {
   useEffect(() => {
     document.title = `远程终端 · ${targetName}`
     if (isLocal) return
-    const client = new SignalingClient(signalUrl)
+    const client = createPopOutSignalingClient(signalUrl)
+    if (!client) {
+      setLoginRequired(true)
+      return
+    }
     clientRef.current = client
+    const offAuth = client.onAuthRejected((rejection) => setLoginRequired(Boolean(rejection)))
     const ephId = `er_termwin_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
     client.setRegisterPayload({
       clientId: ephId,
@@ -340,6 +421,7 @@ const StandaloneTerminalWindow: React.FC = () => {
     client.connect()
     return () => {
       unsub()
+      offAuth()
       client.disconnect()
       clientRef.current = null
     }
@@ -411,13 +493,13 @@ const StandaloneTerminalWindow: React.FC = () => {
   if (!ready) {
     return (
       <div className="flex h-screen w-screen items-center justify-center bg-[#050608] text-[13px] text-white/70">
-        正在打通到「{targetName}」的独立终端 PTY 隧道...
+        {loginRequired ? POP_OUT_LOGIN_REQUIRED : `正在打通到「${targetName}」的独立终端 PTY 隧道...`}
       </div>
     )
   }
 
   return (
-    <div className="h-screen w-screen overflow-hidden bg-[#050608]">
+    <div className="h-[100dvh] w-screen overflow-hidden bg-[#050608]">
       <TerminalWorkspace
         standalone
         deviceName={targetName}
@@ -442,6 +524,7 @@ const StandaloneChromeWindow: React.FC = () => {
   const signalUrl = params.get('signal') || 'ws://127.0.0.1:9446'
 
   const [ready, setReady] = useState(isLocal)
+  const [loginRequired, setLoginRequired] = useState(false)
   const [cdpTunnel, setCdpTunnel] = useState<{ localPort: number; remotePort: number } | null>(null)
   const clientRef = useRef<SignalingClient | null>(null)
   const frameListenersRef = useRef<
@@ -469,7 +552,9 @@ const StandaloneChromeWindow: React.FC = () => {
 
   useEffect(() => {
     document.title = `远程 Chrome · ${targetName}`
-    const client = isLocal ? null : new SignalingClient(signalUrl)
+    const client = isLocal ? null : createPopOutSignalingClient(signalUrl)
+    if (!isLocal && !client) setLoginRequired(true)
+    const offAuth = client?.onAuthRejected((rejection) => setLoginRequired(Boolean(rejection)))
     if (client) {
       clientRef.current = client
       const ephId = `er_chromewin_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
@@ -569,6 +654,7 @@ const StandaloneChromeWindow: React.FC = () => {
       unsubData?.()
       unsubClosed?.()
       unsubMsg?.()
+      offAuth?.()
       client?.disconnect()
       clientRef.current = null
     }
@@ -602,6 +688,7 @@ const StandaloneChromeWindow: React.FC = () => {
             return window.easyRemoteNative.chromeResize(payload.targetId, payload.width, payload.height)
           case 'chrome:input':
             return window.easyRemoteNative.chromeInput(payload.targetId, payload.event || payload)
+          case 'chrome:ack_frame':
           case 'chrome:frame_ack':
             return (
               window.easyRemoteNative.chromeAckFrame?.(payload.targetId, payload as any) ?? {
@@ -685,13 +772,13 @@ const StandaloneChromeWindow: React.FC = () => {
   if (!ready) {
     return (
       <div className="flex h-screen w-screen items-center justify-center bg-[#050608] text-[13px] text-white/70">
-        正在打通到「{targetName}」的独立 Chrome CDP 隧道...
+        {loginRequired ? POP_OUT_LOGIN_REQUIRED : `正在打通到「${targetName}」的独立 Chrome CDP 隧道...`}
       </div>
     )
   }
 
   return (
-    <div className="h-screen w-screen overflow-hidden bg-[#050608]">
+    <div className="h-[100dvh] w-screen overflow-hidden bg-[#050608]">
       <ChromeWorkspace
         standalone
         deviceName={targetName}
@@ -718,7 +805,7 @@ const StandaloneDesktopShell: React.FC<{ targetName: string; pipMode?: boolean }
   }, [pipMode, targetName])
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-[#050608]">
+    <div className="relative h-[100dvh] w-screen overflow-hidden bg-[#050608]">
       {!activeSession && (
         <div className="flex h-full w-full flex-col items-center justify-center text-[#F4F5F7]">
           <Loader2 className="h-8 w-8 animate-spin text-[#5E97FF]" />
@@ -729,7 +816,9 @@ const StandaloneDesktopShell: React.FC<{ targetName: string; pipMode?: boolean }
       <FileTransferModal />
       <RemoteTerminalModal />
       <RemoteChromeModal />
+      <PluginSessionModal />
       <PortMappingModal />
+      <NasControlModal />
       <ClientSecurityLockOverlay />
       <PasteFileProcessToast />
       <ToastContainer />

@@ -1,0 +1,43 @@
+{
+  "protocolVersion": 1,
+  "id": "polaris.kvm.web",
+  "name": "硬件 KVM / Web 屏幕桥接",
+  "version": "1.0.0",
+  "description": "零开发一键接入 PiKVM、NanoKVM、JetKVM、Proxmox noVNC、iLO/iDRAC/IPMI 或任意 Web 控制台屏幕。",
+  "author": "Polaris Official",
+  "icon": "Cpu",
+  "category": "kvm-web",
+  "driverType": "webview-bridge",
+  "streamMode": "webview",
+  "permissions": ["network"],
+  "capabilities": {
+    "discover": true,
+    "launch": false,
+    "video": false,
+    "webview": true,
+    "input": true,
+    "remoteRelay": true
+  },
+  "configSchema": [
+    {
+      "key": "endpoints",
+      "label": "Web 控制台 / 硬件 KVM 地址列表 (JSON)",
+      "type": "json",
+      "default": [
+        {
+          "id": "pikvm-example",
+          "name": "PiKVM / NanoKVM 示例控制台",
+          "url": "http://127.0.0.1:8080",
+          "kind": "kvm",
+          "description": "修改为你的 PiKVM / NanoKVM / noVNC / IPMI 管理页地址即可直控 BIOS 与装机画面"
+        }
+      ],
+      "description": "每一项包含 id、name、url、kind、description 字段"
+    }
+  ],
+  "quickActions": [
+    { "id": "reload", "label": "刷新网页屏", "icon": "RotateCw" },
+    { "id": "open_external", "label": "系统浏览器打开", "icon": "ExternalLink" },
+    { "id": "copy_url", "label": "复制地址", "icon": "Copy" }
+  ]
+}

@@ -7,12 +7,34 @@ import tailwindcss from '@tailwindcss/vite'
 const commercialCapsulePath = path.resolve(__dirname, 'private/commercial/AccountCapsule.tsx')
 const communityCapsulePath = path.resolve(__dirname, 'src/components/layout/CommunityEditionBadge.tsx')
 
+function resolveUseCommercialCapsule() {
+  const requestedEdition = String(process.env.POLARIS_EDITION || '')
+    .trim()
+    .toLowerCase()
+
+  if (!['', 'auto', 'community', 'commercial'].includes(requestedEdition)) {
+    throw new Error(`Invalid POLARIS_EDITION: ${requestedEdition} (expected community|commercial|auto)`)
+  }
+  if (requestedEdition === 'community') {
+    return false
+  }
+  if (requestedEdition === 'commercial') {
+    if (!fs.existsSync(commercialCapsulePath)) {
+      throw new Error(`POLARIS_EDITION=commercial requires ${commercialCapsulePath}`)
+    }
+    return true
+  }
+  return fs.existsSync(commercialCapsulePath)
+}
+
+const useCommercialCapsule = resolveUseCommercialCapsule()
+
 export default defineConfig({
   base: './',
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: {
-      '@commercial/account-capsule': fs.existsSync(commercialCapsulePath)
+      '@commercial/account-capsule': useCommercialCapsule
         ? commercialCapsulePath
         : communityCapsulePath,
     },

@@ -25,6 +25,8 @@ const { HostAgent } = require('./hostAgent.cjs')
 const { IPC_EVENTS } = require('../shared/ipcChannels.cjs')
 const { registerIpcHandlers } = require('./ipc/registerIpcHandlers.cjs')
 const { createPolarisUpdater } = require('./updater.cjs')
+const { resolvePowerSaveBlockerMode } = require('./powerPolicy.cjs')
+const { listScreenSourcesGated } = require('./displayReconfigGate.cjs')
 
 if (process.platform === 'darwin') {
   app.commandLine.appendSwitch(
@@ -33,15 +35,42 @@ if (process.platform === 'darwin') {
   )
 }
 
+// Windows has no LaunchServices to fold a second launch into the running app: a second instance would race the
+// first for the LAN Hub port 9446 and the data directory. Keep one instance and surface its window instead. The
+// AppUserModelID groups taskbar entries and lets toast notifications show the app's name.
+// Windows foreground lock: a process started in the background (the NSIS installer's --force-run after an
+// update, a scheduled task) may not take the foreground, so its new window opens behind whatever is in front.
+// Briefly making it topmost raises it without needing foreground rights.
+function raiseWindowWin(win) {
+  if (!win || win.isDestroyed()) return
+  if (win.isMinimized()) win.restore()
+  win.show()
+  win.setAlwaysOnTop(true)
+  win.focus()
+  win.setAlwaysOnTop(false)
+}
+
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.polaris.remote')
+  if (!app.requestSingleInstanceLock()) {
+    app.exit(0)
+  }
+  app.on('second-instance', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    raiseWindowWin(mainWindow)
+  })
+}
+
 let mainWindow = null
 let tray = null
 let isQuitting = false
-let secondScreenWakeLockId = null
 const activeVirtualDisplayIds = new Set()
 
 const mainState = {
   closeAction: 'hide',
+  preventSleepRequested: false,
   sleepBlockerId: null,
+  sleepBlockerMode: null,
   selectedMonitorIndex: 0,
   lastClipboardHash: '',
   localUnlockShortcut: 'CommandOrControl+Alt+P',
@@ -58,14 +87,21 @@ const mainState = {
     systemSuspended: false,
   },
   lastLowPower: null,
+  privacyConfig: {
+    mode: 'off',
+    screensaverPreset: 'preset-brand',
+    customWallpaper: '',
+  },
 }
 const renderCrashTimestamps = []
 
 function computeLowPowerState() {
+  const hasActiveMediaStream = Boolean(hostAgent?.mediaStreams && hostAgent.mediaStreams.size > 0)
   const hasActiveSession =
     (Number(mainState.trayStatus.activeControlledCount) || 0) > 0 ||
     (Number(mainState.trayStatus.activeControllingCount) || 0) > 0 ||
-    activeVirtualDisplayIds.size > 0
+    activeVirtualDisplayIds.size > 0 ||
+    hasActiveMediaStream
   const hiddenOrMin =
     !mainWindow ||
     mainWindow.isDestroyed() ||
@@ -77,6 +113,8 @@ function computeLowPowerState() {
   const lowPower = (!hasActiveSession && hiddenOrMin) || (!hasActiveSession && systemAsleep)
   return {
     lowPower,
+    hasActiveSession,
+    unattendedContinuity: Boolean(mainState.powerState.screenLocked && hasActiveSession),
     hidden: Boolean(mainState.powerState.hidden || !mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()),
     minimized: Boolean(mainState.powerState.minimized),
     screenLocked: Boolean(mainState.powerState.screenLocked),
@@ -84,32 +122,55 @@ function computeLowPowerState() {
   }
 }
 
-function syncPowerMode() {
+function syncPowerMode(forceBroadcast = false) {
   const next = computeLowPowerState()
+  syncPowerSaveBlocker()
   if (mainWindow && !mainWindow.isDestroyed()) {
     try {
-      mainWindow.webContents.setBackgroundThrottling(Boolean(next.lowPower))
+      mainWindow.webContents.setBackgroundThrottling(!next.hasActiveSession)
     } catch {
       // ignore if webContents unavailable
     }
   }
-  if (mainState.lastLowPower !== next.lowPower) {
+  if (forceBroadcast || mainState.lastLowPower !== next.lowPower) {
     mainState.lastLowPower = next.lowPower
     broadcastToRenderers(IPC_EVENTS.APP_POWER_STATE, next)
   }
 }
 
-function syncSecondScreenWakeLock() {
-  if (activeVirtualDisplayIds.size > 0) {
-    if (secondScreenWakeLockId === null || !powerSaveBlocker.isStarted(secondScreenWakeLockId)) {
-      secondScreenWakeLockId = powerSaveBlocker.start('prevent-display-sleep')
-    }
-  } else if (secondScreenWakeLockId !== null) {
-    if (powerSaveBlocker.isStarted(secondScreenWakeLockId)) {
-      powerSaveBlocker.stop(secondScreenWakeLockId)
-    }
-    secondScreenWakeLockId = null
+function syncPowerSaveBlocker() {
+  const hasActiveMediaStream = Boolean(hostAgent?.mediaStreams && hostAgent.mediaStreams.size > 0)
+  const hasActiveSession =
+    (Number(mainState.trayStatus.activeControlledCount) || 0) > 0 ||
+    (Number(mainState.trayStatus.activeControllingCount) || 0) > 0 ||
+    hasActiveMediaStream
+  const desiredMode = resolvePowerSaveBlockerMode({
+    preventSleepRequested: Boolean(mainState.preventSleepRequested),
+    hasActiveSession,
+    hasVirtualDisplay: activeVirtualDisplayIds.size > 0,
+  })
+  if (
+    mainState.sleepBlockerMode === desiredMode &&
+    (desiredMode === null || (mainState.sleepBlockerId !== null && powerSaveBlocker.isStarted(mainState.sleepBlockerId)))
+  ) {
+    return mainState.sleepBlockerMode
   }
+  if (mainState.sleepBlockerId !== null) {
+    if (powerSaveBlocker.isStarted(mainState.sleepBlockerId)) {
+      powerSaveBlocker.stop(mainState.sleepBlockerId)
+    }
+    mainState.sleepBlockerId = null
+    mainState.sleepBlockerMode = null
+  }
+  if (desiredMode) {
+    mainState.sleepBlockerId = powerSaveBlocker.start(desiredMode)
+    mainState.sleepBlockerMode = desiredMode
+  }
+  return mainState.sleepBlockerMode
+}
+
+function syncSecondScreenWakeLock() {
+  return syncPowerSaveBlocker()
 }
 let hostAgent = null
 let embeddedDaemon = null
@@ -118,6 +179,12 @@ let polarisUpdater = null
 let updateLaunchTimer = null
 let updatePeriodicTimer = null
 let privacyWindows = []
+let privacyWindowsByDisplayId = new Map()
+let privacyLevelGuardTimer = null
+/** True while a macOS system prompt (TCC / capture consent) is on screen; the curtain then sits below it. */
+let privacySystemPromptVisible = false
+let privacyPromptCheckBusy = false
+let privacyDisplaySyncTimer = null
 let drawOverlayWin = null
 const terminalWindows = new Map()
 const chromeWindows = new Map()
@@ -317,12 +384,62 @@ function sendClipboardEvent(payload) {
   }
 }
 
+/**
+ * The curtain normally sits at screen-saver level so no app can draw over it. macOS permission prompts (TCC, the
+ * ScreenCaptureKit consent alert) are drawn by UserNotificationCenter at the modal-panel level (8), so while one is up
+ * the curtain drops to just below it (floating + 4 = 7): the prompt stays visible and clickable on the host itself,
+ * and remote clicks reach it because the curtain ignores the mouse. Normal and floating app windows stay hidden.
+ */
+function setPrivacyCurtainLevel(win) {
+  if (privacySystemPromptVisible) win.setAlwaysOnTop(true, 'floating', 4)
+  else win.setAlwaysOnTop(true, 'screen-saver', 1)
+}
+
+// Counts UserNotificationCenter's on-screen windows through CoreGraphics (JXA): needs no Accessibility or Screen
+// Recording permission and, unlike ScreenCaptureKit, cannot raise a capture prompt of its own.
+const SYSTEM_PROMPT_WINDOWS_JXA = `ObjC.import('CoreGraphics');
+const l = ObjC.castRefToObject($.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0));
+let n = 0;
+for (let i = 0; i < l.count; i++) if (ObjC.unwrap(l.objectAtIndex(i).objectForKey('kCGWindowOwnerName')) === 'UserNotificationCenter') n++;
+n`
+
+function checkSystemPromptVisible(done) {
+  if (process.platform !== 'darwin') return done(false)
+  // UserNotificationCenter is launched on demand for system alerts but may linger after the last one closes, so a
+  // running process is only the cheap first gate; the prompt counts as up while it has a window on screen.
+  execFile('/usr/bin/pgrep', ['-x', 'UserNotificationCenter'], { timeout: 1000 }, (err) => {
+    if (err) return done(false)
+    execFile('/usr/bin/osascript', ['-l', 'JavaScript', '-e', SYSTEM_PROMPT_WINDOWS_JXA], { timeout: 2000 }, (e2, out) =>
+      done(!e2 && Number(String(out || '').trim()) > 0)
+    )
+  })
+}
+
 function closePrivacyCurtain() {
+  if (privacyLevelGuardTimer) {
+    clearInterval(privacyLevelGuardTimer)
+    privacyLevelGuardTimer = null
+  }
+  if (privacyDisplaySyncTimer) {
+    clearTimeout(privacyDisplaySyncTimer)
+    privacyDisplaySyncTimer = null
+  }
+  mainState.privacyConfig = {
+    mode: 'off',
+    screensaverPreset: 'preset-brand',
+    customWallpaper: '',
+  }
+  for (const win of privacyWindowsByDisplayId.values()) {
+    if (win && !win.isDestroyed()) {
+      win.close()
+    }
+  }
   for (const win of privacyWindows) {
     if (win && !win.isDestroyed()) {
       win.close()
     }
   }
+  privacyWindowsByDisplayId.clear()
   privacyWindows = []
   try {
     globalShortcut.unregister(mainState.localUnlockShortcut)
@@ -332,12 +449,18 @@ function closePrivacyCurtain() {
 }
 
 function showPrivacyCurtain({ mode = 'blank', screensaverPreset = 'preset-brand', customWallpaper = '' } = {}) {
-  closePrivacyCurtain()
-  if (!mode || mode === 'off') return { ok: true, active: false }
+  if (!mode || mode === 'off') {
+    closePrivacyCurtain()
+    return { ok: true, active: false }
+  }
 
+  mainState.privacyConfig = { mode, screensaverPreset, customWallpaper }
   const displays = screen.getAllDisplays()
+  const activeIds = new Set(displays.map((d) => d.id))
   const titleText =
     mode === 'screensaver' ? '远程办公护盾屏保运行中' : '远程隐私防偷窥模式已开启'
+  const subText = '北极星 Polaris 正在远程操作此电脑，本地屏幕已隐藏'
+  const hintText = `按 ${formatUnlockShortcutLabel(mainState.localUnlockShortcut)} 可强制本地退出隐私屏`
   const presetMap = {
     'preset-brand': 'linear-gradient(135deg, #081229 0%, #15316B 50%, #0E58A8 100%)',
     'preset-aurora': 'linear-gradient(135deg, #0B1B2B 0%, #124E5B 55%, #16A085 100%)',
@@ -357,12 +480,45 @@ function showPrivacyCurtain({ mode = 'blank', screensaverPreset = 'preset-brand'
         ? presetMap[screensaverPreset] || presetMap['preset-brand']
         : '#020408'
 
+  for (const [dispId, oldWin] of Array.from(privacyWindowsByDisplayId.entries())) {
+    if (!activeIds.has(dispId) || !oldWin || oldWin.isDestroyed()) {
+      if (oldWin && !oldWin.isDestroyed()) oldWin.close()
+      privacyWindowsByDisplayId.delete(dispId)
+    }
+  }
+
   for (const disp of displays) {
+    const existing = privacyWindowsByDisplayId.get(disp.id)
+    if (existing && !existing.isDestroyed()) {
+      try {
+        existing.setBounds(disp.bounds, false)
+        setPrivacyCurtainLevel(existing)
+        existing.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+        existing.setContentProtection(true)
+        existing.moveTop()
+        existing.webContents
+          .executeJavaScript(
+            `(() => {
+              document.body.style.background = ${JSON.stringify(bgStyle)};
+              const t = document.getElementById('er-priv-title');
+              const h = document.getElementById('er-priv-hint');
+              if (t) t.textContent = ${JSON.stringify(titleText)};
+              if (h) h.textContent = ${JSON.stringify(hintText)};
+            })();`
+          )
+          .catch(() => {})
+      } catch {
+        // fallback handled if window became invalid
+      }
+      continue
+    }
+
     const win = new BrowserWindow({
       x: disp.bounds.x,
       y: disp.bounds.y,
       width: disp.bounds.width,
       height: disp.bounds.height,
+      title: 'PolarisPrivacyCurtain',
       frame: false,
       transparent: false,
       resizable: false,
@@ -378,22 +534,46 @@ function showPrivacyCurtain({ mode = 'blank', screensaverPreset = 'preset-brand'
         nodeIntegration: false,
       },
     })
-    win.setAlwaysOnTop(true, 'screen-saver')
+    setPrivacyCurtainLevel(win)
     win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
     win.setIgnoreMouseEvents(true)
     win.setContentProtection(true)
     const html = `<!doctype html><html><body style="margin:0;width:100vw;height:100vh;background:${bgStyle};color:#e5e7eb;display:flex;flex-direction:column;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,sans-serif;user-select:none;">
       <div style="padding:18px 28px;border-radius:16px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);text-align:center;">
-        <div style="font-size:18px;font-weight:600;margin-bottom:8px;">${titleText}</div>
-        <div style="font-size:13px;color:#9ca3af;">北极星 Polaris 正在远程操作此电脑，本地屏幕已隐藏</div>
-        <div style="font-size:12px;color:#60a5fa;margin-top:10px;">按 ${formatUnlockShortcutLabel(mainState.localUnlockShortcut)} 可强制本地退出隐私屏</div>
+        <div id="er-priv-title" style="font-size:18px;font-weight:600;margin-bottom:8px;">${titleText}</div>
+        <div style="font-size:13px;color:#9ca3af;">${subText}</div>
+        <div id="er-priv-hint" style="font-size:12px;color:#60a5fa;margin-top:10px;">${hintText}</div>
       </div>
     </body></html>`
     win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
-    privacyWindows.push(win)
+    privacyWindowsByDisplayId.set(disp.id, win)
   }
 
+  privacyWindows = Array.from(privacyWindowsByDisplayId.values())
   registerPrivacyUnlockHotkey()
+
+  if (!privacyLevelGuardTimer) {
+    privacyLevelGuardTimer = setInterval(() => {
+      if (!mainState.privacyConfig || mainState.privacyConfig.mode === 'off') {
+        clearInterval(privacyLevelGuardTimer)
+        privacyLevelGuardTimer = null
+        return
+      }
+      if (privacyPromptCheckBusy) return
+      privacyPromptCheckBusy = true
+      checkSystemPromptVisible((visible) => {
+        privacyPromptCheckBusy = false
+        privacySystemPromptVisible = visible
+        if (!mainState.privacyConfig || mainState.privacyConfig.mode === 'off') return
+        for (const win of privacyWindowsByDisplayId.values()) {
+          if (win && !win.isDestroyed()) {
+            setPrivacyCurtainLevel(win)
+            if (!visible) win.moveTop()
+          }
+        }
+      })
+    }, 1200)
+  }
 
   return { ok: true, active: true, mode, displayCount: privacyWindows.length }
 }
@@ -708,6 +888,11 @@ function createWindow() {
     },
   })
 
+  if (process.platform === 'win32') {
+    const win = mainWindow
+    win.once('ready-to-show', () => raiseWindowWin(win))
+  }
+
   mainWindow.on('hide', () => {
     mainState.powerState.hidden = true
     syncPowerMode()
@@ -757,10 +942,7 @@ function createWindow() {
 
   const mediaHandler = async (_request, callback) => {
     try {
-      const sources = await desktopCapturer.getSources({
-        types: ['screen'],
-        thumbnailSize: { width: 1, height: 1 },
-      })
+      const sources = await listScreenSourcesGated({ desktopCapturer, screen })
       const target = sources[mainState.selectedMonitorIndex] || sources[0]
       if (target) {
         if (process.platform === 'win32') {
@@ -821,6 +1003,7 @@ async function bootMultiTierServices() {
 
     embeddedService = new subs.svcMod.EasyRemoteService({ signalBaseUrl: httpSignal })
     await embeddedService.start({ spawnHost: false })
+    await hostAgent.startLocalLanHost()
   } catch (err) {
     console.warn('[EasyRemote Service Boot] non-fatal warning:', err?.message || err)
   }
@@ -844,6 +1027,27 @@ app.whenReady().then(async () => {
     onChromeStopped: (info) => {
       broadcastToRenderers(IPC_EVENTS.CHROME_STOPPED, info)
     },
+    onPluginSessionFrame: (frame) => {
+      broadcastToRenderers(IPC_EVENTS.PLUGIN_SESSION_FRAME, frame)
+    },
+    onPluginSessionTerminal: (payload) => {
+      broadcastToRenderers(IPC_EVENTS.PLUGIN_SESSION_TERMINAL, payload)
+    },
+    onPluginSessionState: (state) => {
+      broadcastToRenderers(IPC_EVENTS.PLUGIN_SESSION_STATE, state)
+    },
+    onPluginSessionStopped: (info) => {
+      broadcastToRenderers(IPC_EVENTS.PLUGIN_SESSION_STOPPED, info)
+    },
+    onPluginLog: (entry) => {
+      broadcastToRenderers(IPC_EVENTS.PLUGIN_LOG, entry)
+    },
+    onLanPairCompleted: (info) => {
+      broadcastToRenderers(IPC_EVENTS.LAN_PAIR_COMPLETED, info)
+    },
+    onTvControlChanged: (info) => {
+      broadcastToRenderers(IPC_EVENTS.TV_CONTROL_CHANGED, info)
+    },
     onPortData: (connId, base64) => {
       broadcastToRenderers(IPC_EVENTS.REMOTE_PORT_DATA, { connId, base64 })
     },
@@ -858,6 +1062,10 @@ app.whenReady().then(async () => {
   await bootMultiTierServices()
   createTray()
   createWindow()
+  // NAS P2: unmount shares a crashed previous run left behind (once things have settled).
+  setTimeout(() => {
+    void hostAgent?.nasCleanupLeftovers?.().catch(() => {})
+  }, 8000)
 
   polarisUpdater = createPolarisUpdater({
     app,
@@ -888,6 +1096,7 @@ app.whenReady().then(async () => {
     closeDrawOverlay,
     updateClipboardMonitor,
     syncSecondScreenWakeLock,
+    syncPowerSaveBlocker,
     updateTrayStatus,
     updater: polarisUpdater,
   })
@@ -909,12 +1118,31 @@ app.whenReady().then(async () => {
   })
   powerMonitor.on('lock-screen', () => {
     mainState.powerState.screenLocked = true
-    syncPowerMode()
+    syncPowerMode(true)
   })
   powerMonitor.on('unlock-screen', () => {
     mainState.powerState.screenLocked = false
-    syncPowerMode()
+    syncPowerMode(true)
+    if (hostAgent?.mediaStreams && hostAgent.mediaStreams.size > 0) {
+      for (const streamId of hostAgent.mediaStreams.keys()) {
+        hostAgent.requestNativeKeyframe(streamId)
+      }
+    }
   })
+
+  const schedulePrivacyDisplaySync = () => {
+    if (!mainState.privacyConfig || mainState.privacyConfig.mode === 'off') return
+    if (privacyDisplaySyncTimer) clearTimeout(privacyDisplaySyncTimer)
+    privacyDisplaySyncTimer = setTimeout(() => {
+      privacyDisplaySyncTimer = null
+      if (mainState.privacyConfig && mainState.privacyConfig.mode !== 'off') {
+        showPrivacyCurtain(mainState.privacyConfig)
+      }
+    }, 150)
+  }
+  screen.on('display-added', schedulePrivacyDisplaySync)
+  screen.on('display-removed', schedulePrivacyDisplaySync)
+  screen.on('display-metrics-changed', schedulePrivacyDisplaySync)
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
@@ -955,14 +1183,20 @@ app.on('before-quit', async () => {
   pipWindows.clear()
   clipboardSyncSubscribers.clear()
   updateClipboardMonitor()
+  for (const vdId of Array.from(activeVirtualDisplayIds)) {
+    await hostAgent?.removeVirtualDisplay?.(vdId).catch(() => {})
+  }
+  activeVirtualDisplayIds.clear()
   await hostAgent?.dispose()
   embeddedService?.stop()
   embeddedDaemon?.stop()
-  activeVirtualDisplayIds.clear()
-  syncSecondScreenWakeLock()
+  mainState.preventSleepRequested = false
+  syncPowerSaveBlocker()
   if (mainState.sleepBlockerId !== null && powerSaveBlocker.isStarted(mainState.sleepBlockerId)) {
     powerSaveBlocker.stop(mainState.sleepBlockerId)
   }
+  mainState.sleepBlockerId = null
+  mainState.sleepBlockerMode = null
 })
 
 app.on('window-all-closed', () => {

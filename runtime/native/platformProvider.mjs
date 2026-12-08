@@ -113,16 +113,29 @@ registerPlatformProvider('darwin', ({ appRoot }) => ({
 registerPlatformProvider('win32', ({ appRoot }) => ({
   platform: 'win32',
   capabilities() {
+    const binDir = path.join(appRoot, 'native', 'bin')
+    const winEngineExists = fs.existsSync(path.join(binDir, 'easyremote-win-engine.exe'))
+    const winInputExists = fs.existsSync(path.join(binDir, 'easyremote-win-input.exe'))
     return {
       nativeAddon: false,
-      mediaEngine: false,
+      mediaEngine: winEngineExists,
+      nativeInputHelper: winInputExists,
       virtualDisplay: false,
-      displayServer: 'win32-dxgi-sendinput',
+      displayServer: 'win32-dxgi-mf-sendinput',
       credentialStore: 'win32-dpapi',
-      helperMode: 'windows-powershell-serve',
+      helperMode: winInputExists ? 'windows-native-sendinput' : 'windows-powershell-serve',
     }
   },
   getHelperLaunchSpec(root = appRoot) {
+    const winInputBin = path.join(root, 'native', 'bin', 'easyremote-win-input.exe')
+    if (fs.existsSync(winInputBin)) {
+      return {
+        bin: winInputBin,
+        args: [],
+        mode: 'windows-native-sendinput',
+        exists: true,
+      }
+    }
     const psScript = path.join(root, 'native', 'windows', 'EasyRemoteWinHelper.ps1')
     return {
       bin: 'powershell.exe',
@@ -131,11 +144,13 @@ registerPlatformProvider('win32', ({ appRoot }) => ({
       exists: fs.existsSync(psScript),
     }
   },
-  getMediaEngineSpec() {
+  getMediaEngineSpec(root = appRoot) {
+    const winEngineBin = path.join(root, 'native', 'bin', 'easyremote-win-engine.exe')
     return {
-      available: false,
-      binPath: '',
-      engine: 'electron-dxgi-desktop-capturer',
+      available: fs.existsSync(winEngineBin),
+      binPath: winEngineBin,
+      engine: 'dxgi-mediafoundation-hw',
+      fallbackEngine: 'electron-dxgi-desktop-capturer',
     }
   },
   normalizeInputCommand(cmd) {

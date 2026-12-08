@@ -1,12 +1,16 @@
 #!/usr/bin/env node
+import { readFileSync } from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { WebSocket } from 'ws'
 import { loadConfig, saveConfig } from '../shared/configStore.mjs'
 import { evaluateStreamerPolicy } from '../shared/streamerPolicy.mjs'
 import { DAEMON_SOCKET_PATH } from '../runtime/daemon.mjs'
 import { SERVICE_CONTROLLER_SOCK } from '../runtime/service.mjs'
+import { PluginManager } from '../runtime/subsystems/pluginManager.mjs'
 import { detectSystemProxy, testProxy } from '../runtime/subsystems/proxyManager.mjs'
 import { collectSystemMetrics } from '../runtime/subsystems/systemMetrics.mjs'
 import { TmuxController } from '../runtime/subsystems/tmuxController.mjs'
@@ -155,6 +159,7 @@ async function createRemoteBridge(wsUrl) {
   const exitListeners = new Set()
   const eventListeners = new Set()
   let latestPeers = []
+  let endpointHost = false
 
   await new Promise((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error(`连接信令超时: ${wsUrl}`)), 6000)
@@ -191,7 +196,17 @@ async function createRemoteBridge(wsUrl) {
       } catch {
         return
       }
+      // A device endpoint (P5+) describes only its own device in `registered.host` / `host:update`; its single-entry
+      // `peers:list` is a compatibility copy that P8 removes. A hub (cloud or self-hosted) sends `peers:list`.
+      if ((msg.type === 'registered' || msg.type === 'host:update') && msg.host?.clientId) {
+        endpointHost = true
+        latestPeers = [msg.host]
+        clearTimeout(timeout)
+        resolve()
+        return
+      }
       if (msg.type === 'peers:list' && Array.isArray(msg.peers)) {
+        if (endpointHost) return
         latestPeers = msg.peers
         clearTimeout(timeout)
         resolve()
@@ -789,6 +804,9 @@ SUBCOMMANDS:
   chrome -d <target> close <targetId> Close a remote Chrome tab
   chrome -d <target> tunnel [--port 9222]
                                       Expose remote Chrome CDP over local TCP port
+  plugin list                         List built-in and user-installed PUPP v1 plugins
+  plugin init <id> [--name <name>] [--runtime node|python3]
+                                      Scaffold a new developer plugin under ~/.easyremote/plugins
 `)
     return
   }
@@ -809,12 +827,15 @@ SUBCOMMANDS:
   }
 
   if (cmd === 'version' || cmd === '--version') {
+    const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+    const [major, minor, patch] = version.split('.').map(Number)
+    const build = major * 10000 + minor * 100 + patch
     const policy = evaluateStreamerPolicy()
     return printOut({
       ok: true,
       name: 'EasyRemote',
-      version: '4.46.0',
-      build: 630,
+      version,
+      build,
       policyVersion: policy.configVersion,
       platform: process.platform,
       arch: process.arch,
@@ -901,6 +922,65 @@ SUBCOMMANDS:
 
   if (cmd === 'proxy' && sub === 'test') {
     return printOut(await testProxy({ host: arg3, port: arg4 }))
+  }
+
+  if (cmd === 'plugin') {
+    const cliDir = path.dirname(fileURLToPath(import.meta.url))
+    const repoRoot = path.resolve(cliDir, '..')
+    const manager = new PluginManager({
+      appRoot: repoRoot,
+      builtinPluginsDir: path.join(repoRoot, 'plugins'),
+    })
+    try {
+      if (sub === 'list') {
+        const res = manager.listPlugins()
+        return printOut({
+          ok: true,
+          userPluginsDir: res.userPluginsDir,
+          count: res.plugins.length,
+          plugins: res.plugins.map((p) => ({
+            id: p.id,
+            name: p.name,
+            version: p.version,
+            category: p.category,
+            driverType: p.driverType,
+            runtime: p.runtime,
+            enabled: p.enabled,
+            isBuiltin: p.isBuiltin,
+          })),
+        })
+      }
+      if (sub === 'init') {
+        const readArg = (name) => {
+          const idx = rawArgs.indexOf(name)
+          return idx >= 0 && idx + 1 < rawArgs.length ? rawArgs[idx + 1] : undefined
+        }
+        const pluginId = String(arg3 || readArg('--id') || '').trim()
+        if (!pluginId) {
+          console.error('Usage: easyremote-cli plugin init <plugin-id> [--name <name>] [--runtime node|python3]')
+          process.exit(1)
+        }
+        const res = manager.scaffoldPlugin({
+          id: pluginId,
+          name: readArg('--name') || `Polaris 插件 (${pluginId})`,
+          runtime: readArg('--runtime') || 'node',
+          category: readArg('--category') || 'custom',
+          driverType: readArg('--driver') || 'stdio-driver',
+          targetUrl: readArg('--url') || 'http://127.0.0.1:8080',
+        })
+        if (!res?.ok) {
+          console.error(res?.error || 'Scaffold failed')
+          process.exit(1)
+        }
+        return printOut({
+          ok: true,
+          pluginDir: res.pluginDir,
+          pluginId: res.plugin?.id,
+        })
+      }
+    } finally {
+      manager.dispose()
+    }
   }
 
   console.error(`Unknown command: ${positionals.join(' ')}`)

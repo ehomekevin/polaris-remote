@@ -24,6 +24,33 @@ APP_BUNDLE="$OUT_DIR/Polaris.app"
 ZIP_BUNDLE="$OUT_DIR/Polaris-macOS-arm64.zip"
 RESOURCES_APP="$APP_BUNDLE/Contents/Resources/app"
 DEFAULT_CLOUD_SIGNAL="${VITE_DEFAULT_SIGNALING_URL:-ws://localhost:9446}"
+REQUESTED_EDITION="$(printf '%s' "${POLARIS_EDITION:-auto}" | tr '[:upper:]' '[:lower:]')"
+
+case "$REQUESTED_EDITION" in
+  ""|auto)
+    if [ -d "$ROOT_DIR/private/commercial" ]; then
+      RESOLVED_EDITION="commercial"
+    else
+      RESOLVED_EDITION="community"
+    fi
+    ;;
+  commercial)
+    if [ ! -d "$ROOT_DIR/private/commercial" ]; then
+      echo "错误：已指定 POLARIS_EDITION=commercial，但未找到 $ROOT_DIR/private/commercial"
+      exit 1
+    fi
+    RESOLVED_EDITION="commercial"
+    ;;
+  community)
+    RESOLVED_EDITION="community"
+    ;;
+  *)
+    echo "错误：无效的 POLARIS_EDITION='$REQUESTED_EDITION'（可选: community | commercial | auto）"
+    exit 1
+    ;;
+esac
+
+echo "构建版本模式: $RESOLVED_EDITION"
 
 if [ ! -f "$ELECTRON_APP/Contents/Info.plist" ] || [ ! -d "$ELECTRON_APP/Contents/Frameworks" ] || [ ! -x "$ELECTRON_APP/Contents/MacOS/Electron" ]; then
   echo "Electron.app 不完整或未下载：$ELECTRON_APP"
@@ -33,7 +60,32 @@ fi
 echo "1) 构建原生媒体与输入辅助二进制..."
 npm run build:native
 
-echo "2) 构建前端生产包 (默认云端信令: $DEFAULT_CLOUD_SIGNAL)..."
+echo "1b) 校验原生二进制最低兼容 macOS 版本 (minos <= 13.0)..."
+for bin in \
+  "$ROOT_DIR/native/bin/easyremote_input.node" \
+  "$ROOT_DIR/native/bin/easyremote-input-helper" \
+  "$ROOT_DIR/native/bin/easyremote-media-engine" \
+  "$ROOT_DIR/native/bin/easyremote-terminal-host"; do
+  [ -f "$bin" ] || continue
+  minos="$(otool -l "$bin" | awk '/cmd LC_BUILD_VERSION/{f=1} f && $1=="minos"{print $2; exit}')"
+  if [ -z "$minos" ]; then
+    echo "错误：$bin 缺少 LC_BUILD_VERSION minos 字段，拒绝打包！"
+    exit 1
+  fi
+  major="${minos%%.*}"
+  if [ "$major" -gt 13 ]; then
+    echo "错误：$bin 部署目标为 macOS $minos（高于 13.0），会导致旧版 macOS 启动闪退/黑屏，拒绝打包！"
+    exit 1
+  fi
+  echo "  [OK] $(basename "$bin") -> minos $minos"
+done
+
+echo "1c) 校验原生媒体引擎可在本机 dyld 正常启动 (--probe)..."
+"$ROOT_DIR/native/bin/easyremote-media-engine" --probe >/dev/null
+echo "  [OK] easyremote-media-engine --probe"
+
+echo "2) 构建前端生产包 (版本: $RESOLVED_EDITION · 默认云端信令: $DEFAULT_CLOUD_SIGNAL)..."
+POLARIS_EDITION="$RESOLVED_EDITION" \
 VITE_DEFAULT_SIGNALING_URL="$DEFAULT_CLOUD_SIGNAL" \
 VITE_ALIYUN_SIGNALING_URL="${VITE_ALIYUN_SIGNALING_URL:-}" \
 VITE_TURN_URL="${VITE_TURN_URL:-}" \
@@ -47,13 +99,13 @@ ditto "$ELECTRON_APP" "$APP_BUNDLE"
 rm -rf "$APP_BUNDLE/Contents/Resources/default_app.asar"
 mkdir -p "$RESOURCES_APP"
 
-for item in package.json dist electron runtime server shared config; do
+for item in package.json dist electron runtime server shared config plugins; do
   if [ -e "$ROOT_DIR/$item" ]; then
     ditto "$ROOT_DIR/$item" "$RESOURCES_APP/$item"
   fi
 done
 
-if [ -d "$ROOT_DIR/private/commercial" ]; then
+if [ "$RESOLVED_EDITION" = "commercial" ] && [ -d "$ROOT_DIR/private/commercial" ]; then
   mkdir -p "$RESOURCES_APP/private"
   ditto "$ROOT_DIR/private/commercial" "$RESOURCES_APP/private/commercial"
 fi
@@ -150,6 +202,11 @@ PLIST="$APP_BUNDLE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIconFile electron.icns" "$PLIST" || true
 /usr/libexec/PlistBuddy -c "Add :NSScreenCaptureUsageDescription string '北极星 Polaris 需要屏幕录制权限以推送远程桌面和无线副屏画面。'" "$PLIST" 2>/dev/null || true
 /usr/libexec/PlistBuddy -c "Add :NSAudioCaptureUsageDescription string '北极星 Polaris 需要采集系统音频以回传被控端声音。'" "$PLIST" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Delete :NSBluetoothAlwaysUsageDescription" "$PLIST" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Delete :NSBluetoothPeripheralUsageDescription" "$PLIST" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Delete :NSCameraUsageDescription" "$PLIST" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :NSSupportsAutomaticGraphicsSwitching bool true" "$PLIST" 2>/dev/null || \
+  /usr/libexec/PlistBuddy -c "Set :NSSupportsAutomaticGraphicsSwitching true" "$PLIST" 2>/dev/null || true
 
 echo "4) Ad-hoc 代码签名..."
 codesign --force --deep --sign - "$APP_BUNDLE"

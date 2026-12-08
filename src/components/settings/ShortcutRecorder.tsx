@@ -1,19 +1,25 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { RotateCcw } from 'lucide-react'
+import { IS_MAC_UI } from '../../utils/platformKeys'
+
+// Modifier glyphs are macOS conventions; elsewhere show the names printed on the keys.
+const MODIFIER_DISPLAY: Record<string, string> = IS_MAC_UI
+  ? { meta: '⌘', cmdOrCtrl: '⌘', ctrl: '⌃', alt: '⌥', shift: '⇧' }
+  : { meta: 'Win', cmdOrCtrl: 'Ctrl', ctrl: 'Ctrl', alt: 'Alt', shift: 'Shift' }
 
 const TOKEN_DISPLAY_MAP: Record<string, string> = {
-  command: '⌘',
-  cmd: '⌘',
-  meta: '⌘',
-  super: '⌘',
-  commandorcontrol: '⌘',
-  cmdorctrl: '⌘',
-  control: '⌃',
-  ctrl: '⌃',
-  option: '⌥',
-  opt: '⌥',
-  alt: '⌥',
-  shift: '⇧',
+  command: MODIFIER_DISPLAY.meta,
+  cmd: MODIFIER_DISPLAY.meta,
+  meta: MODIFIER_DISPLAY.meta,
+  super: MODIFIER_DISPLAY.meta,
+  commandorcontrol: MODIFIER_DISPLAY.cmdOrCtrl,
+  cmdorctrl: MODIFIER_DISPLAY.cmdOrCtrl,
+  control: MODIFIER_DISPLAY.ctrl,
+  ctrl: MODIFIER_DISPLAY.ctrl,
+  option: MODIFIER_DISPLAY.alt,
+  opt: MODIFIER_DISPLAY.alt,
+  alt: MODIFIER_DISPLAY.alt,
+  shift: MODIFIER_DISPLAY.shift,
   enter: '↵',
   return: '↵',
   escape: 'Esc',
@@ -149,7 +155,7 @@ export const ShortcutRecorder: React.FC<ShortcutRecorderProps> = ({
       if (e.metaKey) mods.push('Command')
 
       if (mods.length === 0 && mainKey.length === 1) {
-        setConflictHint('请至少搭配一个修饰键（⌘ / ⌃ / ⌥ / ⇧）')
+        setConflictHint(`请至少搭配一个修饰键（${[MODIFIER_DISPLAY.meta, MODIFIER_DISPLAY.ctrl, MODIFIER_DISPLAY.alt, MODIFIER_DISPLAY.shift].join(' / ')}）`)
         return
       }
 

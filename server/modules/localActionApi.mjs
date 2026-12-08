@@ -45,6 +45,10 @@ export function createLocalActionApi({
   sendJson,
   sendHttpJson,
   readBodyJson,
+  /** Hub-specific lookups (LocalLanHost injects its IPC self peer); default: this server's peer table. */
+  findLocalUi = null,
+  getPeer = null,
+  listPeers = null,
 }) {
   const localActionToken = ensureLocalActionToken()
   const pendingLocalActions = new Map()
@@ -59,7 +63,16 @@ export function createLocalActionApi({
     return false
   }
 
+  const lookupPeer = getPeer || ((clientId) => peersByClientId.get(clientId) || null)
+  const allPeers = listPeers || (() => Array.from(peersByClientId.values()))
+
+  /** Hub-side facts about the target, or nothing when the hub does not know it (the app resolves it itself). */
+  function describeTarget(peer) {
+    return peer && !peer.unresolved ? sanitizePeer(peer) : undefined
+  }
+
   function findLocalElectronPeer() {
+    if (findLocalUi) return findLocalUi()
     const lanSet = new Set(getLanIps())
     const candidates = Array.from(peersByClientId.values()).filter(
       (p) => !p.ephemeral && p.runtime === 'electron' && p.ws?.readyState === p.ws?.OPEN
@@ -134,7 +147,7 @@ export function createLocalActionApi({
   async function handleLocalActionHttpRoutes(req, res, pathname, reqUrl) {
     if (!pathname.startsWith('/api/v1/local/')) return false
 
-    if (!isLoopbackRequest(req)) {
+    if (!isLoopbackRequest(req) || req.headers.origin) {
       sendHttpJson(res, 403, {
         ok: false,
         code: 'LOOPBACK_ONLY',
@@ -152,7 +165,7 @@ export function createLocalActionApi({
     }
 
     if (pathname === API_PATHS.LOCAL_DEVICES && req.method === 'GET') {
-      const devices = Array.from(peersByClientId.values())
+      const devices = allPeers()
         .filter((p) => !p.ephemeral)
         .map(sanitizePeer)
       sendHttpJson(res, 200, {
@@ -184,7 +197,7 @@ export function createLocalActionApi({
         })
         return true
       }
-      const targetPeer = peersByClientId.get(clientId)
+      const targetPeer = lookupPeer(clientId)
       if (!targetPeer || targetPeer.ephemeral) {
         sendHttpJson(res, 404, {
           ok: false,
@@ -196,7 +209,7 @@ export function createLocalActionApi({
       const resAction = await dispatchLocalActionToElectron('open_window', {
         kind,
         clientId,
-        device: sanitizePeer(targetPeer),
+        device: describeTarget(targetPeer),
       })
       sendHttpJson(res, resAction.ok ? 200 : resAction.status || 500, resAction)
       return true
@@ -234,7 +247,7 @@ export function createLocalActionApi({
         })
         return true
       }
-      const targetPeer = peersByClientId.get(clientId)
+      const targetPeer = lookupPeer(clientId)
       if (!targetPeer || targetPeer.ephemeral) {
         sendHttpJson(res, 404, {
           ok: false,
@@ -249,7 +262,7 @@ export function createLocalActionApi({
         localPort,
         remoteHost,
         name,
-        device: sanitizePeer(targetPeer),
+        device: describeTarget(targetPeer),
       })
       sendHttpJson(res, resAction.ok ? 200 : resAction.status || 500, resAction)
       return true
@@ -259,8 +272,18 @@ export function createLocalActionApi({
     return true
   }
 
+  /** Fails every waiting action at once (the local app went away), instead of letting each time out. */
+  function failPendingLocalActions(code = 'LOCAL_ELECTRON_OFFLINE') {
+    for (const [requestId, pending] of pendingLocalActions) {
+      clearTimeout(pending.timer)
+      pendingLocalActions.delete(requestId)
+      pending.resolve({ ok: false, status: 503, code, error: '本机 EasyRemote 界面已断开' })
+    }
+  }
+
   return {
     handleLocalActionResponse,
     handleLocalActionHttpRoutes,
+    failPendingLocalActions,
   }
 }

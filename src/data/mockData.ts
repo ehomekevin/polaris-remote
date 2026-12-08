@@ -39,7 +39,7 @@ export const INITIAL_LOCAL_FILES: FileNode[] = []
 
 export const INITIAL_REMOTE_FILES: FileNode[] = []
 
-const ENV_DEFAULT_SIGNALING = String((import.meta as any)?.env?.VITE_DEFAULT_SIGNALING_URL || '').trim()
+const ENV_DEFAULT_SIGNALING = String(import.meta.env.VITE_DEFAULT_SIGNALING_URL || '').trim()
 
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'light',
@@ -76,11 +76,21 @@ export const DEFAULT_SETTINGS: AppSettings = {
   clientSecurityLockUnlocked: true,
   defaultPrivacyMode: 'blank',
   defaultAutoLock: true,
+  networkMode: 'cloud',
+  allowLanDiscovery: true,
+  cloudSignalingUrl: ENV_DEFAULT_SIGNALING || DEFAULT_LOCAL_SIGNALING_URL,
+  cloudMeshOverlay: true,
+  tailscaleSyncToList: true,
+  tailscalePriorityMedia: true,
+  zeroServerWanBridge: 'tailscale',
+  zeroServerBlindUrl: '',
+  selfHostedSignalingUrl: '',
+  selfHostedSignalingToken: '',
   signalingUrl: ENV_DEFAULT_SIGNALING || DEFAULT_LOCAL_SIGNALING_URL,
   signalingToken: '',
   activeBackboneNodeId:
     ENV_DEFAULT_SIGNALING && !/localhost|127\.0\.0\.1/i.test(ENV_DEFAULT_SIGNALING) ? 'node-aliyun' : 'node-lan',
-  backboneNodes: resolveBackboneNodes((import.meta as any)?.env || {}),
+  backboneNodes: resolveBackboneNodes(import.meta.env),
   customRelayServers: [],
   preferCustomRelayFirst: true,
   proxyMode: 'none',

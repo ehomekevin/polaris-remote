@@ -20,7 +20,7 @@ export const PortMappingModal: React.FC = () => {
   const {
     portMappingDeviceId,
     closePortMapping,
-    devices,
+    findDevice,
     portMappings,
     addPortMapping,
     togglePortMapping,
@@ -37,7 +37,7 @@ export const PortMappingModal: React.FC = () => {
   const [scanError, setScanError] = useState('')
   const [discovered, setDiscovered] = useState<ScannedPortService[]>([])
 
-  const device = devices.find((d) => d.id === portMappingDeviceId)
+  const device = findDevice(portMappingDeviceId)
   const isTargetOnline = Boolean(device?.isLivePeer && device?.clientId)
   const canScanPorts = Boolean(
     isTargetOnline || (device?.isLocal && window.easyRemoteNative?.portScan)

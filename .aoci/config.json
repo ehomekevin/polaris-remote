@@ -275,6 +275,17 @@
         "created_by": "aoci-init",
         "order": 119,
         "enabled": true
+      },
+      {
+        "rule_id": "private-workspace-exclude",
+        "action": "exclude",
+        "pattern": "private/**",
+        "pattern_kind": "glob",
+        "reason": "private/仅存于私有仓且由repo:sync剥离；aoci.code.txt会原样同步到公开仓，索引其内容会泄露商业模块与运维信息",
+        "source": "user",
+        "created_by": "claude",
+        "order": 0,
+        "enabled": true
       }
     ]
   },

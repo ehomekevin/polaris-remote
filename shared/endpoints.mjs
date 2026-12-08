@@ -7,6 +7,13 @@ export const DEFAULT_ALIYUN_SIGNALING_URL = 'wss://relay.example.com/ws'
 export const DEFAULT_CF_SIGNALING_URL = ''
 export const DEFAULT_TURN_URL = ''
 
+export const DEFAULT_GITHUB_REPO = 'ehomekevin/polaris-remote'
+export const DEFAULT_RELEASE_DOWNLOAD_URL =
+  'https://github.com/ehomekevin/polaris-remote/releases/latest/download/Polaris-macOS-arm64.dmg'
+export const DEFAULT_RELEASES_PAGE_URL =
+  'https://github.com/ehomekevin/polaris-remote/releases/latest'
+export const DEFAULT_MARKETING_SITE_URL = 'https://polaris-remote.pages.dev'
+
 export const LEGACY_NODE_URL_SETS = {
   'node-aliyun': ['wss://ecs-relay.example.com/ws'],
   'node-cf': ['wss://easyremote-edge-relay.workers.dev/ws'],

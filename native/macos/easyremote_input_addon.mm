@@ -15,6 +15,18 @@
 #include <vector>
 
 static NSMutableDictionary<NSNumber*, id>* gVirtualDisplays = nil;
+// The virtual display the rest of the desktop currently mirrors (0 = none) and the displays mirroring it.
+static CGDirectDisplayID gMirrorMaster = 0;
+static std::vector<CGDirectDisplayID> gMirroredDisplays;
+
+// CGVirtualDisplay* is private SPI. Declaring its selectors lets ARC see the init family: an initializer consumes the
+// receiver and may return nil after freeing it. Calling them through a cast objc_msgSend hid that from ARC, which then
+// released the already-freed receiver whenever creation failed (SIGSEGV in objc_release).
+@interface NSObject (PolarisCGVirtualDisplaySPI)
+- (instancetype)initWithDescriptor:(id)descriptor;
+- (instancetype)initWithWidth:(unsigned int)width height:(unsigned int)height refreshRate:(double)refreshRate;
+- (BOOL)applySettings:(id)settings;
+@end
 static double gLastMouseX = -1.0;
 static double gLastMouseY = -1.0;
 static uint32_t gPressedButtonsMask = 0;
@@ -106,6 +118,39 @@ static void initVirtualDisplayStore() {
   dispatch_once(&onceToken, ^{
     gVirtualDisplays = [NSMutableDictionary dictionary];
   });
+}
+
+// Points every other display at `master` (on=true) or back to itself. Only displays this call mirrored are undone.
+static CGError configureMirrorsOfVirtualDisplay(CGDirectDisplayID master, bool on, std::vector<CGDirectDisplayID>* changed) {
+  std::vector<CGDirectDisplayID> targets;
+  if (on) {
+    uint32_t n = 0;
+    CGGetOnlineDisplayList(0, nullptr, &n);
+    std::vector<CGDirectDisplayID> online(n);
+    if (n > 0) CGGetOnlineDisplayList(n, online.data(), &n);
+    for (uint32_t i = 0; i < n; i++) {
+      CGDirectDisplayID d = online[i];
+      if (d == master) continue;
+      // Leave other virtual displays alone (second-screen displays, another Polaris instance's display).
+      if (CGDisplayVendorNumber(d) == 0x1337u || (gVirtualDisplays && gVirtualDisplays[@(d)])) continue;
+      targets.push_back(d);
+    }
+  } else {
+    targets = gMirroredDisplays;
+  }
+  if (targets.empty()) {
+    if (changed) changed->clear();
+    return kCGErrorSuccess;
+  }
+  CGDisplayConfigRef cfg = nullptr;
+  CGError err = CGBeginDisplayConfiguration(&cfg);
+  if (err != kCGErrorSuccess) return err;
+  for (CGDirectDisplayID d : targets) {
+    CGConfigureDisplayMirrorOfDisplay(cfg, d, on ? master : kCGNullDirectDisplay);
+  }
+  err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+  if (err == kCGErrorSuccess && changed) *changed = targets;
+  return err;
 }
 
 static CGDirectDisplayID pickDisplayID(int displayIndex, uint32_t explicitDisplayId = 0) {
@@ -234,36 +279,57 @@ static id buildVirtualDisplaySettings(int w, int h, double rr, BOOL hiDPI, NSArr
   Class modeCls = NSClassFromString(@"CGVirtualDisplayMode");
   Class settingsCls = NSClassFromString(@"CGVirtualDisplaySettings");
   if (!modeCls || !settingsCls) return nil;
-  int scaleMul = hiDPI ? 2 : 1;
+  // Keep hiDPI enabled on standard desktop displays so macOS System Settings -> Displays exposes
+  // real Retina scaling options (Larger Text / Default / 2K HiDPI / More Space / Native 4K) just like a physical monitor.
+  BOOL enableHiDPI = hiDPI || (std::max(w, h) >= 1920);
   NSMutableArray* modeSpecs = [NSMutableArray array];
   NSMutableSet* seenKeys = [NSMutableSet set];
-  [seenKeys addObject:[NSString stringWithFormat:@"%dx%d", w, h]];
-  [modeSpecs addObject:@[@(w), @(h)]];
+  auto addMode = [&](int mw, int mh) {
+    mw = std::min(3840, std::max(480, mw)) & ~1;
+    mh = std::min(3840, std::max(480, mh)) & ~1;
+    if (mw <= 0 || mh <= 0) return;
+    NSString* k = [NSString stringWithFormat:@"%dx%d", mw, mh];
+    if ([seenKeys containsObject:k]) return;
+    [seenKeys addObject:k];
+    [modeSpecs addObject:@[@(mw), @(mh)]];
+  };
+
+  addMode(w, h);
+  double aspect = (h > 0) ? ((double)w / (double)h) : (16.0 / 9.0);
+  BOOL isLandscape16x9 = (w >= h && std::fabs(aspect - (16.0 / 9.0)) < 0.09);
+  if (isLandscape16x9) {
+    // Full macOS 4K external monitor scaling ladder:
+    // 3840x2160 (1x native 4K), 3008x1692 (2x HiDPI), 2560x1440 (2x HiDPI), 1920x1080 (2x HiDPI = 4K),
+    // 1600x900 (2x HiDPI), 1280x720 (2x HiDPI = 2560x1440)
+    const int std16x9[][2] = {
+      {3840, 2160},
+      {3008, 1692},
+      {2560, 1440},
+      {1920, 1080},
+      {1600, 900},
+      {1280, 720}
+    };
+    for (size_t i = 0; i < sizeof(std16x9) / sizeof(std16x9[0]); i++) {
+      addMode(std16x9[i][0], std16x9[i][1]);
+    }
+  }
   if (extraModes) {
     for (id item in extraModes) {
       if (![item isKindOfClass:[NSDictionary class]]) continue;
       int ew = [item[@"width"] respondsToSelector:@selector(intValue)] ? [item[@"width"] intValue] : 0;
       int eh = [item[@"height"] respondsToSelector:@selector(intValue)] ? [item[@"height"] intValue] : 0;
-      ew = std::min(3840, std::max(480, ew)) & ~1;
-      eh = std::min(3840, std::max(480, eh)) & ~1;
-      if (ew * scaleMul > 4096 || eh * scaleMul > 4096) continue;
-      NSString* k = [NSString stringWithFormat:@"%dx%d", ew, eh];
-      if ([seenKeys containsObject:k]) continue;
-      [seenKeys addObject:k];
-      [modeSpecs addObject:@[@(ew), @(eh)]];
+      addMode(ew, eh);
     }
   }
   NSMutableArray* modeObjs = [NSMutableArray array];
   for (NSArray* spec in modeSpecs) {
     unsigned int mw = (unsigned int)[spec[0] intValue];
     unsigned int mh = (unsigned int)[spec[1] intValue];
-    id mObj = ((id (*)(id, SEL, unsigned int, unsigned int, double))objc_msgSend)(
-      [modeCls alloc], NSSelectorFromString(@"initWithWidth:height:refreshRate:"), mw, mh, rr
-    );
+    id mObj = [[modeCls alloc] initWithWidth:mw height:mh refreshRate:rr];
     if (mObj) [modeObjs addObject:mObj];
   }
   id settings = [[settingsCls alloc] init];
-  [settings setValue:@(hiDPI ? 1 : 0) forKey:@"hiDPI"];
+  [settings setValue:@(enableHiDPI ? 1 : 0) forKey:@"hiDPI"];
   if (modeObjs.count > 0) {
     [settings setValue:modeObjs forKey:@"modes"];
   }
@@ -755,6 +821,19 @@ static std::string runCommandJson(const std::string& inputStr) {
       if (probe) CFRelease(probe);
 
       NSString* lastHash = [cmd[@"lastHash"] isKindOfClass:[NSString class]] ? cmd[@"lastHash"] : @"";
+      BOOL cursorVisible = CGCursorIsVisible() ? YES : NO;
+      if (!cursorVisible) {
+        NSString* hiddenHash = @"HIDDEN";
+        BOOL changed = ![hiddenHash isEqualToString:lastHash];
+        return [toJsonString(@{
+          @"ok": @YES,
+          @"changed": @(changed),
+          @"shapeHash": hiddenHash,
+          @"x": @(loc.x),
+          @"y": @(loc.y),
+          @"visible": @NO
+        }) UTF8String];
+      }
       NSCursor* cur = [NSCursor currentSystemCursor];
       if (!cur) {
         return [toJsonString(@{ @"ok": @YES, @"changed": @NO, @"visible": @NO }) UTF8String];
@@ -829,7 +908,7 @@ static std::string runCommandJson(const std::string& inputStr) {
       hval *= 1099511628211ULL;
       hval ^= (uint64_t)llround(outHy * 100);
       hval *= 1099511628211ULL;
-      NSString* shapeHash = [NSString stringWithFormat:@"%016llx", (unsigned long long)hval];
+      NSString* shapeHash = [NSString stringWithFormat:@"V_%016llx", (unsigned long long)hval];
 
       if (lastHash.length > 0 && [shapeHash isEqualToString:lastHash]) {
         return [toJsonString(@{
@@ -884,12 +963,11 @@ static std::string runCommandJson(const std::string& inputStr) {
       double rawRr = [cmd[@"refreshRate"] respondsToSelector:@selector(doubleValue)] ? [cmd[@"refreshRate"] doubleValue] : 60.0;
       double rr = (rawRr >= 90.0) ? 120.0 : 60.0;
       BOOL hiDPI = [cmd[@"hiDPI"] boolValue];
+      if (w * 2 > 6016 || h * 2 > 6016) {
+        hiDPI = NO;
+      }
       int scaleMul = hiDPI ? 2 : 1;
       int maxLogSide = std::max(w, h);
-      if (w * scaleMul > 4096 || h * scaleMul > 4096) {
-        hiDPI = NO;
-        scaleMul = 1;
-      }
 
       NSArray* extraModes = [cmd[@"extraModes"] isKindOfClass:[NSArray class]] ? cmd[@"extraModes"] : nil;
       if (extraModes) {
@@ -899,14 +977,17 @@ static std::string runCommandJson(const std::string& inputStr) {
           int eh = [item[@"height"] respondsToSelector:@selector(intValue)] ? [item[@"height"] intValue] : 0;
           ew = std::min(3840, std::max(480, ew)) & ~1;
           eh = std::min(3840, std::max(480, eh)) & ~1;
-          if (ew * scaleMul <= 4096 && eh * scaleMul <= 4096) {
+          if (ew * scaleMul <= 6016 && eh * scaleMul <= 6016) {
             maxLogSide = std::max(maxLogSide, std::max(ew, eh));
           }
         }
       }
-      // Symmetric max capacity accommodates both portrait & landscape on the same virtual display
-      int maxBound = std::min(4096, std::max(2560, maxLogSide * scaleMul));
-      NSString* vName = [cmd[@"name"] isKindOfClass:[NSString class]] ? cmd[@"name"] : @"EasyRemote Virtual Display";
+      // 6016px backing allows real macOS 4K Retina scaled modes (2560x1440@2x = 5120x2880, 3008x1692@2x = 6016x3384)
+      // while keeping 3840x2160 as 1x native 4K without allocating an 8K framebuffer.
+      double aspect = (h > 0) ? ((double)w / (double)h) : (16.0 / 9.0);
+      BOOL isLandscape16x9 = (w >= h && std::fabs(aspect - (16.0 / 9.0)) < 0.09);
+      int maxBound = isLandscape16x9 ? 6016 : std::min(6016, std::max(3840, maxLogSide * scaleMul));
+      NSString* vName = [cmd[@"name"] isKindOfClass:[NSString class]] ? cmd[@"name"] : @"Polaris 4K 虚拟扩展屏";
 
       Class descCls = NSClassFromString(@"CGVirtualDisplayDescriptor");
       Class dispCls = NSClassFromString(@"CGVirtualDisplay");
@@ -918,11 +999,39 @@ static std::string runCommandJson(const std::string& inputStr) {
       [desc setValue:vName forKey:@"name"];
       [desc setValue:@(maxBound) forKey:@"maxPixelsWide"];
       [desc setValue:@(maxBound) forKey:@"maxPixelsHigh"];
-      double sideMm = ((double)std::max(w, h) <= 1500.0) ? 280.0 : 480.0;
-      CGSize physSize = CGSizeMake(sideMm, sideMm);
+      // Match real display physical aspect ratio (e.g. 27" 16:9 4K monitor = 597x336mm) so macOS scales icons & fonts accurately.
+      double physWmm = 597.0;
+      double physHmm = 336.0;
+      if (w >= h) {
+        physWmm = (maxLogSide <= 1500 && !isLandscape16x9) ? 310.0 : 597.0;
+        physHmm = std::max(120.0, physWmm * ((double)h / (double)std::max(1, w)));
+      } else {
+        physHmm = 336.0;
+        physWmm = std::max(120.0, physHmm * ((double)w / (double)std::max(1, h)));
+      }
+      CGSize physSize = CGSizeMake(physWmm, physHmm);
       [desc setValue:[NSValue valueWithSize:NSSizeFromCGSize(physSize)] forKey:@"sizeInMillimeters"];
-      static uint32_t sVirtualSerial = 1;
-      uint32_t nextSerial = sVirtualSerial++;
+      // macOS refuses a second virtual display with the same vendor/product/serial (initWithDescriptor: returns nil),
+      // and every process used to start at serial 1, so a second Polaris instance (or a restart while the old one is
+      // still alive) could never create one. Seed the serial per process and skip any identity already online.
+      static uint32_t sVirtualSerial = 0;
+      if (sVirtualSerial == 0) sVirtualSerial = 1 + ((((uint32_t)getpid()) * 7919u) % 100000u) * 16u;
+      uint32_t nextSerial = 0;
+      {
+        uint32_t onlineN = 0;
+        CGGetOnlineDisplayList(0, nullptr, &onlineN);
+        std::vector<CGDirectDisplayID> online(onlineN);
+        if (onlineN > 0) CGGetOnlineDisplayList(onlineN, online.data(), &onlineN);
+        for (int guard = 0; guard < 64; guard++) {
+          uint32_t cand = sVirtualSerial++;
+          bool taken = false;
+          for (uint32_t i = 0; i < onlineN; i++) {
+            if (CGDisplayVendorNumber(online[i]) == 0x1337u && CGDisplaySerialNumber(online[i]) == cand) taken = true;
+          }
+          if (!taken) { nextSerial = cand; break; }
+        }
+        if (nextSerial == 0) nextSerial = sVirtualSerial++;
+      }
       [desc setValue:@(0x1337u) forKey:@"vendorID"];
       [desc setValue:@(0x4460u + (nextSerial % 200u)) forKey:@"productID"];
       [desc setValue:@(nextSerial) forKey:@"serialNum"];
@@ -934,13 +1043,11 @@ static std::string runCommandJson(const std::string& inputStr) {
         return [toJsonString(@{ @"ok": @NO, @"supported": @NO, @"error": @"CGVirtualDisplayMode private SPI unavailable" }) UTF8String];
       }
 
-      id vdisp = ((id (*)(id, SEL, id))objc_msgSend)(
-        [dispCls alloc], NSSelectorFromString(@"initWithDescriptor:"), desc
-      );
+      id vdisp = [[dispCls alloc] initWithDescriptor:desc];
       if (!vdisp) {
         return [toJsonString(@{ @"ok": @NO, @"supported": @YES, @"error": @"CGVirtualDisplay creation failed (requires App entitlement or macOS permission)" }) UTF8String];
       }
-      ((BOOL (*)(id, SEL, id))objc_msgSend)(vdisp, NSSelectorFromString(@"applySettings:"), settings);
+      [vdisp applySettings:settings];
       NSNumber* didNum = [vdisp valueForKey:@"displayID"];
       unsigned int did = didNum ? [didNum unsignedIntValue] : 0;
       if (did > 0) {
@@ -961,7 +1068,8 @@ static std::string runCommandJson(const std::string& inputStr) {
     if ([type isEqualToString:@"update_virtual_display_settings"]) {
       initVirtualDisplayStore();
       unsigned int did = [cmd[@"displayId"] respondsToSelector:@selector(unsignedIntValue)] ? [cmd[@"displayId"] unsignedIntValue] : 0;
-      if (did == 0 || did == CGMainDisplayID()) {
+      // The main display is refused unless it is one of ours: a mirrored controller display is the main display.
+      if (did == 0 || (did == CGMainDisplayID() && !(gVirtualDisplays && gVirtualDisplays[@(did)]))) {
         return [toJsonString(@{ @"ok": @NO, @"error": @"refuse_primary_display" }) UTF8String];
       }
       id vdisp = gVirtualDisplays[@(did)];
@@ -975,13 +1083,13 @@ static std::string runCommandJson(const std::string& inputStr) {
       double rawRr = [cmd[@"refreshRate"] respondsToSelector:@selector(doubleValue)] ? [cmd[@"refreshRate"] doubleValue] : 60.0;
       double rr = (rawRr >= 90.0) ? 120.0 : 60.0;
       BOOL hiDPI = [cmd[@"hiDPI"] respondsToSelector:@selector(boolValue)] ? [cmd[@"hiDPI"] boolValue] : YES;
-      if (w * (hiDPI ? 2 : 1) > 4096 || h * (hiDPI ? 2 : 1) > 4096) {
+      if (w * 2 > 6016 || h * 2 > 6016) {
         hiDPI = NO;
       }
       NSArray* extraModes = [cmd[@"extraModes"] isKindOfClass:[NSArray class]] ? cmd[@"extraModes"] : nil;
       id settings = buildVirtualDisplaySettings(w, h, rr, hiDPI, extraModes);
       BOOL applied = settings
-        ? ((BOOL (*)(id, SEL, id))objc_msgSend)(vdisp, NSSelectorFromString(@"applySettings:"), settings)
+        ? [vdisp applySettings:settings]
         : NO;
       return [toJsonString(@{
         @"ok": @(applied),
@@ -998,7 +1106,8 @@ static std::string runCommandJson(const std::string& inputStr) {
       int h = [cmd[@"height"] respondsToSelector:@selector(intValue)] ? [cmd[@"height"] intValue] : 0;
       BOOL hiDPI = [cmd[@"hiDPI"] boolValue];
 
-      if (did == 0 || did == CGMainDisplayID()) {
+      // The main display is refused unless it is one of ours: a mirrored controller display is the main display.
+      if (did == 0 || (did == CGMainDisplayID() && !(gVirtualDisplays && gVirtualDisplays[@(did)]))) {
         return [toJsonString(@{ @"ok": @NO, @"error": @"refuse_primary_display" }) UTF8String];
       }
 
@@ -1012,11 +1121,11 @@ static std::string runCommandJson(const std::string& inputStr) {
       }
 
       CFIndex count = CFArrayGetCount(modes);
-      if (hiDPI && w > 0 && h > 0) {
+      if (w > 0 && h > 0) {
         CGDisplayModeRef targetMode = nullptr;
-        CGDisplayModeRef fallbackGuiHi = nullptr;
-        CGDisplayModeRef fallbackAnyHi = nullptr;
-        CGDisplayModeRef closestSameOrientHi = nullptr;
+        CGDisplayModeRef fallbackGuiMatch = nullptr;
+        CGDisplayModeRef fallbackAnyMatch = nullptr;
+        CGDisplayModeRef closestSameOrient = nullptr;
         int bestDiff = INT_MAX;
         BOOL bestUsable = NO;
         BOOL wantLandscape = (w >= h);
@@ -1028,16 +1137,28 @@ static std::string runCommandJson(const std::string& inputStr) {
           size_t mh = CGDisplayModeGetHeight(m);
           size_t pw = CGDisplayModeGetPixelWidth(m);
           size_t ph = CGDisplayModeGetPixelHeight(m);
-          if (mw == (size_t)w && mh == (size_t)h && pw == (size_t)(w * 2) && ph == (size_t)(h * 2)) {
-            if (isUsable || !targetMode) targetMode = m;
-            if (isUsable) break;
-          }
-          if (mw == (size_t)w && mh == (size_t)h && pw > mw) {
-            if (isUsable && !fallbackGuiHi) fallbackGuiHi = m;
-            if (!fallbackAnyHi) fallbackAnyHi = m;
+          BOOL modeIsHiDPI = (pw > mw);
+          if (hiDPI) {
+            if (mw == (size_t)w && mh == (size_t)h && pw == (size_t)(w * 2) && ph == (size_t)(h * 2)) {
+              if (isUsable || !targetMode) targetMode = m;
+              if (isUsable) break;
+            }
+            if (mw == (size_t)w && mh == (size_t)h && modeIsHiDPI) {
+              if (isUsable && !fallbackGuiMatch) fallbackGuiMatch = m;
+              if (!fallbackAnyMatch) fallbackAnyMatch = m;
+            }
+          } else {
+            if (mw == (size_t)w && mh == (size_t)h && pw == (size_t)w && ph == (size_t)h) {
+              if (isUsable || !targetMode) targetMode = m;
+              if (isUsable) break;
+            }
+            if (mw == (size_t)w && mh == (size_t)h && !modeIsHiDPI) {
+              if (isUsable && !fallbackGuiMatch) fallbackGuiMatch = m;
+              if (!fallbackAnyMatch) fallbackAnyMatch = m;
+            }
           }
           BOOL modeLandscape = (mw >= mh);
-          if (pw > mw && modeLandscape == wantLandscape) {
+          if (modeIsHiDPI == hiDPI && modeLandscape == wantLandscape) {
             int dw = std::abs((int)mw - w);
             int dh = std::abs((int)mh - h);
             if (dw <= 140 && dh <= 140) {
@@ -1045,12 +1166,12 @@ static std::string runCommandJson(const std::string& inputStr) {
               if ((isUsable && !bestUsable) || (isUsable == bestUsable && diff < bestDiff)) {
                 bestDiff = diff;
                 bestUsable = isUsable;
-                closestSameOrientHi = m;
+                closestSameOrient = m;
               }
             }
           }
         }
-        if (!targetMode) targetMode = fallbackGuiHi ? fallbackGuiHi : (fallbackAnyHi ? fallbackAnyHi : closestSameOrientHi);
+        if (!targetMode) targetMode = fallbackGuiMatch ? fallbackGuiMatch : (fallbackAnyMatch ? fallbackAnyMatch : closestSameOrient);
         if (targetMode) {
           CGDisplayConfigRef cfg = nullptr;
           BOOL committed = NO;
@@ -1092,11 +1213,60 @@ static std::string runCommandJson(const std::string& inputStr) {
       }) UTF8String];
     }
 
+    if ([type isEqualToString:@"mirror_to_virtual_display"]) {
+      // Yosei-style: the device-shaped virtual display becomes the whole desktop (main display, menu bar, every
+      // window) and the physical displays mirror it, so the controller sees the user's desktop without black bars.
+      // Undone by unmirror / remove_virtual_display; macOS also undoes it when the display goes away with the process.
+      initVirtualDisplayStore();
+      unsigned int did = [cmd[@"displayId"] respondsToSelector:@selector(unsignedIntValue)] ? [cmd[@"displayId"] unsignedIntValue] : 0;
+      if (did == 0 || !gVirtualDisplays[@(did)]) {
+        return [toJsonString(@{ @"ok": @NO, @"error": @"virtual_display_not_found" }) UTF8String];
+      }
+      if (gMirrorMaster != 0 && gMirrorMaster != did) {
+        std::vector<CGDirectDisplayID> undone;
+        configureMirrorsOfVirtualDisplay(gMirrorMaster, false, &undone);
+        gMirroredDisplays.clear();
+        gMirrorMaster = 0;
+      }
+      std::vector<CGDirectDisplayID> changed;
+      CGError err = configureMirrorsOfVirtualDisplay((CGDirectDisplayID)did, true, &changed);
+      if (err != kCGErrorSuccess) {
+        return [toJsonString(@{ @"ok": @NO, @"error": @"mirror_failed", @"cgError": @((int)err) }) UTF8String];
+      }
+      gMirrorMaster = (CGDirectDisplayID)did;
+      gMirroredDisplays = changed;
+      NSMutableArray* mirrored = [NSMutableArray array];
+      for (CGDirectDisplayID d : changed) [mirrored addObject:@(d)];
+      return [toJsonString(@{
+        @"ok": @YES,
+        @"displayId": @(did),
+        @"mirrored": mirrored,
+        @"mainDisplayId": @(CGMainDisplayID())
+      }) UTF8String];
+    }
+
+    if ([type isEqualToString:@"unmirror_virtual_display"]) {
+      if (gMirrorMaster == 0) return [toJsonString(@{ @"ok": @YES, @"mirrored": @[] }) UTF8String];
+      std::vector<CGDirectDisplayID> undone;
+      CGError err = configureMirrorsOfVirtualDisplay(gMirrorMaster, false, &undone);
+      gMirroredDisplays.clear();
+      gMirrorMaster = 0;
+      return [toJsonString(@{ @"ok": @(err == kCGErrorSuccess), @"mainDisplayId": @(CGMainDisplayID()) }) UTF8String];
+    }
+
     if ([type isEqualToString:@"remove_virtual_display"]) {
       initVirtualDisplayStore();
-      if ([cmd[@"displayId"] respondsToSelector:@selector(unsignedIntValue)]) {
-        unsigned int did = [cmd[@"displayId"] unsignedIntValue];
-        [gVirtualDisplays removeObjectForKey:@(did)];
+      BOOL removeAll = ![cmd[@"displayId"] respondsToSelector:@selector(unsignedIntValue)];
+      unsigned int removedDid = removeAll ? 0 : [cmd[@"displayId"] unsignedIntValue];
+      if (gMirrorMaster != 0 && (removeAll || removedDid == gMirrorMaster)) {
+        // Give the physical displays their own desktop back before the master disappears.
+        std::vector<CGDirectDisplayID> undone;
+        configureMirrorsOfVirtualDisplay(gMirrorMaster, false, &undone);
+        gMirroredDisplays.clear();
+        gMirrorMaster = 0;
+      }
+      if (!removeAll) {
+        [gVirtualDisplays removeObjectForKey:@(removedDid)];
       } else {
         [gVirtualDisplays removeAllObjects];
       }
@@ -1159,6 +1329,141 @@ static std::string runCommandJson(const std::string& inputStr) {
         @"accessibility": axGranted ? @"granted" : @"denied",
         @"inputMonitoring": inputGranted ? @"granted" : @"denied"
       }) UTF8String];
+    }
+
+    if ([type isEqualToString:@"focus_window"]) {
+      int pid = [cmd[@"pid"] respondsToSelector:@selector(intValue)] ? [cmd[@"pid"] intValue] : 0;
+      NSString* appName = [cmd[@"appName"] isKindOfClass:[NSString class]] ? cmd[@"appName"] : @"";
+      NSRunningApplication* targetApp = nil;
+      if (pid > 0) {
+        targetApp = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+      }
+      if (!targetApp && appName.length > 0) {
+        for (NSRunningApplication* app in [[NSWorkspace sharedWorkspace] runningApplications]) {
+          if ([[app localizedName] isEqualToString:appName]) {
+            targetApp = app;
+            break;
+          }
+        }
+      }
+      BOOL focused = NO;
+      if (targetApp) {
+        focused = [targetApp activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+      }
+      return [toJsonString(@{
+        @"ok": @(focused),
+        @"focused": @(focused),
+        @"pid": @(targetApp ? targetApp.processIdentifier : pid),
+        @"trusted": @(trusted)
+      }) UTF8String];
+    }
+
+    if ([type isEqualToString:@"window_point_input"]) {
+      int pid = [cmd[@"pid"] respondsToSelector:@selector(intValue)] ? [cmd[@"pid"] intValue] : 0;
+      double winX = [cmd[@"winX"] respondsToSelector:@selector(doubleValue)] ? [cmd[@"winX"] doubleValue] : 0.0;
+      double winY = [cmd[@"winY"] respondsToSelector:@selector(doubleValue)] ? [cmd[@"winY"] doubleValue] : 0.0;
+      double winW = [cmd[@"winW"] respondsToSelector:@selector(doubleValue)] ? std::max(1.0, [cmd[@"winW"] doubleValue]) : 1280.0;
+      double winH = [cmd[@"winH"] respondsToSelector:@selector(doubleValue)] ? std::max(1.0, [cmd[@"winH"] doubleValue]) : 800.0;
+      double nx = [cmd[@"nx"] respondsToSelector:@selector(doubleValue)] ? std::min(1.0, std::max(0.0, [cmd[@"nx"] doubleValue])) : 0.5;
+      double ny = [cmd[@"ny"] respondsToSelector:@selector(doubleValue)] ? std::min(1.0, std::max(0.0, [cmd[@"ny"] doubleValue])) : 0.5;
+      NSString* kind = [cmd[@"kind"] isKindOfClass:[NSString class]] ? cmd[@"kind"] : @"mouse_move";
+      CGPoint pt = CGPointMake(winX + nx * winW, winY + ny * winH);
+
+      auto ensureFocus = [&]() {
+        if (pid > 0) {
+          NSRunningApplication* app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+          if (app && !app.isActive) {
+            [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+          }
+        }
+      };
+
+      if ([kind isEqualToString:@"mouse_move"]) {
+        NSString* dragging = [cmd[@"dragging"] isKindOfClass:[NSString class]] ? [cmd[@"dragging"] lowercaseString] : @"";
+        CGEventType evType = kCGEventMouseMoved;
+        CGMouseButton btn = kCGMouseButtonLeft;
+        if ([dragging isEqualToString:@"left"]) { evType = kCGEventLeftMouseDragged; btn = kCGMouseButtonLeft; }
+        else if ([dragging isEqualToString:@"right"]) { evType = kCGEventRightMouseDragged; btn = kCGMouseButtonRight; }
+        CGEventRef ev = CGEventCreateMouseEvent(nullptr, evType, pt, btn);
+        if (ev) {
+          CGEventPost(kCGHIDEventTap, ev);
+          CFRelease(ev);
+        }
+        return [toJsonString(@{ @"ok": @YES, @"trusted": @(trusted) }) UTF8String];
+      }
+
+      if ([kind isEqualToString:@"mouse_down"] || [kind isEqualToString:@"mouse_up"]) {
+        BOOL isDown = [kind isEqualToString:@"mouse_down"];
+        if (isDown) ensureFocus();
+        NSString* btnStr = [cmd[@"button"] isKindOfClass:[NSString class]] ? [cmd[@"button"] lowercaseString] : @"left";
+        CGMouseButton btn = [btnStr isEqualToString:@"right"] ? kCGMouseButtonRight : ([btnStr isEqualToString:@"middle"] ? kCGMouseButtonCenter : kCGMouseButtonLeft);
+        CGEventType evType = [btnStr isEqualToString:@"right"]
+          ? (isDown ? kCGEventRightMouseDown : kCGEventRightMouseUp)
+          : ([btnStr isEqualToString:@"middle"]
+              ? (isDown ? kCGEventOtherMouseDown : kCGEventOtherMouseUp)
+              : (isDown ? kCGEventLeftMouseDown : kCGEventLeftMouseUp));
+        if (isDown) {
+          CGEventRef moveEv = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+          if (moveEv) { CGEventPost(kCGHIDEventTap, moveEv); CFRelease(moveEv); }
+        }
+        CGEventRef ev = CGEventCreateMouseEvent(nullptr, evType, pt, btn);
+        if (ev) {
+          if ([btnStr isEqualToString:@"middle"]) CGEventSetIntegerValueField(ev, kCGMouseEventButtonNumber, 2);
+          CGEventPost(kCGHIDEventTap, ev);
+          CFRelease(ev);
+        }
+        return [toJsonString(@{ @"ok": @YES, @"trusted": @(trusted) }) UTF8String];
+      }
+
+      if ([kind isEqualToString:@"mouse_wheel"]) {
+        int32_t dy = [cmd[@"dy"] respondsToSelector:@selector(intValue)] ? [cmd[@"dy"] intValue] : 0;
+        int32_t dx = [cmd[@"dx"] respondsToSelector:@selector(intValue)] ? [cmd[@"dx"] intValue] : 0;
+        CGEventRef mv = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+        if (mv) { CGEventPost(kCGHIDEventTap, mv); CFRelease(mv); }
+        CGEventRef ev = CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitPixel, 2, dy, dx);
+        if (ev) {
+          CGEventSetLocation(ev, pt);
+          CGEventPost(kCGHIDEventTap, ev);
+          CFRelease(ev);
+        }
+        return [toJsonString(@{ @"ok": @YES, @"trusted": @(trusted) }) UTF8String];
+      }
+
+      if ([kind isEqualToString:@"key_event"]) {
+        ensureFocus();
+        NSString* codeStr = [cmd[@"code"] isKindOfClass:[NSString class]] ? cmd[@"code"] : @"";
+        int vk = keyCodeFromDOM(codeStr);
+        if (vk >= 0) {
+          NSString* action = [cmd[@"action"] isKindOfClass:[NSString class]] ? cmd[@"action"] : @"down";
+          bool down = ![action isEqualToString:@"up"];
+          NSArray* mods = [cmd[@"modifiers"] isKindOfClass:[NSArray class]] ? cmd[@"modifiers"] : @[];
+          postKey((CGKeyCode)vk, down, flagsFromArray(mods));
+          return [toJsonString(@{ @"ok": @YES, @"trusted": @(trusted) }) UTF8String];
+        }
+        return [toJsonString(@{ @"ok": @NO, @"error": @"unsupported_key_code", @"trusted": @(trusted) }) UTF8String];
+      }
+
+      if ([kind isEqualToString:@"text_input"]) {
+        ensureFocus();
+        NSString* text = [cmd[@"text"] isKindOfClass:[NSString class]] ? cmd[@"text"] : @"";
+        if (text.length > 0) {
+          std::vector<UniChar> chars(text.length);
+          [text getCharacters:chars.data() range:NSMakeRange(0, text.length)];
+          CGEventRef down = CGEventCreateKeyboardEvent(nullptr, 0, true);
+          CGEventRef up = CGEventCreateKeyboardEvent(nullptr, 0, false);
+          if (down && up) {
+            CGEventKeyboardSetUnicodeString(down, (UniCharCount)chars.size(), chars.data());
+            CGEventKeyboardSetUnicodeString(up, (UniCharCount)chars.size(), chars.data());
+            CGEventPost(kCGHIDEventTap, down);
+            CGEventPost(kCGHIDEventTap, up);
+          }
+          if (down) CFRelease(down);
+          if (up) CFRelease(up);
+        }
+        return [toJsonString(@{ @"ok": @YES, @"trusted": @(trusted) }) UTF8String];
+      }
+
+      return [toJsonString(@{ @"ok": @NO, @"error": @"unsupported_window_input_kind" }) UTF8String];
     }
 
     return "{\"ok\":false,\"error\":\"unknown_command\"}";

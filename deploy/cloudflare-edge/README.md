@@ -14,6 +14,14 @@
    ```bash
    npx wrangler secret put EASYREMOTE_AUTH_TOKEN
    ```
+   如需由边缘节点签发自建 coturn 的 TURN 凭据：
+   ```bash
+   npx wrangler secret put EASYREMOTE_TURN_URL      # 例如 turn:turn.your.domain:3478
+   npx wrangler secret put EASYREMOTE_TURN_SECRET   # coturn static-auth-secret
+   # 可选：coturn 已配置 TLS 证书时，同时下发 turns: 与 turn:?transport=tcp，零 UDP 客户端跨网才能走 TURN
+   npx wrangler secret put EASYREMOTE_TURN_TLS_PORT # 例如 5349
+   npx wrangler secret put EASYREMOTE_TURN_TLS_HOST # 可选：TURN_URL 用裸 IP 时填证书域名
+   ```
 3. 一键部署上线：
    ```bash
    npm run deploy

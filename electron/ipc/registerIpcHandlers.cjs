@@ -18,6 +18,11 @@ const {
   systemPreferences,
 } = require('electron')
 const { IPC_CHANNELS, IPC_EVENTS } = require('../../shared/ipcChannels.cjs')
+const { displayReconfigGate, listScreenSourcesGated } = require('../displayReconfigGate.cjs')
+
+// A removed virtual display is released this long after the request: the controller sends remove_virtual_display
+// right before session:close, and the host's capture teardown must be over before the display reconfigures.
+const VIRTUAL_DISPLAY_REMOVE_DEFER_MS = 1200
 
 /**
  * Registers all Electron main-process IPC handlers grouped by subsystem domain.
@@ -43,6 +48,7 @@ function registerIpcHandlers(deps) {
     closeDrawOverlay,
     updateClipboardMonitor,
     syncSecondScreenWakeLock,
+    syncPowerSaveBlocker,
     updateTrayStatus,
     updater,
   } = deps
@@ -206,6 +212,15 @@ function registerIpcHandlers(deps) {
     return subs.streamerPolicy.evaluateStreamerPolicy(opts || {})
   })
 
+  ipcMain.handle(IPC_CHANNELS.GET_UDP_POLICY, async (_ev, opts) => {
+    try {
+      const mod = await import('../../runtime/subsystems/tunDetector.mjs')
+      return await mod.getUdpPolicy({ force: Boolean(opts && opts.force) })
+    } catch (e) {
+      return { detected: 'uncertain', reason: 'detector_error' }
+    }
+  })
+
   ipcMain.handle(IPC_CHANNELS.DETECT_SYSTEM_PROXY, async () => {
     const subs = await getHostAgent().ensureSubsystems()
     return { ok: true, systemProxy: await subs.proxyManager.detectSystemProxy() }
@@ -240,16 +255,111 @@ function registerIpcHandlers(deps) {
     getHostAgent().discoverLanSignaling(opts || {})
   )
 
+  // D1b: only the main window may attach as this device's app on its own LAN hub. Messages for it go to that
+  // window alone (never broadcast); a destroyed or crashed renderer detaches.
+  const lanSelfAttachBySender = new WeakMap()
+  ipcMain.handle(IPC_CHANNELS.LAN_SELF_ATTACH, async (ev) => {
+    const win = getMainWindow()
+    if (!win || win.isDestroyed() || ev.sender !== win.webContents) return { ok: false, error: 'MAIN_WINDOW_ONLY' }
+    const sender = ev.sender
+    const box = { attachId: '' }
+    const res = await getHostAgent().lanSelfAttach({
+      deliver: (msg) => {
+        if (!sender.isDestroyed()) sender.send(IPC_EVENTS.LAN_SELF_MESSAGE, { attachId: box.attachId, msg })
+      },
+      onClosed: (reason) => {
+        if (!sender.isDestroyed()) sender.send(IPC_EVENTS.LAN_SELF_CLOSED, { attachId: box.attachId, reason })
+      },
+    })
+    if (!res?.ok) return res
+    box.attachId = res.attachId
+    if (!lanSelfAttachBySender.has(sender)) {
+      const detach = () => {
+        const cur = lanSelfAttachBySender.get(sender)
+        if (cur) getHostAgent().lanSelfDetach(cur, 'renderer_gone')
+      }
+      sender.once('destroyed', detach)
+      sender.once('render-process-gone', detach)
+    }
+    lanSelfAttachBySender.set(sender, res.attachId)
+    return res
+  })
+
+  ipcMain.handle(IPC_CHANNELS.LAN_SELF_SEND, (ev, attachId, msg) => {
+    if (lanSelfAttachBySender.get(ev.sender) !== attachId) return false
+    return getHostAgent().lanSelfSend(attachId, msg)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.LAN_SELF_DETACH, (ev, attachId) => {
+    if (lanSelfAttachBySender.get(ev.sender) !== attachId) return false
+    return getHostAgent().lanSelfDetach(attachId, 'renderer_detach')
+  })
+
+  ipcMain.handle(IPC_CHANNELS.LAN_HOST_STATUS, async () =>
+    getHostAgent().lanHostStatus()
+  )
+
+  ipcMain.handle(IPC_CHANNELS.LAN_SET_DISCOVERABLE, async (_ev, enabled) =>
+    getHostAgent().lanSetDiscoverable(Boolean(enabled))
+  )
+
+  ipcMain.handle(IPC_CHANNELS.LAN_CREATE_PAIR_CODE, async () =>
+    getHostAgent().lanCreatePairCode()
+  )
+
+  ipcMain.handle(IPC_CHANNELS.LAN_CLAIM_PAIR_CODE, async (_ev, opts) =>
+    getHostAgent().lanClaimPairCode(opts || {})
+  )
+
+  ipcMain.handle(IPC_CHANNELS.LAN_SECOND_SCREEN_SESSION, async (_ev, opts) =>
+    getHostAgent().lanSecondScreenSession(opts || {})
+  )
+
+  ipcMain.handle(IPC_CHANNELS.LAN_SECOND_SCREEN_RECEIVERS, async () => getHostAgent().lanSecondScreenReceivers())
+
+  ipcMain.handle(IPC_CHANNELS.LAN_SEARCH_TVS, async () => getHostAgent().lanSearchTvs())
+
+  ipcMain.handle(IPC_CHANNELS.LAN_INVITE_TV, async (_ev, address) => getHostAgent().lanInviteTv(String(address || '')))
+
+  // D4b: a paired TV controls this computer's main screen.
+  ipcMain.handle(IPC_CHANNELS.LAN_SET_RECEIVER_CONTROL, async (_ev, publicKeyHex, mode) =>
+    getHostAgent().lanSetReceiverControl(String(publicKeyHex || ''), mode === 'control' || mode === 'view' ? mode : null)
+  )
+  ipcMain.handle(IPC_CHANNELS.TV_CONTROL_STATE, async () => getHostAgent().tvControlState())
+  ipcMain.handle(IPC_CHANNELS.TV_CONTROL_STOP, async () => getHostAgent().tvControlStop())
+  ipcMain.handle(IPC_CHANNELS.TV_CONTROL_SET_MODE, async (_ev, mode) =>
+    getHostAgent().tvControlSetMode(mode === 'view' ? 'view' : 'control')
+  )
+  ipcMain.handle(IPC_CHANNELS.TV_CONTROL_SET_CONFIG, async (_ev, patch) => {
+    const p = patch && typeof patch === 'object' ? patch : {}
+    return getHostAgent().tvControlSetConfig({
+      ...(typeof p.allowTvControl === 'boolean' ? { allowTvControl: p.allowTvControl } : {}),
+      ...(typeof p.lockAfter === 'boolean' ? { lockAfter: p.lockAfter } : {}),
+    })
+  })
+
+  ipcMain.handle(IPC_CHANNELS.LAN_UPDATE_METADATA, async (_ev, patch) =>
+    getHostAgent().lanUpdateMetadata(patch || {})
+  )
+
+  ipcMain.handle(IPC_CHANNELS.NETWORK_DIAGNOSE, async (_ev, opts) =>
+    getHostAgent().networkDiagnose(opts || {})
+  )
+
   // ---------------------------------------------------------------------------
   // 2. Native Media, Capture, Displays & Window Controls
   // ---------------------------------------------------------------------------
-  ipcMain.handle(IPC_CHANNELS.START_NATIVE_MEDIA_STREAM, async (_ev, opts) =>
-    getHostAgent().startNativeMediaStream(opts || {})
-  )
+  ipcMain.handle(IPC_CHANNELS.START_NATIVE_MEDIA_STREAM, async (_ev, opts) => {
+    const res = await getHostAgent().startNativeMediaStream(opts || {})
+    syncPowerSaveBlocker?.()
+    return res
+  })
 
-  ipcMain.handle(IPC_CHANNELS.STOP_NATIVE_MEDIA_STREAM, async (_ev, streamId) =>
-    getHostAgent().stopNativeMediaStream(streamId)
-  )
+  ipcMain.handle(IPC_CHANNELS.STOP_NATIVE_MEDIA_STREAM, async (_ev, streamId) => {
+    const res = await getHostAgent().stopNativeMediaStream(streamId)
+    syncPowerSaveBlocker?.()
+    return res
+  })
 
   ipcMain.handle(IPC_CHANNELS.REQUEST_NATIVE_KEYFRAME, async (_ev, streamId) =>
     getHostAgent().requestNativeKeyframe(streamId)
@@ -312,20 +422,16 @@ function registerIpcHandlers(deps) {
 
   ipcMain.handle(IPC_CHANNELS.GET_CAPTURE_SOURCE_ID, async (_ev, targetDisplayId) => {
     try {
-      const wanted = Number(targetDisplayId || 0)
-      let sources = await desktopCapturer.getSources({
-        types: ['screen'],
-        thumbnailSize: { width: 1, height: 1 },
-      })
+      // A display the rest of the desktop mirrors is the only thing worth capturing while it exists.
+      const mirrored = Number(state.mirroredVirtualDisplayId || 0)
+      const wanted = Number(targetDisplayId || (mirrored && activeVirtualDisplayIds.has(mirrored) ? mirrored : 0))
+      let sources = await listScreenSourcesGated({ desktopCapturer, screen })
       let matchedTarget = false
       if (wanted > 0) {
         matchedTarget = sources.some((s) => s.display_id && String(s.display_id) === String(wanted))
         for (let attempt = 0; attempt < 10 && !matchedTarget; attempt++) {
           await new Promise((r) => setTimeout(r, 150))
-          sources = await desktopCapturer.getSources({
-            types: ['screen'],
-            thumbnailSize: { width: 1, height: 1 },
-          })
+          sources = await listScreenSourcesGated({ desktopCapturer, screen })
           matchedTarget = sources.some((s) => s.display_id && String(s.display_id) === String(wanted))
         }
       }
@@ -403,8 +509,9 @@ function registerIpcHandlers(deps) {
         }
       }
 
-      const sources = await desktopCapturer.getSources({
-        types: ['screen'],
+      const sources = await listScreenSourcesGated({
+        desktopCapturer,
+        screen,
         thumbnailSize: { width: thumbW, height: thumbH },
       })
       const target =
@@ -456,11 +563,71 @@ function registerIpcHandlers(deps) {
     }
   })
 
+  const fullscreenStates = new WeakMap()
+
+  const applySerializedFullscreen = (targetWin, desired) => {
+    if (!targetWin || targetWin.isDestroyed()) return false
+    let st = fullscreenStates.get(targetWin)
+    if (!st) {
+      st = {
+        transitioning: false,
+        pending: null,
+        timer: null,
+        listenersAttached: false,
+      }
+      fullscreenStates.set(targetWin, st)
+    }
+    const flushNext = () => {
+      if (st.timer) {
+        clearTimeout(st.timer)
+        st.timer = null
+      }
+      st.transitioning = false
+      if (targetWin.isDestroyed()) {
+        st.pending = null
+        return
+      }
+      if (st.pending !== null && st.pending !== targetWin.isFullScreen()) {
+        const nextDesired = st.pending
+        st.pending = null
+        applySerializedFullscreen(targetWin, nextDesired)
+      } else {
+        st.pending = null
+      }
+    }
+    if (!st.listenersAttached) {
+      st.listenersAttached = true
+      targetWin.on('enter-full-screen', flushNext)
+      targetWin.on('leave-full-screen', flushNext)
+      targetWin.once('closed', () => {
+        if (st.timer) clearTimeout(st.timer)
+        st.timer = null
+        st.pending = null
+        st.transitioning = false
+      })
+    }
+
+    if (st.transitioning) {
+      st.pending = Boolean(desired)
+      return targetWin.isFullScreen()
+    }
+    const nextBool = Boolean(desired)
+    if (targetWin.isFullScreen() === nextBool) {
+      return nextBool
+    }
+    if (process.platform === 'darwin') {
+      st.transitioning = true
+      st.timer = setTimeout(flushNext, 1000)
+    }
+    targetWin.setFullScreen(nextBool)
+    return targetWin.isFullScreen()
+  }
+
   ipcMain.handle(IPC_CHANNELS.SET_WINDOW_FULLSCREEN, async (ev, fullscreen) => {
     const targetWin = BrowserWindow.fromWebContents(ev.sender) || getMainWindow()
     if (!targetWin || targetWin.isDestroyed()) return { ok: false }
-    targetWin.setFullScreen(Boolean(fullscreen))
-    return { ok: true, fullscreen: targetWin.isFullScreen() }
+    const actual = applySerializedFullscreen(targetWin, Boolean(fullscreen))
+    return { ok: true, fullscreen: actual }
   })
 
   ipcMain.handle(IPC_CHANNELS.SET_WINDOW_ALWAYS_ON_TOP, async (ev, enabled) => {
@@ -493,15 +660,6 @@ function registerIpcHandlers(deps) {
       targetWin.setAspectRatio(Number.isFinite(val) && val > 0 ? val : 0)
     }
     return { ok: true, ratio: Number.isFinite(val) && val > 0 ? val : 0 }
-  })
-
-  ipcMain.handle(IPC_CHANNELS.SET_WINDOW_CONTENT_PROTECTION, async (ev, enabled) => {
-    const targetWin = BrowserWindow.fromWebContents(ev.sender) || getMainWindow()
-    if (!targetWin || targetWin.isDestroyed()) return { ok: false }
-    if (typeof targetWin.setContentProtection === 'function') {
-      targetWin.setContentProtection(Boolean(enabled))
-    }
-    return { ok: true, enabled: Boolean(enabled) }
   })
 
   ipcMain.handle(IPC_CHANNELS.SET_SYSTEM_HOTKEY_CAPTURE, async (ev, enabled) => {
@@ -562,7 +720,29 @@ function registerIpcHandlers(deps) {
   // ---------------------------------------------------------------------------
   // 3. Input, Privacy, Virtual Display, Clipboard & Permissions
   // ---------------------------------------------------------------------------
-  ipcMain.handle(IPC_CHANNELS.INJECT_INPUT, async (_ev, cmd) => getHostAgent().sendHelperCommand(cmd))
+  // Second gate for a view-only host session (D2a): the renderer drops input from a view grant, and the main
+  // process refuses to inject while that grant stands, so a renderer that misbehaves still cannot move input.
+  let hostInputPermission = 'full'
+  ipcMain.handle(IPC_CHANNELS.SET_HOST_INPUT_PERMISSION, async (_ev, permission) => {
+    hostInputPermission = permission === 'view' || permission === 'second-screen' ? permission : 'full'
+    return { ok: true, permission: hostInputPermission }
+  })
+  // Input is relayed from the controller as-is, so the helper's virtual display commands are refused here: they only
+  // run through the virtual display handlers (one at a time through displayReconfigGate, tracked, and only for an
+  // active controller session), never raw from a peer.
+  const DISPLAY_RECONFIG_HELPER_COMMANDS = new Set([
+    'create_virtual_display',
+    'remove_virtual_display',
+    'update_virtual_display_settings',
+    'activate_virtual_display_hidpi',
+    'mirror_to_virtual_display',
+    'unmirror_virtual_display',
+  ])
+  ipcMain.handle(IPC_CHANNELS.INJECT_INPUT, async (_ev, cmd) => {
+    if (hostInputPermission !== 'full') return { ok: false, error: 'view-only-session' }
+    if (DISPLAY_RECONFIG_HELPER_COMMANDS.has(String(cmd?.type || ''))) return { ok: false, error: 'not_an_input_command' }
+    return getHostAgent().sendHelperCommand(cmd)
+  })
   ipcMain.handle(IPC_CHANNELS.SET_PRIVACY_SCREEN, async (_ev, opts) => showPrivacyCurtain(opts || {}))
 
   ipcMain.handle(IPC_CHANNELS.SET_PRIVACY_UNLOCK_SHORTCUT, async (_ev, shortcut) => {
@@ -584,9 +764,78 @@ function registerIpcHandlers(deps) {
     getHostAgent().setSystemMute(Boolean(muted))
   )
 
-  ipcMain.handle(IPC_CHANNELS.CREATE_VIRTUAL_DISPLAY, async (_ev, opts) => {
+  const virtualDisplayMetricTimers = new Map()
+  if (process.platform === 'darwin') {
+    screen.on('display-metrics-changed', (_ev, display) => {
+      const did = Number(display?.id || 0)
+      if (!did || !activeVirtualDisplayIds.has(did)) return
+      const prevTimer = virtualDisplayMetricTimers.get(did)
+      if (prevTimer) clearTimeout(prevTimer)
+      const timer = setTimeout(() => {
+        virtualDisplayMetricTimers.delete(did)
+        if (!activeVirtualDisplayIds.has(did)) return
+        const latest = screen.getAllDisplays().find((d) => Number(d.id) === did) || display
+        if (!latest?.bounds) return
+        const logicalWidth = Math.max(2, Math.round(latest.bounds.width))
+        const logicalHeight = Math.max(2, Math.round(latest.bounds.height))
+        const scaleFactor = Math.max(1, Number(latest.scaleFactor || 1))
+        const pixelWidth = Math.max(2, Math.round(logicalWidth * scaleFactor) & ~1)
+        const pixelHeight = Math.max(2, Math.round(logicalHeight * scaleFactor) & ~1)
+        broadcastToRenderers(IPC_EVENTS.VIRTUAL_DISPLAY_METRICS_CHANGED, {
+          displayId: did,
+          logicalWidth,
+          logicalHeight,
+          pixelWidth,
+          pixelHeight,
+          scaleFactor,
+        })
+      }, 140)
+      virtualDisplayMetricTimers.set(did, timer)
+    })
+  }
+
+  // Creating, mode-switching and removing virtual displays all reconfigure the display layout: they run one at a
+  // time through displayReconfigGate, apart from capture-source enumeration (see displayReconfigGate.cjs).
+  // The extra shapes a display was created with (a controller's other sizes and orientation). macOS keeps only the
+  // modes of the first mode's orientation, so a rotation re-applies settings; passing these again keeps the other
+  // sizes registered, and a later switch to one of them stays a plain mode change.
+  const virtualDisplayExtraModes = new Map()
+
+  ipcMain.handle(IPC_CHANNELS.CREATE_VIRTUAL_DISPLAY, (_ev, opts) =>
+    displayReconfigGate.runReconfig(() => createVirtualDisplayNow(opts))
+  )
+
+  // With opts.mirrorHost (a controller asking for a display shaped like itself), the new display becomes the whole
+  // desktop once it is in its HiDPI mode: the physical displays mirror it, it is the main display and the default
+  // capture target (state.mirroredVirtualDisplayId) until it is removed.
+  async function createVirtualDisplayNow(rawOpts) {
+    const { mirrorHost, ...opts } = rawOpts || {}
     const hostAgent = getHostAgent()
-    const res = await hostAgent.sendHelperCommand({ type: 'create_virtual_display', ...(opts || {}) })
+    // Only one display is the desktop at a time: a controller display that is still mirrored (its session ended
+    // without releasing it, or the controller recreates it) is released before the new one, whatever the renderer
+    // did. Second-screen displays are never mirrored, so they are never touched here.
+    const previous = Number(state.mirroredVirtualDisplayId || 0)
+    if (mirrorHost && previous) {
+      state.mirroredVirtualDisplayId = null
+      activeVirtualDisplayIds.delete(previous)
+      virtualDisplayExtraModes.delete(previous)
+      await hostAgent.sendHelperCommand({ type: 'remove_virtual_display', displayId: previous }).catch(() => null)
+      syncSecondScreenWakeLock()
+    }
+    const res = await hostAgent.sendHelperCommand({ type: 'create_virtual_display', ...opts })
+    if (res?.ok && res.displayId && Array.isArray(opts.extraModes) && opts.extraModes.length) {
+      virtualDisplayExtraModes.set(Number(res.displayId), opts.extraModes)
+    }
+    const created = await activateVirtualDisplay(hostAgent, res)
+    if (mirrorHost && process.platform === 'darwin' && created?.ok && created.displayId) {
+      const mir = await hostAgent.sendHelperCommand({ type: 'mirror_to_virtual_display', displayId: created.displayId })
+      if (mir?.ok) state.mirroredVirtualDisplayId = Number(created.displayId)
+      return { ...created, mirrored: Boolean(mir?.ok), ...(mir?.ok ? {} : { mirrorError: mir?.error || 'mirror_failed' }) }
+    }
+    return created
+  }
+
+  async function activateVirtualDisplay(hostAgent, res) {
     if (res?.ok && res.displayId) {
       activeVirtualDisplayIds.add(Number(res.displayId))
       syncSecondScreenWakeLock()
@@ -617,9 +866,29 @@ function registerIpcHandlers(deps) {
       }
     }
     return res
-  })
+  }
 
-  ipcMain.handle(IPC_CHANNELS.SWITCH_VIRTUAL_DISPLAY_MODE, async (_ev, opts = {}) => {
+  ipcMain.handle(IPC_CHANNELS.SWITCH_VIRTUAL_DISPLAY_MODE, (_ev, opts = {}) =>
+    displayReconfigGate.runReconfig(async () => keepMirroredAfterModeSwitch(opts, await switchVirtualDisplayModeNow(opts)))
+  )
+
+  // A mode switch keeps the mirror set (measured: the physical displays still mirror it and it stays the main
+  // display), but if macOS ever drops it the controller's display must not be left beside the desktop: mirror again.
+  // `mirrored` tells the renderer to move its capture onto the reshaped display.
+  async function keepMirroredAfterModeSwitch(opts, act) {
+    const did = Number(opts?.displayId || 0)
+    if (process.platform !== 'darwin' || !did || did !== Number(state.mirroredVirtualDisplayId || 0)) return act
+    if (Number(screen.getPrimaryDisplay()?.id) !== did) {
+      const mir = await getHostAgent().sendHelperCommand({ type: 'mirror_to_virtual_display', displayId: did })
+      if (!mir?.ok) {
+        state.mirroredVirtualDisplayId = null
+        return { ...act, mirrored: false, mirrorError: mir?.error || 'mirror_failed' }
+      }
+    }
+    return { ...act, mirrored: true }
+  }
+
+  async function switchVirtualDisplayModeNow(opts = {}) {
     if (process.platform !== 'darwin') {
       return { ok: false, error: 'darwin_only' }
     }
@@ -634,8 +903,17 @@ function registerIpcHandlers(deps) {
       const lw = Number(act?.logicalWidth || 0)
       const lh = Number(act?.logicalHeight || 0)
       const sameOrient = lw > 0 && lh > 0 && (lw >= lh) === (w >= h)
-      return Boolean(act?.ok && act.ready && sameOrient && Math.abs(lw - w) <= 140 && Math.abs(lh - h) <= 140)
+      const canVerifyHiDPI = w * 2 <= 6016 && h * 2 <= 6016
+      const hiDPIMatch = !canVerifyHiDPI || Boolean(act?.actualHiDPI) === Boolean(hiDPI)
+      return Boolean(
+        act?.ok && act.ready && sameOrient && hiDPIMatch && Math.abs(lw - w) <= 140 && Math.abs(lh - h) <= 140
+      )
     }
+
+    // The mode before the switch (an activate without a size only reads it back), restored if the switch fails:
+    // the display must never be left in a mode the controller did not ask for (seen on a phone: a landscape switch
+    // that ended in the same-pixel 1x mode, tiny UI, while the reply said it failed).
+    const before = await hostAgent.sendHelperCommand({ type: 'activate_virtual_display_hidpi', displayId: did })
 
     let act = null
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -657,10 +935,15 @@ function registerIpcHandlers(deps) {
       height: h,
       refreshRate: Number(opts?.refreshRate || 60),
       hiDPI,
-      extraModes: Array.isArray(opts?.extraModes) ? opts.extraModes : undefined,
+      extraModes: modesForOrientation(
+        Array.isArray(opts?.extraModes) ? opts.extraModes : virtualDisplayExtraModes.get(did),
+        w >= h
+      ),
     })
     if (upd?.ok) {
-      for (let attempt = 0; attempt < 12; attempt++) {
+      // Re-applied settings can take well over half a second to show up (a busy WindowServer, a live capture of
+      // the display): wait up to ~2 s before calling the switch failed, inside the controller's 8 s RPC timeout.
+      for (let attempt = 0; attempt < 40; attempt++) {
         await new Promise((r) => setTimeout(r, 45))
         act = await hostAgent.sendHelperCommand({
           type: 'activate_virtual_display_hidpi',
@@ -672,17 +955,76 @@ function registerIpcHandlers(deps) {
         if (matchesTarget(act)) return act
       }
     }
-    return act || { ok: false, error: 'mode_switch_failed' }
-  })
+    const restored = await restoreVirtualDisplayMode(hostAgent, did, before, Boolean(upd?.ok), opts)
+    console.warn(
+      '[EasyRemote VirtualDisplay] mode switch did not reach',
+      JSON.stringify({ did, w, h, hiDPI, update: upd, last: act, before, restored })
+    )
+    return { ...(act || {}), ok: false, error: 'mode_switch_failed', restored }
+  }
 
+  // macOS keeps only the modes of the first mode's orientation; the other orientation's entries are left out so
+  // they cannot shape the mode list it builds for this one.
+  function modesForOrientation(modes, landscape) {
+    if (!Array.isArray(modes)) return undefined
+    const same = modes.filter((m) => Number(m?.width) > 0 && Number(m?.height) > 0 && (Number(m.width) >= Number(m.height)) === landscape)
+    return same.length ? same : undefined
+  }
+
+  // Puts a display back in the mode read before a failed switch: re-applies that shape's settings when the switch
+  // replaced them, then selects the mode. Returns whether the display is back where it was.
+  async function restoreVirtualDisplayMode(hostAgent, did, before, settingsReplaced, opts) {
+    const bw = Number(before?.logicalWidth || 0)
+    const bh = Number(before?.logicalHeight || 0)
+    if (!before?.ok || !before.ready || !bw || !bh) return false
+    const bHiDPI = Boolean(before.actualHiDPI)
+    const back = (a) =>
+      Number(a?.logicalWidth) === bw && Number(a?.logicalHeight) === bh && Boolean(a?.actualHiDPI) === bHiDPI
+    if (settingsReplaced) {
+      await hostAgent.sendHelperCommand({
+        type: 'update_virtual_display_settings',
+        displayId: did,
+        width: bw,
+        height: bh,
+        refreshRate: Number(opts?.refreshRate || 60),
+        hiDPI: bHiDPI,
+        extraModes: modesForOrientation(virtualDisplayExtraModes.get(did), bw >= bh),
+      })
+    }
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const a = await hostAgent.sendHelperCommand({
+        type: 'activate_virtual_display_hidpi',
+        displayId: did,
+        width: bw,
+        height: bh,
+        hiDPI: bHiDPI,
+      })
+      if (back(a)) return true
+      await new Promise((r) => setTimeout(r, 45))
+    }
+    return false
+  }
+
+  // Answers at once and releases the display a little later, after the caller's capture teardown (see
+  // VIRTUAL_DISPLAY_REMOVE_DEFER_MS). A create queued meanwhile runs after the release.
   ipcMain.handle(IPC_CHANNELS.REMOVE_VIRTUAL_DISPLAY, async (_ev, displayId) => {
     if (displayId) {
       activeVirtualDisplayIds.delete(Number(displayId))
+      virtualDisplayExtraModes.delete(Number(displayId))
     } else {
       activeVirtualDisplayIds.clear()
+      virtualDisplayExtraModes.clear()
+    }
+    if (!displayId || Number(displayId) === Number(state.mirroredVirtualDisplayId)) {
+      state.mirroredVirtualDisplayId = null // the addon un-mirrors before releasing it
     }
     syncSecondScreenWakeLock()
-    return getHostAgent().sendHelperCommand({ type: 'remove_virtual_display', displayId })
+    displayReconfigGate
+      .runReconfig(() => getHostAgent().sendHelperCommand({ type: 'remove_virtual_display', displayId }), {
+        delayMs: VIRTUAL_DISPLAY_REMOVE_DEFER_MS,
+      })
+      .catch((err) => console.error('[EasyRemote VirtualDisplay] remove failed:', err?.message || err))
+    return { ok: true, deferred: true, virtualCount: activeVirtualDisplayIds.size }
   })
 
   ipcMain.handle(IPC_CHANNELS.CLIPBOARD_READ, async () => ({ ok: true, text: clipboard.readText() || '' }))
@@ -773,10 +1115,7 @@ function registerIpcHandlers(deps) {
         .catch(() => {})
       try {
         // Register bundle in macOS TCC Screen Recording list before opening System Settings
-        await desktopCapturer.getSources({
-          types: ['screen'],
-          thumbnailSize: { width: 1, height: 1 },
-        })
+        await listScreenSourcesGated({ desktopCapturer, screen })
       } catch {
         // ignore if denied before prompt
       }
@@ -820,6 +1159,8 @@ function registerIpcHandlers(deps) {
     return { ok: true, path: targetPath }
   })
 
+  let cachedInputMonitoringGranted = false
+
   const collectPrivacyStatus = async () => {
     const appMatch = String(process.execPath || '').match(/^(.*?\.app)(?:\/|$)/)
     const appPath = (appMatch && appMatch[1]) || process.execPath || app.getAppPath()
@@ -837,17 +1178,22 @@ function registerIpcHandlers(deps) {
       }
     }
     const screenRecording = systemPreferences.getMediaAccessStatus('screen') || 'unknown'
-    let accessibility = systemPreferences.isTrustedAccessibilityClient(false) ? 'granted' : 'denied'
-    let inputMonitoring = 'unknown'
-    try {
-      const info = await getHostAgent().getSystemInfo(screen.getAllDisplays())
-      if (info?.accessibilityTrusted) accessibility = 'granted'
-      const imRes = await getHostAgent().sendHelperCommand({ type: 'check_input_monitoring' })
-      if (imRes?.ok) {
-        inputMonitoring = imRes.granted ? 'granted' : 'denied'
+    const accessibility = systemPreferences.isTrustedAccessibilityClient(false) ? 'granted' : 'denied'
+    let inputMonitoring = cachedInputMonitoringGranted ? 'granted' : 'unknown'
+    if (!cachedInputMonitoringGranted) {
+      try {
+        const imRes = await getHostAgent().sendHelperCommand({ type: 'check_input_monitoring' })
+        if (imRes?.ok) {
+          if (imRes.granted) {
+            cachedInputMonitoringGranted = true
+            inputMonitoring = 'granted'
+          } else {
+            inputMonitoring = 'denied'
+          }
+        }
+      } catch {
+        // keep Electron TCC status fallback
       }
-    } catch {
-      // keep Electron TCC status fallback
     }
     if (inputMonitoring === 'unknown' && accessibility === 'granted') {
       inputMonitoring = 'granted'
@@ -884,10 +1230,7 @@ function registerIpcHandlers(deps) {
       .sendHelperCommand({ type: 'request_mac_permissions', target: 'all' })
       .catch(() => {})
     try {
-      await desktopCapturer.getSources({
-        types: ['screen'],
-        thumbnailSize: { width: 1, height: 1 },
-      })
+      await listScreenSourcesGated({ desktopCapturer, screen })
     } catch {
       // ignore if user hasn't toggled permission yet
     }
@@ -1002,6 +1345,104 @@ function registerIpcHandlers(deps) {
   )
   ipcMain.handle(IPC_CHANNELS.OPEN_CHROME_WINDOW, async (_ev, params) => openChromeWindow(params))
   ipcMain.handle(IPC_CHANNELS.PORT_SCAN, async (_ev, opts) => getHostAgent().scanListeningPorts(opts))
+  ipcMain.handle(IPC_CHANNELS.NAS_STATUS, async () => getHostAgent().nasStatus())
+  ipcMain.handle(IPC_CHANNELS.NAS_SET_LAN_ACCESS, async (_ev, enabled) => getHostAgent().nasSetLanAccess(enabled))
+  ipcMain.handle(IPC_CHANNELS.NAS_SCAN_START, async (_ev, opts, peer) => getHostAgent().nasScanStart(opts, peer))
+  ipcMain.handle(IPC_CHANNELS.NAS_SCAN_STATUS, async (_ev, opts, peer) => getHostAgent().nasScanStatus(opts, peer))
+  ipcMain.handle(IPC_CHANNELS.NAS_SCAN_CANCEL, async () => getHostAgent().nasScanCancel())
+  ipcMain.handle(IPC_CHANNELS.NAS_WAKE, async (_ev, opts, peer) => getHostAgent().nasWake(opts, peer))
+  ipcMain.handle(IPC_CHANNELS.NAS_DEEP_START, async (_ev, opts, peer) => getHostAgent().nasDeepStart(opts, peer))
+  ipcMain.handle(IPC_CHANNELS.NAS_DEEP_STATUS, async (_ev, opts, peer) => getHostAgent().nasDeepStatus(opts, peer))
+  ipcMain.handle(IPC_CHANNELS.NAS_DEEP_CANCEL, async () => getHostAgent().nasDeepCancel())
+  ipcMain.handle(IPC_CHANNELS.NAS_LIST_SHARES, async (_ev, opts, peer) => getHostAgent().nasListShares(opts, peer))
+  ipcMain.handle(IPC_CHANNELS.NAS_MOUNT, async (_ev, opts, peer) => getHostAgent().nasMount(opts, peer))
+  ipcMain.handle(IPC_CHANNELS.NAS_UNMOUNT, async (_ev, opts, peer) => getHostAgent().nasUnmount(opts, peer))
+  ipcMain.handle(IPC_CHANNELS.NAS_MOUNTS, async (_ev, opts, peer) => getHostAgent().nasMounts(opts, peer))
+  ipcMain.handle(IPC_CHANNELS.NAS_UNMOUNT_PEER, async (_ev, clientId) =>
+    clientId ? getHostAgent().nasUnmountAll({ reason: 'session-end', clientId: String(clientId) }) : { ok: true, results: [] }
+  )
+  // Opens a share this app mounted in the system file manager (this machine's own mounts only, by id).
+  ipcMain.handle(IPC_CHANNELS.NAS_OPEN_FOLDER, async (_ev, mountId) => {
+    const list = await getHostAgent().nasMounts({}, { local: true })
+    const entry = (list.mounts || []).find((m) => m.mountId === mountId)
+    if (!entry) return { ok: false, error: '这个共享已经卸载' }
+    const err = await shell.openPath(entry.path)
+    return err ? { ok: false, error: err } : { ok: true }
+  })
+
+  // NAS admin pages open in an app window with their own session. NAS boxes use self-signed certificates, so that
+  // session (and only it) accepts any certificate for loopback (a tunnel's local end) and LAN addresses; everything
+  // public is verified normally and leaves for the system browser.
+  let nasSession = null
+  const nasWindows = new Set()
+  const ensureNasSession = async () => {
+    if (nasSession) return nasSession
+    const subs = await getHostAgent().ensureSubsystems()
+    const isLocalHost = (host) => {
+      const h = String(host || '').replace(/^\[|\]$/g, '')
+      if (h === 'localhost') return true
+      return require('node:net').isIP(h) ? subs.lanScannerMod.classifyTargetIp(h) !== 'public' : false
+    }
+    const ses = session.fromPartition('persist:nas-admin')
+    ses.setCertificateVerifyProc((req, cb) => cb(isLocalHost(req.hostname) ? 0 : -3))
+    ses.setPermissionRequestHandler((_wc, _perm, cb) => cb(false))
+    ses.__isLocalHost = isLocalHost
+    nasSession = ses
+    return ses
+  }
+  const openNasWindow = async (url, title) => {
+    const ses = await ensureNasSession()
+    const win = new BrowserWindow({
+      width: 1280,
+      height: 860,
+      minWidth: 720,
+      minHeight: 480,
+      title: String(title || 'NAS 管理页').slice(0, 80),
+      autoHideMenuBar: true,
+      webPreferences: { session: ses, contextIsolation: true, nodeIntegration: false, sandbox: true },
+    })
+    nasWindows.add(win)
+    win.on('closed', () => nasWindows.delete(win))
+    win.on('page-title-updated', (e) => e.preventDefault())
+    const keepLocal = (target) => {
+      try {
+        return ses.__isLocalHost(new URL(target).hostname)
+      } catch {
+        return false
+      }
+    }
+    win.webContents.setWindowOpenHandler(({ url: target }) => {
+      if (keepLocal(target)) {
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            autoHideMenuBar: true,
+            webPreferences: { session: ses, contextIsolation: true, nodeIntegration: false, sandbox: true },
+          },
+        }
+      }
+      if (/^https?:/i.test(target)) void shell.openExternal(target)
+      return { action: 'deny' }
+    })
+    win.webContents.on('will-navigate', (e, target) => {
+      if (keepLocal(target)) return
+      e.preventDefault()
+      if (/^https?:/i.test(target)) void shell.openExternal(target)
+    })
+    await win.loadURL(url).catch(() => {})
+    return { ok: true }
+  }
+  ipcMain.handle(IPC_CHANNELS.NAS_OPEN_WINDOW, async (_ev, url, title) => {
+    const checked = await getHostAgent().nasCheckOpenUrl(url)
+    if (!checked.ok) return checked
+    return openNasWindow(checked.url, title)
+  })
+  ipcMain.handle(IPC_CHANNELS.NAS_OPEN_URL, async (_ev, url) => {
+    const checked = await getHostAgent().nasCheckOpenUrl(url)
+    if (!checked.ok) return checked
+    await shell.openExternal(checked.url)
+    return { ok: true }
+  })
 
   ipcMain.handle(IPC_CHANNELS.PORT_START_LOCAL, async (_ev, ruleId, localPort) =>
     getHostAgent().startLocalPortListener(
@@ -1013,8 +1454,8 @@ function registerIpcHandlers(deps) {
       (bytes) => broadcastToRenderers(IPC_EVENTS.LOCAL_PORT_STATS, { ruleId, bytes })
     )
   )
-  ipcMain.handle(IPC_CHANNELS.PORT_ATTACH_BINARY, async (_ev, ruleId, connId, tunnelWsUrl) =>
-    getHostAgent().attachLocalPortBinaryTunnel(ruleId, connId, tunnelWsUrl)
+  ipcMain.handle(IPC_CHANNELS.PORT_ATTACH_BINARY, async (_ev, ruleId, connId, tunnelWsUrl, opts) =>
+    getHostAgent().attachLocalPortBinaryTunnel(ruleId, connId, tunnelWsUrl, opts)
   )
   ipcMain.handle(IPC_CHANNELS.PORT_RESUME_LEGACY, async (_ev, ruleId, connId) =>
     getHostAgent().resumeLocalPortLegacy(ruleId, connId)
@@ -1046,18 +1487,52 @@ function registerIpcHandlers(deps) {
   // 6. Power Management & Local Action Loopback Token
   // ---------------------------------------------------------------------------
   ipcMain.handle(IPC_CHANNELS.SET_PREVENT_SLEEP, async (_ev, enabled) => {
-    if (enabled) {
-      if (state.sleepBlockerId === null || !powerSaveBlocker.isStarted(state.sleepBlockerId)) {
-        state.sleepBlockerId = powerSaveBlocker.start('prevent-display-sleep')
-      }
-    } else if (state.sleepBlockerId !== null && powerSaveBlocker.isStarted(state.sleepBlockerId)) {
-      powerSaveBlocker.stop(state.sleepBlockerId)
-      state.sleepBlockerId = null
-    }
-    return { ok: true, active: state.sleepBlockerId !== null }
+    state.preventSleepRequested = Boolean(enabled)
+    const mode = typeof syncPowerSaveBlocker === 'function' ? syncPowerSaveBlocker() : null
+    return { ok: true, active: state.sleepBlockerId !== null, mode }
   })
 
   ipcMain.handle(IPC_CHANNELS.LOCK_SCREEN, async () => getHostAgent().lockScreen())
+
+  ipcMain.handle(IPC_CHANNELS.GET_DAEMON_STATUS, async () => {
+    try {
+      const mod = await import('../../shared/unattendedDaemon.mjs')
+      const plistPath = mod.DAEMON_PLIST_PATH
+      const label = mod.DAEMON_LABEL
+      const installed = process.platform === 'darwin' ? fs.existsSync(plistPath) : false
+      let parsed = { installed, running: false, pid: null, lastExitCode: null }
+      if (process.platform === 'darwin') {
+        const raw = await new Promise((resolve) => {
+          execFile('launchctl', ['print', `system/${label}`], { timeout: 2000 }, (_err, stdout) => {
+            resolve(String(stdout || ''))
+          })
+        })
+        if (raw) {
+          parsed = mod.parseLaunchctlStatus(raw, { label })
+        }
+      }
+      return {
+        ok: true,
+        platform: process.platform,
+        label,
+        plistPath,
+        installed: installed || Boolean(parsed.installed),
+        running: Boolean(parsed.running),
+        pid: parsed.pid ?? null,
+        lastExitCode: parsed.lastExitCode ?? null,
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        platform: process.platform,
+        label: 'com.polaris.remote.daemon',
+        plistPath: '/Library/LaunchDaemons/com.polaris.remote.daemon.plist',
+        installed: false,
+        running: false,
+        error: err?.message || 'daemon_status_failed',
+      }
+    }
+  })
 
   ipcMain.handle(IPC_CHANNELS.GET_LOCAL_ACTION_TOKEN, async () => {
     try {
@@ -1070,6 +1545,88 @@ function registerIpcHandlers(deps) {
       return token ? { ok: true, token } : { ok: false, error: 'token_empty' }
     } catch (err) {
       return { ok: false, error: err?.message || 'token_read_failed' }
+    }
+  })
+
+  // Zero-Server Ed25519 Peer Identity, Trusted Peers & Workspace Root CA
+  ipcMain.handle(IPC_CHANNELS.PEER_GET_IDENTITY, async () => getHostAgent().getPeerIdentity())
+  ipcMain.handle(IPC_CHANNELS.PEER_LIST_TRUSTED, async () => getHostAgent().listTrustedPeers())
+  ipcMain.handle(IPC_CHANNELS.PEER_TRUST, async (_ev, peer) => getHostAgent().trustPeer(peer || {}))
+  ipcMain.handle(IPC_CHANNELS.PEER_REVOKE, async (_ev, pk) => getHostAgent().revokeTrustedPeer(pk))
+  ipcMain.handle(IPC_CHANNELS.PEER_SIGN_CHALLENGE, async (_ev, payload) =>
+    getHostAgent().signPeerChallenge(payload || {})
+  )
+  ipcMain.handle(IPC_CHANNELS.PEER_VERIFY_CHALLENGE, async (_ev, payload) =>
+    getHostAgent().verifyPeerChallenge(payload || {})
+  )
+  // Y1 end-to-end identity binding
+  ipcMain.handle(IPC_CHANNELS.E2E_HOST_ACCEPT, async (_ev, req) => getHostAgent().e2eHostAccept(req || {}))
+  ipcMain.handle(IPC_CHANNELS.E2E_CONTROLLER_FINISH, async (_ev, req) => getHostAgent().e2eControllerFinish(req || {}))
+  ipcMain.handle(IPC_CHANNELS.E2E_BIND_SIGN, async (_ev, req) => getHostAgent().e2eBindSign(req || {}))
+  ipcMain.handle(IPC_CHANNELS.E2E_BIND_VERIFY, async (_ev, req) => getHostAgent().e2eBindVerify(req || {}))
+  ipcMain.handle(IPC_CHANNELS.E2E_CHECK_CERT, async (_ev, req) => getHostAgent().e2eCheckCertificate(req || {}))
+  ipcMain.handle(IPC_CHANNELS.E2E_KEYS, async (_ev, req) => getHostAgent().e2eKeys(req || {}))
+  ipcMain.handle(IPC_CHANNELS.E2E_STATUS, async (_ev, req) => getHostAgent().e2eStatus(req || {}))
+  ipcMain.handle(IPC_CHANNELS.E2E_END, async (_ev, req) => getHostAgent().e2eEnd(req || {}))
+  ipcMain.handle(IPC_CHANNELS.DEVICE_CERT_SIGN_PROOF, async (_ev, req) => getHostAgent().deviceCertSignProof(req || {}))
+  ipcMain.handle(IPC_CHANNELS.DEVICE_CERT_SAVE, async (_ev, doc) => getHostAgent().deviceCertSave(doc || {}))
+  ipcMain.handle(IPC_CHANNELS.DEVICE_CERT_GET, async () => getHostAgent().deviceCertGet())
+  ipcMain.handle(IPC_CHANNELS.DEVICE_CERT_CLEAR, async () => getHostAgent().deviceCertClear())
+  ipcMain.handle(IPC_CHANNELS.DEVICE_CERT_NOTE_REVOKED, async (_ev, pk) => getHostAgent().deviceCertNoteRevoked(pk))
+  ipcMain.handle(IPC_CHANNELS.PEER_CREATE_WORKSPACE, async (_ev, opts) => {
+    try {
+      return await getHostAgent().createWorkspaceCa(opts || {})
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) }
+    }
+  })
+  ipcMain.handle(IPC_CHANNELS.PEER_ISSUE_CERT, async (_ev, opts) => {
+    try {
+      return await getHostAgent().issueWorkspaceCert(opts || {})
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) }
+    }
+  })
+  ipcMain.handle(IPC_CHANNELS.PEER_IMPORT_CERT, async (_ev, bundle) => {
+    try {
+      return await getHostAgent().importWorkspaceCert(bundle)
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) }
+    }
+  })
+  ipcMain.handle(IPC_CHANNELS.PEER_REVOKE_WORKSPACE_DEVICE, async (_ev, pk) => {
+    try {
+      return await getHostAgent().revokeWorkspaceDevice(pk)
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) }
+    }
+  })
+  ipcMain.handle(IPC_CHANNELS.TAILSCALE_GET_STATUS, async (_ev, opts) => {
+    try {
+      return await getHostAgent().getTailscaleStatus(opts || {})
+    } catch (err) {
+      return { ok: false, installed: false, running: false, peers: [], error: err?.message || String(err) }
+    }
+  })
+  ipcMain.handle(IPC_CHANNELS.PEER_RECORD_ENDPOINTS, async (_ev, record) => {
+    try {
+      return await getHostAgent().peerRecordEndpoints(record || {})
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) }
+    }
+  })
+  ipcMain.handle(IPC_CHANNELS.PEER_LIST_ENDPOINTS, async (_ev, opts) => {
+    try {
+      return await getHostAgent().peerListEndpoints(opts || {})
+    } catch (err) {
+      return { ok: false, records: [], error: err?.message || String(err) }
+    }
+  })
+  ipcMain.handle(IPC_CHANNELS.DIRECT_PROBE_ENDPOINTS, async (_ev, endpoints, opts) => {
+    try {
+      return await getHostAgent().probeDirectEndpoints(endpoints || [], opts || {})
+    } catch (err) {
+      return { ok: false, results: [], fastest: null, error: err?.message || String(err) }
     }
   })
 
@@ -1105,6 +1662,67 @@ function registerIpcHandlers(deps) {
     updateTrayStatus?.(payload || {})
     return { ok: true }
   })
+
+  // ---------------------------------------------------------------------------
+  // 8. Universal Control Plugin Center (PUPP v1)
+  // ---------------------------------------------------------------------------
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_LIST, async () => getHostAgent().pluginList())
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_CATALOG, async (_ev, opts = {}) =>
+    getHostAgent().pluginCatalog(opts || {})
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_SET_ENABLED, async (_ev, pluginId, enabled, approvedPermissions) =>
+    getHostAgent().pluginSetEnabled(pluginId, enabled, approvedPermissions)
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_SAVE_CONFIG, async (_ev, pluginId, configPatch) =>
+    getHostAgent().pluginSaveConfig(pluginId, configPatch)
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_HEALTH, async (_ev, pluginId) =>
+    getHostAgent().pluginHealth(pluginId)
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_DISCOVER, async (_ev, pluginId) =>
+    getHostAgent().pluginDiscover(pluginId)
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_LAUNCH, async (_ev, pluginId, params) =>
+    getHostAgent().pluginLaunch(pluginId, params || {})
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_INSTALL, async (_ev, opts = {}) =>
+    getHostAgent().pluginInstall(opts || {})
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_UNINSTALL, async (_ev, pluginId) =>
+    getHostAgent().pluginUninstall(pluginId)
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_SCAFFOLD, async (_ev, spec = {}) =>
+    getHostAgent().pluginScaffold(spec || {})
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_RELOAD, async (_ev, pluginId) =>
+    getHostAgent().pluginReload(pluginId)
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_LOGS, async (_ev, pluginId) =>
+    getHostAgent().pluginLogs(pluginId)
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_OPEN_DIR, async (_ev, pluginId) => {
+    const dirPath = await getHostAgent().pluginGetDir(pluginId)
+    if (dirPath) await shell.openPath(dirPath)
+    return { ok: Boolean(dirPath), path: dirPath }
+  })
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_SESSION_START, async (_ev, pluginId, params) =>
+    getHostAgent().pluginSessionStart(pluginId, params || {})
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_SESSION_INPUT, async (_ev, sessionId, event) =>
+    getHostAgent().pluginSessionInput(sessionId, event || {})
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_SESSION_ACTION, async (_ev, sessionId, actionId, params) =>
+    getHostAgent().pluginSessionAction(sessionId, actionId, params || {})
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_SESSION_RESIZE, async (_ev, sessionId, width, height) =>
+    getHostAgent().pluginSessionResize(sessionId, width, height)
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_SESSION_ACK, async (_ev, sessionId, frameSeq) =>
+    getHostAgent().pluginSessionAck(sessionId, frameSeq)
+  )
+  ipcMain.handle(IPC_CHANNELS.PLUGIN_SESSION_STOP, async (_ev, sessionId) =>
+    getHostAgent().pluginSessionStop(sessionId)
+  )
 }
 
 module.exports = { registerIpcHandlers }

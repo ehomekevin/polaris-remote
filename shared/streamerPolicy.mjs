@@ -10,7 +10,7 @@ export function loadStreamerConfig(configPath = DEFAULT_POLICY_PATH) {
     return JSON.parse(fs.readFileSync(configPath, 'utf8'))
   } catch {
     return {
-      version: '1.0.3-fallback',
+      version: '1.0.9-fallback',
       disable_h265_codec: [],
       set_max_decoder_cap: [],
       transport: {
@@ -69,7 +69,7 @@ export function evaluateStreamerPolicy({
   }
 
   return {
-    configVersion: cfg.version || '1.0.3',
+    configVersion: cfg.version || '1.0.9',
     allowH265,
     preferredCodecs: allowH265 ? ['H265', 'HEVC', 'H264', 'VP8'] : ['H264', 'VP8'],
     maxDecoderCap,

@@ -15,7 +15,9 @@ import {
   X,
 } from 'lucide-react'
 import { useApp } from '../../context/AppContext'
+import { buildDirectConnectUri, parseDirectConnectUri } from '../../../shared/directConnect.mjs'
 import { FavoriteAssistDevice } from '../../types/remote'
+import { modShortcut } from '../../utils/platformKeys'
 
 export function parseAssistPasteText(raw: string): { id?: string; code?: string } {
   const src = String(raw || '').trim()
@@ -55,6 +57,10 @@ export const RemoteAssistView: React.FC = () => {
     localAssistCode,
     refreshLocalAssistCode,
     connectByAssistCode,
+    connectDirectUri,
+    deviceIdentity,
+    directEndpoints,
+    workspaceCa,
     localCodeId,
     pushToast,
   } = useApp()
@@ -78,6 +84,15 @@ export const RemoteAssistView: React.FC = () => {
     return digits.replace(/(\d{3})(?=\d)/g, '$1 ')
   }
 
+  const formatPartnerInput = (val: string) => {
+    const trimmed = val.trim()
+    if (/^(polaris|wss?):\/\/|^\[|^[0-9]{1,3}\.[0-9]{1,3}\./i.test(trimmed) || trimmed.includes(':') || trimmed.includes('.')) {
+      return val
+    }
+    const digits = val.replace(/\D/g, '').slice(0, 9)
+    return digits.replace(/(\d{3})(?=\d)/g, '$1 ')
+  }
+
   const otpChars = Array.from({ length: 6 }, (_, i) => partnerCode[i] || '')
 
   const setOtpCharAt = (idx: number, ch: string) => {
@@ -94,6 +109,13 @@ export const RemoteAssistView: React.FC = () => {
     try {
       const txt = await navigator.clipboard?.readText?.()
       if (txt) {
+        const direct = parseDirectConnectUri(txt)
+        if (direct.ok) {
+          setPartnerId(txt.trim())
+          if (direct.assistCode) setPartnerCode(direct.assistCode.slice(0, 6))
+          pushToast('success', '已识别零服务器直连地址，点击「开始远控」即可直连')
+          return
+        }
         const parsed = parseAssistPasteText(txt)
         if (parsed.id || parsed.code) {
           if (parsed.id) setPartnerId(parsed.id)
@@ -102,16 +124,21 @@ export const RemoteAssistView: React.FC = () => {
           return
         }
       }
-      pushToast('info', '可直接粘贴含设备 ID 与验证码的邀请文本到下方输入框')
+      pushToast('info', '可直接粘贴含设备 ID、验证码或 polaris:// 直连链接到下方输入框')
     } catch {
-      pushToast('info', '请直接在下方「伙伴设备 ID」框中按 ⌘V 粘贴协助话术')
+      pushToast('info', `请直接在下方「伙伴设备 ID / 直连地址」框中按 ${modShortcut('V')} 粘贴`)
     }
   }
 
   const launchPartnerSession = (id: string, remark?: string, codeOverride?: string) => {
+    const direct = parseDirectConnectUri(id)
+    if (direct.ok) {
+      void connectDirectUri(id)
+      return
+    }
     const cleanId = id.replace(/\s+/g, '')
     if (cleanId.length < 9) {
-      pushToast('error', '请输入正确的 9 位伙伴设备 ID')
+      pushToast('error', '请输入正确的 9 位伙伴设备 ID 或 polaris:// 直连地址')
       return
     }
     const useCode = codeOverride !== undefined ? codeOverride : partnerCode
@@ -165,7 +192,7 @@ export const RemoteAssistView: React.FC = () => {
             <div className="space-y-3.5">
               <div>
                 <label className="mb-1.5 block text-[12px] font-medium text-[var(--er-text-2)]">
-                  伙伴设备 ID
+                  伙伴设备 ID / 零服务器直连地址
                 </label>
                 <div className="er-input-box !h-10">
                   <span className="font-metric select-none text-[11px] font-semibold tracking-wider text-[var(--er-text-3)]">
@@ -173,9 +200,17 @@ export const RemoteAssistView: React.FC = () => {
                   </span>
                   <input
                     value={partnerId}
-                    onChange={(e) => setPartnerId(formatDeviceId(e.target.value))}
+                    onChange={(e) => setPartnerId(formatPartnerInput(e.target.value))}
                     onPaste={(e) => {
                       const pasted = e.clipboardData?.getData('text') || ''
+                      const direct = parseDirectConnectUri(pasted)
+                      if (direct.ok) {
+                        e.preventDefault()
+                        setPartnerId(pasted.trim())
+                        if (direct.assistCode) setPartnerCode(direct.assistCode.slice(0, 6))
+                        pushToast('success', '已识别零服务器直连链接，点击「开始远控」即可直连')
+                        return
+                      }
                       const parsed = parseAssistPasteText(pasted)
                       if (parsed.id && parsed.code) {
                         e.preventDefault()
@@ -187,7 +222,7 @@ export const RemoteAssistView: React.FC = () => {
                         setPartnerId(parsed.id)
                       }
                     }}
-                    placeholder="519 304 882"
+                    placeholder="519 304 882 或 polaris:// / IP:9446"
                     className="font-metric min-w-0 flex-1 bg-transparent text-[15px] font-medium tracking-[0.04em] text-[var(--er-text)] placeholder:text-[var(--er-text-3)] outline-none"
                   />
                 </div>
@@ -351,29 +386,82 @@ export const RemoteAssistView: React.FC = () => {
             <span className="er-ticket-notch-r" />
           </div>
 
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <div className="er-barcode" aria-hidden="true">
-                {BAR_WIDTHS.map((bw, idx) => (
-                  <span key={idx} style={{ width: `${bw}px` }} />
-                ))}
+          <div className="space-y-2.5">
+            {(directEndpoints.length > 0 || deviceIdentity?.fingerprint || workspaceCa?.configured) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-black/15 px-3 py-2 text-[11px]">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex items-center gap-1.5 font-medium text-white/90">
+                    <span>零服务器直连</span>
+                    {directEndpoints[0] && (
+                      <span className="rounded bg-white/15 px-1.5 py-0.5 font-metric text-[10px]">
+                        {directEndpoints[0].label} · {directEndpoints[0].host}:{directEndpoints[0].port}
+                      </span>
+                    )}
+                    {workspaceCa?.configured && (
+                      <span className="rounded bg-emerald-400/20 px-1.5 py-0.5 text-[10px] text-emerald-200">
+                        {workspaceCa.workspaceName}
+                      </span>
+                    )}
+                  </div>
+                  {deviceIdentity?.fingerprint && (
+                    <div className="font-metric truncate text-[10px] text-white/60">
+                      指纹: {deviceIdentity.fingerprint}
+                    </div>
+                  )}
+                </div>
+                {directEndpoints[0] && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const ep = directEndpoints[0]
+                      const uri = buildDirectConnectUri({
+                        wsUrl: ep.wsUrl,
+                        host: ep.host,
+                        port: ep.port,
+                        codeId: displayLocalId,
+                        assistCode: localAllowAssist ? localAssistCode : '',
+                        publicKeyHex: deviceIdentity?.publicKeyHex || '',
+                        fingerprint: deviceIdentity?.fingerprint || '',
+                        name: localDevice?.name || '',
+                      })
+                      if (uri) {
+                        navigator.clipboard?.writeText(uri)
+                        pushToast('success', `已复制零服务器直连链接（${ep.label}）`)
+                      }
+                    }}
+                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-white/15 px-2.5 text-[11px] font-medium text-white transition hover:bg-white/25"
+                  >
+                    <Copy className="h-3 w-3" />
+                    <span>复制直连链接</span>
+                  </button>
+                )}
               </div>
-              <span className="font-metric text-[10px] text-[var(--er-sky-muted)]">E2EE</span>
+            )}
+
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <div className="er-barcode" aria-hidden="true">
+                  {BAR_WIDTHS.map((bw, idx) => (
+                    <span key={idx} style={{ width: `${bw}px` }} />
+                  ))}
+                </div>
+                <span className="font-metric text-[10px] text-[var(--er-sky-muted)]">E2EE</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const share = localAllowAssist
+                    ? `EasyRemote 远程协助邀请\n设备ID：${displayLocalId}\n验证码：${localAssistCode}\n直接粘贴本消息到「伙伴设备 ID」框即可自动填入`
+                    : `EasyRemote 设备ID：${displayLocalId}`
+                  navigator.clipboard?.writeText(share)
+                  pushToast('success', localAllowAssist ? '已复制格式化协助话术' : '已复制设备 ID')
+                }}
+                className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--er-sky-pill)] px-3.5 text-[12px] font-semibold text-[var(--er-sky-pill-text)] shadow-sm transition hover:scale-[1.02]"
+              >
+                <Copy className="h-3 w-3" />
+                <span>复制邀请话术</span>
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                const share = localAllowAssist
-                  ? `EasyRemote 远程协助邀请\n设备ID：${displayLocalId}\n验证码：${localAssistCode}\n直接粘贴本消息到「伙伴设备 ID」框即可自动填入`
-                  : `EasyRemote 设备ID：${displayLocalId}`
-                navigator.clipboard?.writeText(share)
-                pushToast('success', localAllowAssist ? '已复制格式化协助话术' : '已复制设备 ID')
-              }}
-              className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--er-sky-pill)] px-3.5 text-[12px] font-semibold text-[var(--er-sky-pill-text)] shadow-sm transition hover:scale-[1.02]"
-            >
-              <Copy className="h-3 w-3" />
-              <span>复制邀请话术</span>
-            </button>
           </div>
         </div>
       </div>

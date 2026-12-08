@@ -45,7 +45,7 @@ export class FileTransferEngine {
       }
     }
     items.sort((a, b) => (a.isDir === b.isDir ? a.name.localeCompare(b.name) : a.isDir ? -1 : 1))
-    return { path: target, home: os.homedir(), items: items.slice(0, 200) }
+    return { path: target, home: os.homedir(), items: items.slice(0, 200), truncated: items.length > 200, total: items.length }
   }
 
   assertNotProtectedRoot(targetPath) {

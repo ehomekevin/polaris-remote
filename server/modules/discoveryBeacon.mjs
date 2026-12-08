@@ -1,5 +1,8 @@
 import dgram from 'node:dgram'
 import os from 'node:os'
+import { collectDirectConnectEndpoints } from '../../shared/directConnect.mjs'
+import { hashAccountForDiscovery } from '../../runtime/subsystems/lanDiscovery.mjs'
+import { buildDiscoveryBeacon } from '../../shared/discoveryBeacon.mjs'
 
 /**
  * Starts the UDP LAN discovery beacon responding to `easyremote:discover` probes with live peer account info.
@@ -37,21 +40,28 @@ export function startDiscoveryBeacon({
         )
       )
       const reqAccount = String(msg.accountId || '').trim()
-      const sameAccountMatch = Boolean(reqAccount && onlineAccounts.includes(reqAccount))
+      const reqSalt = String(msg.accountSalt || '').slice(0, 64)
+      const reqHash = String(msg.accountHash || '').toLowerCase()
+      // Answer only the "same account?" question; never broadcast the list of online account IDs.
+      const sameAccountMatch = Boolean(
+        (reqAccount && onlineAccounts.includes(reqAccount)) ||
+          (reqSalt && reqHash && onlineAccounts.some((acc) => hashAccountForDiscovery(reqSalt, acc) === reqHash))
+      )
       const reply = Buffer.from(
-        JSON.stringify({
-          type: 'easyremote:beacon',
-          service: 'easyremote-signaling',
-          version: '1.0.3',
-          hostname: os.hostname(),
-          port,
-          lanIps: getLanIps(),
-          clients: peersByClientId.size,
-          onlineAccounts,
-          sameAccountMatch,
-          requiresAuth: Boolean(authToken),
-          ts: msg.ts || Date.now(),
-        })
+        JSON.stringify(
+          buildDiscoveryBeacon({
+            hostname: os.hostname(),
+            port,
+            lanIps: getLanIps(),
+            directEndpoints: collectDirectConnectEndpoints({ port, interfaces: os.networkInterfaces() }),
+            clients: peersByClientId.size,
+            sameAccountMatch,
+            requiresAuth: Boolean(authToken),
+            // The public/self-hosted server never queues token-less receivers for approval.
+            capabilities: { secondScreenPairing: false },
+            ts: msg.ts || Date.now(),
+          })
+        )
       )
       udpBeacon.send(reply, rinfo.port, rinfo.address)
     })

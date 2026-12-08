@@ -1,0 +1,1737 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light" data-lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>北极星 Polaris — 零服务器 4K60 开源远程桌面与开发者工作台</title>
+  <meta name="description" content="Polaris 是一款面向开发者的开源远程桌面与协作工作台：VideoToolbox 4K60 硬件串流、WebGL2 CAS 锐化、Rust PTY 持久化终端、二进制 TCP 端口转发，以及 Ed25519 本地根证书零服务器免密组网。" />
+  <meta name="theme-color" content="#FAFBFD" />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="北极星 Polaris — 零服务器 4K60 开源远程桌面与开发者工作台" />
+  <meta property="og:description" content="开源免费 · 4K60 硬编串流 · Rust PTY 终端与端口隧道 · 零服务器 Ed25519 免密组网" />
+  <meta property="og:image" content="https://polaris-remote.pages.dev/assets/hero-ceramic-sky.png" />
+  <meta property="og:url" content="https://polaris-remote.pages.dev" />
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    :root,
+    [data-theme="light"] {
+      --er-font-display: 'Plus Jakarta Sans', 'Noto Sans SC', 'PingFang SC', -apple-system, BlinkMacSystemFont, sans-serif;
+      --er-font-sans: 'DM Sans', 'Noto Sans SC', 'PingFang SC', -apple-system, BlinkMacSystemFont, sans-serif;
+      --er-font-mono: 'IBM Plex Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+      --er-bg: #FAFBFD;
+      --er-sidebar: #ECEFF6;
+      --er-surface: #FFFFFF;
+      --er-subtle: #EDF2FA;
+      --er-hover: #E5ECF7;
+
+      --er-text: #111827;
+      --er-text-2: #4B5565;
+      --er-text-3: #8792A8;
+
+      --er-border: rgba(17, 24, 39, 0.08);
+      --er-border-strong: rgba(17, 24, 39, 0.14);
+
+      --er-accent: #3B82F6;
+      --er-accent-deep: #1D4ED8;
+      --er-accent-tint: rgba(59, 130, 246, 0.12);
+
+      --er-cta-bg: #111827;
+      --er-cta-hover: #1F2937;
+      --er-cta-text: #FFFFFF;
+
+      --er-online: #059669;
+      --er-online-tint: rgba(5, 150, 105, 0.12);
+
+      --er-sky-bg: linear-gradient(155deg, #E2EEFD 0%, #BBD6FB 52%, #86B5F8 100%);
+      --er-sky-border: rgba(120, 170, 245, 0.52);
+      --er-sky-shadow: 0 18px 34px -16px rgba(59, 130, 246, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+      --er-sky-text: #0F2347;
+      --er-sky-muted: rgba(15, 35, 71, 0.72);
+      --er-sky-glass: rgba(255, 255, 255, 0.62);
+      --er-sky-pill: #FFFFFF;
+      --er-sky-pill-text: #111827;
+
+      --er-card-shadow:
+        0 0 0 0.5px rgba(17, 24, 39, 0.08),
+        0 1px 2px rgba(15, 23, 42, 0.04),
+        0 8px 20px -8px rgba(15, 23, 42, 0.08),
+        inset 0 1px 0 rgba(255, 255, 255, 0.90);
+      --er-card-hover-shadow:
+        0 0 0 0.5px rgba(59, 130, 246, 0.25),
+        0 8px 28px -8px rgba(59, 130, 246, 0.18),
+        inset 0 1px 0 rgba(255, 255, 255, 0.95);
+      --er-btn-shadow:
+        0 0 0 0.5px rgba(17, 24, 39, 0.10),
+        0 1px 2px rgba(15, 23, 42, 0.05),
+        inset 0 1px 0 rgba(255, 255, 255, 0.95);
+      --er-nav-glass: rgba(250, 251, 253, 0.82);
+      --er-dot-color: rgba(17, 24, 39, 0.14);
+      --er-compare-highlight: rgba(59, 130, 246, 0.055);
+      color-scheme: light;
+    }
+
+    [data-theme="dark"] {
+      --er-bg: #0E1420;
+      --er-sidebar: #080C14;
+      --er-surface: #151D2C;
+      --er-subtle: #1A2336;
+      --er-hover: #212C42;
+
+      --er-text: #F8FAFC;
+      --er-text-2: #94A3B8;
+      --er-text-3: #64748B;
+
+      --er-border: rgba(255, 255, 255, 0.075);
+      --er-border-strong: rgba(255, 255, 255, 0.13);
+
+      --er-accent: #60A5FA;
+      --er-accent-deep: #93C5FD;
+      --er-accent-tint: rgba(96, 165, 250, 0.18);
+
+      --er-cta-bg: #F8FAFC;
+      --er-cta-hover: #E2E8F0;
+      --er-cta-text: #0B0F17;
+
+      --er-online: #10B981;
+      --er-online-tint: rgba(16, 185, 129, 0.16);
+
+      --er-sky-bg: linear-gradient(155deg, rgba(37, 99, 235, 0.30) 0%, rgba(23, 48, 112, 0.56) 55%, rgba(15, 28, 66, 0.84) 100%);
+      --er-sky-border: rgba(96, 165, 250, 0.28);
+      --er-sky-shadow: 0 24px 48px -18px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      --er-sky-text: #F8FAFC;
+      --er-sky-muted: rgba(226, 232, 240, 0.78);
+      --er-sky-glass: rgba(15, 23, 42, 0.52);
+      --er-sky-pill: #1E293B;
+      --er-sky-pill-text: #F8FAFC;
+
+      --er-card-shadow:
+        0 0 0 1px rgba(255, 255, 255, 0.07),
+        0 10px 28px -10px rgba(0, 0, 0, 0.55),
+        inset 0 1px 0 rgba(255, 255, 255, 0.05);
+      --er-card-hover-shadow:
+        0 0 0 1px rgba(96, 165, 250, 0.35),
+        0 18px 36px -12px rgba(0, 0, 0, 0.65),
+        inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      --er-btn-shadow:
+        0 0 0 1px rgba(255, 255, 255, 0.08),
+        0 2px 6px rgba(0, 0, 0, 0.35);
+      --er-nav-glass: rgba(14, 20, 32, 0.78);
+      --er-dot-color: rgba(148, 163, 184, 0.16);
+      --er-compare-highlight: rgba(96, 165, 250, 0.08);
+      color-scheme: dark;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+
+    body {
+      font-family: var(--er-font-sans);
+      background-color: var(--er-bg);
+      color: var(--er-text);
+      line-height: 1.6;
+      overflow-x: hidden;
+      transition: background-color 220ms ease, color 220ms ease;
+    }
+
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
+
+    button {
+      font: inherit;
+      color: inherit;
+      background: none;
+      border: none;
+      cursor: pointer;
+    }
+
+    code, pre, .mono {
+      font-family: var(--er-font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .container {
+      width: 100%;
+      max-width: 1160px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Architectural Dot Matrix & Ambient Mist */
+    .er-dot-floor {
+      position: absolute;
+      inset: 0;
+      background-image: radial-gradient(var(--er-dot-color) 1.15px, transparent 1.15px);
+      background-size: 14px 14px;
+      -webkit-mask-image: radial-gradient(ellipse 75% 65% at 50% 24%, #000 30%, transparent 86%);
+      mask-image: radial-gradient(ellipse 75% 65% at 50% 24%, #000 30%, transparent 86%);
+      pointer-events: none;
+    }
+
+    .ambient-top {
+      position: relative;
+      overflow: hidden;
+    }
+
+    .ambient-top::before {
+      content: "";
+      position: absolute;
+      top: -220px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: min(1240px, 110vw);
+      height: 520px;
+      background: radial-gradient(ellipse at center, rgba(134, 181, 248, 0.34) 0%, rgba(187, 214, 251, 0.14) 48%, transparent 74%);
+      pointer-events: none;
+      z-index: 0;
+    }
+
+    [data-theme="dark"] .ambient-top::before {
+      background: radial-gradient(ellipse at center, rgba(59, 130, 246, 0.24) 0%, rgba(30, 58, 138, 0.10) 48%, transparent 74%);
+    }
+
+    /* 1. Floating Frosted Glass Navbar */
+    .nav-shell {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      padding: 14px 24px 0;
+      pointer-events: none;
+    }
+
+    .navbar {
+      pointer-events: auto;
+      max-width: 1160px;
+      margin: 0 auto;
+      height: 60px;
+      padding: 0 14px 0 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      border-radius: 9999px;
+      background: var(--er-nav-glass);
+      backdrop-filter: blur(16px) saturate(160%);
+      -webkit-backdrop-filter: blur(16px) saturate(160%);
+      box-shadow: var(--er-card-shadow);
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .brand img {
+      height: 30px;
+      width: auto;
+      display: block;
+    }
+
+    [data-theme="light"] .brand-logo-dark { display: none; }
+    [data-theme="light"] .brand-logo-light { display: block; }
+    [data-theme="dark"] .brand-logo-light { display: none; }
+    [data-theme="dark"] .brand-logo-dark { display: block; }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .nav-links a {
+      padding: 7px 13px;
+      border-radius: 9999px;
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--er-text-2);
+      transition: background-color 160ms ease, color 160ms ease;
+    }
+
+    .nav-links a:hover {
+      background: var(--er-subtle);
+      color: var(--er-text);
+    }
+
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .pill-btn {
+      height: 36px;
+      padding: 0 12px;
+      border-radius: 9999px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12.5px;
+      font-weight: 600;
+      background: var(--er-surface);
+      color: var(--er-text);
+      box-shadow: var(--er-btn-shadow);
+      transition: transform 150ms cubic-bezier(0.32, 0.72, 0, 1), background-color 160ms ease;
+    }
+
+    .pill-btn:hover {
+      background: var(--er-subtle);
+      transform: translateY(-1px);
+    }
+
+    .pill-btn svg {
+      width: 14px;
+      height: 14px;
+      flex-shrink: 0;
+    }
+
+    .star-count {
+      font-family: var(--er-font-mono);
+      font-size: 11.5px;
+      padding: 1px 6px;
+      border-radius: 9999px;
+      background: var(--er-subtle);
+      color: var(--er-text-2);
+    }
+
+    .nav-cta {
+      height: 36px;
+      padding: 0 16px;
+      border-radius: 9999px;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 13px;
+      font-weight: 600;
+      background: var(--er-cta-bg);
+      color: var(--er-cta-text);
+      box-shadow: 0 6px 16px -6px rgba(17, 24, 39, 0.35);
+      transition: transform 150ms cubic-bezier(0.32, 0.72, 0, 1), background-color 160ms ease;
+    }
+
+    .nav-cta:hover {
+      background: var(--er-cta-hover);
+      transform: translateY(-1px);
+    }
+
+    /* 2. Hero Section */
+    .hero {
+      position: relative;
+      z-index: 1;
+      padding: 58px 0 56px;
+      text-align: center;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 9999px;
+      background: var(--er-surface);
+      box-shadow: var(--er-btn-shadow);
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--er-text-2);
+      margin-bottom: 24px;
+    }
+
+    .pulse-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 9999px;
+      background: var(--er-online);
+      box-shadow: 0 0 0 4px var(--er-online-tint);
+      animation: pulse 2.2s ease-in-out infinite;
+    }
+
+    @keyframes pulse {
+      0%, 100% { box-shadow: 0 0 0 3px var(--er-online-tint); }
+      50% { box-shadow: 0 0 0 6px rgba(5, 150, 105, 0.04); }
+    }
+
+    .hero h1 {
+      font-family: var(--er-font-display);
+      font-size: clamp(34px, 4.8vw, 56px);
+      font-weight: 800;
+      line-height: 1.13;
+      letter-spacing: -0.025em;
+      max-width: 900px;
+      margin: 0 auto 20px;
+      color: var(--er-text);
+    }
+
+    .hero-accent {
+      background: linear-gradient(125deg, #2563EB 0%, #3B82F6 55%, #0EA5E9 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+
+    [data-theme="dark"] .hero-accent {
+      background: linear-gradient(125deg, #60A5FA 0%, #38BDF8 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+    }
+
+    .hero-sub {
+      max-width: 680px;
+      margin: 0 auto 30px;
+      font-size: clamp(15px, 1.55vw, 17.5px);
+      color: var(--er-text-2);
+      line-height: 1.65;
+    }
+
+    .hero-cta-row {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    .btn-primary {
+      height: 48px;
+      padding: 0 24px;
+      border-radius: 9999px;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 15px;
+      font-weight: 600;
+      background: var(--er-cta-bg);
+      color: var(--er-cta-text);
+      box-shadow: 0 14px 28px -12px rgba(17, 24, 39, 0.45);
+      transition: transform 150ms cubic-bezier(0.32, 0.72, 0, 1), background-color 160ms ease, box-shadow 160ms ease;
+    }
+
+    .btn-primary:hover {
+      background: var(--er-cta-hover);
+      transform: translateY(-2px);
+      box-shadow: 0 18px 34px -12px rgba(17, 24, 39, 0.55);
+    }
+
+    .btn-secondary {
+      height: 48px;
+      padding: 0 22px;
+      border-radius: 9999px;
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      font-size: 15px;
+      font-weight: 600;
+      background: var(--er-surface);
+      color: var(--er-text);
+      box-shadow: var(--er-btn-shadow);
+      transition: transform 150ms cubic-bezier(0.32, 0.72, 0, 1), background-color 160ms ease;
+    }
+
+    .btn-secondary:hover {
+      background: var(--er-subtle);
+      transform: translateY(-2px);
+    }
+
+    .telemetry-strip {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px 14px;
+      padding: 6px 14px;
+      border-radius: 9999px;
+      background: var(--er-subtle);
+      border: 1px solid var(--er-border);
+      font-size: 12px;
+      color: var(--er-text-2);
+      margin-bottom: 34px;
+    }
+
+    .telemetry-sep {
+      width: 1px;
+      height: 12px;
+      background: var(--er-border-strong);
+    }
+
+    .sha-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 8px;
+      border-radius: 9999px;
+      background: var(--er-surface);
+      border: 1px solid var(--er-border);
+      font-family: var(--er-font-mono);
+      font-size: 11.5px;
+      color: var(--er-text);
+      transition: border-color 150ms ease, background-color 150ms ease;
+    }
+
+    .sha-chip:hover {
+      border-color: var(--er-accent);
+      background: var(--er-hover);
+    }
+
+    /* Ciel Ceramic-Sky Stage */
+    .sky-stage {
+      position: relative;
+      padding: 20px;
+      border-radius: 26px;
+      background: var(--er-sky-bg);
+      border: 1px solid var(--er-sky-border);
+      box-shadow: var(--er-sky-shadow);
+      margin-bottom: 22px;
+    }
+
+    .stage-topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 16px;
+      padding: 0 4px;
+    }
+
+    .stage-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--er-sky-text);
+    }
+
+    .stage-tabs {
+      display: inline-flex;
+      padding: 4px;
+      border-radius: 9999px;
+      background: var(--er-sky-glass);
+      border: 1px solid rgba(255, 255, 255, 0.55);
+      backdrop-filter: blur(10px);
+    }
+
+    [data-theme="dark"] .stage-tabs {
+      border-color: rgba(255, 255, 255, 0.14);
+    }
+
+    .stage-tab {
+      padding: 6px 14px;
+      border-radius: 9999px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--er-sky-muted);
+      transition: background-color 160ms ease, color 160ms ease, box-shadow 160ms ease;
+    }
+
+    .stage-tab.active {
+      background: var(--er-sky-pill);
+      color: var(--er-sky-pill-text);
+      box-shadow: 0 2px 8px rgba(15, 23, 42, 0.12);
+    }
+
+    .stage-frame {
+      position: relative;
+      border-radius: 18px;
+      overflow: hidden;
+      background: var(--er-surface);
+      box-shadow: 0 22px 44px -18px rgba(15, 35, 71, 0.28);
+      aspect-ratio: 16 / 9;
+    }
+
+    .stage-frame img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+      transition: opacity 220ms ease;
+    }
+
+    .stage-frame img.hidden {
+      display: none;
+    }
+
+    /* Metric Strip */
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .metric-card {
+      text-align: left;
+      padding: 18px 20px;
+      border-radius: 18px;
+      background: var(--er-surface);
+      box-shadow: var(--er-card-shadow);
+    }
+
+    .metric-val {
+      font-family: var(--er-font-mono);
+      font-size: 24px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--er-text);
+      margin-bottom: 4px;
+    }
+
+    .metric-val.online {
+      color: var(--er-online);
+    }
+
+    .metric-label {
+      font-size: 13px;
+      color: var(--er-text-2);
+    }
+
+    /* Section Headers */
+    section.band {
+      padding: 76px 0;
+    }
+
+    .section-head {
+      max-width: 700px;
+      margin: 0 auto 44px;
+      text-align: center;
+    }
+
+    .kicker {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 12px;
+      border-radius: 9999px;
+      background: var(--er-accent-tint);
+      color: var(--er-accent-deep);
+      font-family: var(--er-font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      margin-bottom: 14px;
+    }
+
+    [data-theme="dark"] .kicker {
+      color: var(--er-accent);
+    }
+
+    .section-head h2 {
+      font-family: var(--er-font-display);
+      font-size: clamp(26px, 3.2vw, 38px);
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      line-height: 1.2;
+      margin-bottom: 12px;
+    }
+
+    .section-head p {
+      font-size: 16px;
+      color: var(--er-text-2);
+    }
+
+    /* 3. Bento Grid */
+    .bento-grid {
+      display: grid;
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      gap: 18px;
+    }
+
+    .bento-card {
+      border-radius: 22px;
+      background: var(--er-surface);
+      box-shadow: var(--er-card-shadow);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      transition: transform 200ms cubic-bezier(0.32, 0.72, 0, 1), box-shadow 200ms ease;
+    }
+
+    .bento-card:hover {
+      transform: translateY(-2px);
+      box-shadow: var(--er-card-hover-shadow);
+    }
+
+    .bento-large {
+      grid-column: span 6;
+    }
+
+    .bento-small {
+      grid-column: span 6;
+      padding: 28px;
+    }
+
+    .bento-sky {
+      background: var(--er-sky-bg);
+      border: 1px solid var(--er-sky-border);
+      box-shadow: var(--er-sky-shadow);
+      color: var(--er-sky-text);
+    }
+
+    .bento-media {
+      aspect-ratio: 16 / 9;
+      background: var(--er-subtle);
+      overflow: hidden;
+      border-bottom: 1px solid var(--er-border);
+    }
+
+    .bento-media img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+
+    .bento-body {
+      padding: 24px 26px 28px;
+    }
+
+    .tag-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+      margin-bottom: 12px;
+    }
+
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 10px;
+      border-radius: 9999px;
+      font-family: var(--er-font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      background: var(--er-subtle);
+      color: var(--er-text-2);
+    }
+
+    .bento-sky .chip {
+      background: var(--er-sky-glass);
+      color: var(--er-sky-text);
+    }
+
+    .bento-card h3 {
+      font-family: var(--er-font-display);
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      margin-bottom: 10px;
+    }
+
+    .bento-card p {
+      font-size: 14.5px;
+      color: var(--er-text-2);
+      line-height: 1.65;
+    }
+
+    .bento-sky p {
+      color: var(--er-sky-muted);
+    }
+
+    /* 4. Zero-Server Spotlight */
+    .split-grid {
+      display: grid;
+      grid-template-columns: 1.05fr 0.95fr;
+      gap: 32px;
+      align-items: center;
+    }
+
+    .spotlight-media {
+      position: relative;
+      border-radius: 24px;
+      padding: 14px;
+      background: var(--er-surface);
+      box-shadow: var(--er-card-shadow);
+    }
+
+    .spotlight-media img {
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      object-fit: cover;
+      border-radius: 16px;
+      display: block;
+    }
+
+    .steps-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .step-card {
+      display: flex;
+      gap: 16px;
+      align-items: flex-start;
+      padding: 20px 22px;
+      border-radius: 18px;
+      background: var(--er-surface);
+      box-shadow: var(--er-card-shadow);
+    }
+
+    .step-num {
+      flex-shrink: 0;
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      display: grid;
+      place-items: center;
+      font-family: var(--er-font-mono);
+      font-size: 13px;
+      font-weight: 600;
+      background: var(--er-accent-tint);
+      color: var(--er-accent-deep);
+    }
+
+    [data-theme="dark"] .step-num {
+      color: var(--er-accent);
+    }
+
+    .step-card h3 {
+      font-family: var(--er-font-display);
+      font-size: 16px;
+      font-weight: 700;
+      margin-bottom: 5px;
+    }
+
+    .step-card p {
+      font-size: 13.8px;
+      color: var(--er-text-2);
+      line-height: 1.6;
+    }
+
+    /* 5. Comparison Table */
+    .table-card {
+      border-radius: 22px;
+      background: var(--er-surface);
+      box-shadow: var(--er-card-shadow);
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      min-width: 680px;
+      text-align: left;
+    }
+
+    th, td {
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--er-border);
+      font-size: 14px;
+      vertical-align: middle;
+    }
+
+    tr:last-child td {
+      border-bottom: none;
+    }
+
+    th {
+      font-family: var(--er-font-display);
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--er-text-2);
+      background: var(--er-subtle);
+    }
+
+    th.col-polaris,
+    td.col-polaris {
+      background: var(--er-compare-highlight);
+    }
+
+    th.col-polaris {
+      color: var(--er-accent-deep);
+    }
+
+    [data-theme="dark"] th.col-polaris {
+      color: var(--er-accent);
+    }
+
+    .polaris-badge {
+      display: inline-block;
+      margin-left: 6px;
+      padding: 2px 8px;
+      border-radius: 9999px;
+      font-size: 10.5px;
+      font-weight: 600;
+      background: var(--er-accent);
+      color: #FFFFFF;
+      vertical-align: middle;
+    }
+
+    .ok-tag {
+      color: var(--er-online);
+      font-weight: 600;
+    }
+
+    .muted-tag {
+      color: var(--er-text-2);
+    }
+
+    /* 6. Quickstart Terminal */
+    .quickstart-shell {
+      border-radius: 22px;
+      padding: 20px;
+      background: var(--er-surface);
+      box-shadow: var(--er-card-shadow);
+    }
+
+    .qs-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .qs-tabs {
+      display: inline-flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 4px;
+      border-radius: 12px;
+      background: var(--er-subtle);
+    }
+
+    .qs-tab {
+      padding: 7px 14px;
+      border-radius: 9px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--er-text-2);
+      transition: background-color 150ms ease, color 150ms ease;
+    }
+
+    .qs-tab.active {
+      background: var(--er-surface);
+      color: var(--er-text);
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+    }
+
+    .copy-btn {
+      height: 34px;
+      padding: 0 13px;
+      border-radius: 10px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12.5px;
+      font-weight: 600;
+      background: var(--er-subtle);
+      color: var(--er-text);
+      border: 1px solid var(--er-border);
+      transition: background-color 150ms ease;
+    }
+
+    .copy-btn:hover {
+      background: var(--er-hover);
+    }
+
+    .terminal-box {
+      border-radius: 16px;
+      background: #0F172A;
+      color: #E2E8F0;
+      padding: 20px 22px;
+      overflow-x: auto;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    .terminal-box pre {
+      font-size: 13.5px;
+      line-height: 1.75;
+      white-space: pre;
+    }
+
+    .terminal-note {
+      margin-top: 12px;
+      font-size: 13px;
+      color: var(--er-text-2);
+    }
+
+    /* 7. Closing Ciel Banner & Footer */
+    .closing-banner {
+      padding: 46px 32px;
+      border-radius: 26px;
+      background: var(--er-sky-bg);
+      border: 1px solid var(--er-sky-border);
+      box-shadow: var(--er-sky-shadow);
+      text-align: center;
+    }
+
+    .closing-banner h2 {
+      font-family: var(--er-font-display);
+      font-size: clamp(26px, 3vw, 36px);
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      color: var(--er-sky-text);
+      margin-bottom: 12px;
+    }
+
+    .closing-banner p {
+      max-width: 600px;
+      margin: 0 auto 26px;
+      font-size: 15.5px;
+      color: var(--er-sky-muted);
+    }
+
+    .closing-actions {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    .btn-sky-glass {
+      height: 48px;
+      padding: 0 22px;
+      border-radius: 9999px;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 15px;
+      font-weight: 600;
+      background: var(--er-sky-pill);
+      color: var(--er-sky-pill-text);
+      box-shadow: 0 8px 20px -10px rgba(15, 35, 71, 0.25);
+      transition: transform 150ms cubic-bezier(0.32, 0.72, 0, 1);
+    }
+
+    .btn-sky-glass:hover {
+      transform: translateY(-2px);
+    }
+
+    footer {
+      padding: 36px 0 48px;
+      border-top: 1px solid var(--er-border);
+      margin-top: 64px;
+    }
+
+    .footer-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 16px;
+      font-size: 13px;
+      color: var(--er-text-2);
+    }
+
+    .footer-links {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 18px;
+    }
+
+    .footer-links a:hover {
+      color: var(--er-text);
+    }
+
+    /* Responsive */
+    @media (max-width: 960px) {
+      .nav-links { display: none; }
+      .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .bento-large, .bento-small { grid-column: span 12; }
+      .split-grid { grid-template-columns: 1fr; }
+    }
+
+    @media (max-width: 600px) {
+      .nav-shell { padding: 10px 14px 0; }
+      .navbar { padding: 0 10px 0 14px; }
+      .star-pill { display: none; }
+      .hero { padding: 40px 0 42px; }
+      .sky-stage { padding: 12px; border-radius: 20px; }
+      .metrics-grid { grid-template-columns: 1fr; }
+      section.band { padding: 54px 0; }
+      .closing-banner { padding: 34px 20px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="nav-shell">
+    <header class="navbar">
+      <a href="#" class="brand" aria-label="Polaris Home">
+        <img src="assets/polaris-lockup-light.png" alt="北极星 Polaris" class="brand-logo-light" />
+        <img src="assets/polaris-lockup-dark.png" alt="北极星 Polaris" class="brand-logo-dark" />
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#capabilities" data-i18n="nav_cap">核心能力</a>
+        <a href="#zero-server" data-i18n="nav_zero">零服务器组网</a>
+        <a href="#compare" data-i18n="nav_compare">架构对比</a>
+        <a href="#quickstart" data-i18n="nav_quick">快速开始</a>
+      </nav>
+      <div class="nav-actions">
+        <a href="https://github.com/ehomekevin/polaris-remote" target="_blank" rel="noopener" class="pill-btn star-pill" aria-label="GitHub Repository">
+          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></svg>
+          <span>Star</span>
+          <span class="star-count" id="gh-stars">—</span>
+        </a>
+        <button type="button" class="pill-btn" id="theme-toggle" aria-label="Toggle theme">
+          <span id="theme-icon">☾</span>
+        </button>
+        <button type="button" class="pill-btn" id="lang-toggle" aria-label="Switch language">EN</button>
+        <a href="https://github.com/ehomekevin/polaris-remote/releases/latest/download/Polaris-macOS-arm64.dmg" id="nav-download" class="nav-cta" data-i18n="nav_dl">下载 macOS</a>
+      </div>
+    </header>
+  </div>
+
+  <main class="ambient-top">
+    <div class="er-dot-floor" aria-hidden="true"></div>
+
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container">
+        <div class="status-pill">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          <span id="hero-badge-text" data-i18n="hero_badge">开源免费 · v1.0.9 · 零服务器 P2P 直连</span>
+        </div>
+
+        <h1 data-i18n-html="hero_title">
+          把 <span class="hero-accent">4K60 硬件串流</span>与开发者工作台<br />装进零服务器开源底座
+        </h1>
+
+        <p class="hero-sub" data-i18n="hero_sub">
+          VideoToolbox HEVC 硬编 + WebGL2 CAS 锐化 + Rust PTY 持久化终端 + Ed25519 本地根证书免密组网。源码完全开放，告别限速、广告与强制账号绑定。
+        </p>
+
+        <div class="hero-cta-row">
+          <a href="https://github.com/ehomekevin/polaris-remote/releases/latest/download/Polaris-macOS-arm64.dmg" id="hero-dmg-btn" class="btn-primary">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span data-i18n="hero_cta_dl">下载 macOS (.dmg)</span>
+          </a>
+          <a href="https://github.com/ehomekevin/polaris-remote" target="_blank" rel="noopener" class="btn-secondary">
+            <svg width="17" height="17" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+            <span data-i18n="hero_cta_src">查看 GitHub 源码</span>
+          </a>
+        </div>
+
+        <div class="telemetry-strip">
+          <span><strong class="mono" id="release-ver">v1.0.9</strong></span>
+          <span class="telemetry-sep" aria-hidden="true"></span>
+          <span>Apple Silicon · <span class="mono" id="release-size">77.5 MB</span></span>
+          <span class="telemetry-sep" aria-hidden="true"></span>
+          <button type="button" class="sha-chip" id="copy-sha-btn" title="Copy SHA-256">
+            <span>SHA-256:</span>
+            <span id="release-sha-short">0755fa4d…337a3e</span>
+            <span id="copy-sha-label" data-i18n="copy_short">复制</span>
+          </button>
+        </div>
+
+        <div class="sky-stage">
+          <div class="stage-topbar">
+            <div class="stage-label">
+              <span class="pulse-dot" aria-hidden="true"></span>
+              <span data-i18n="stage_title">Polaris · Ciel Ceramic-Sky 工作台与视觉舞台</span>
+            </div>
+            <div class="stage-tabs" role="tablist" aria-label="Hero Preview Mode">
+              <button type="button" class="stage-tab active" data-stage="brand" role="tab" aria-selected="true" data-i18n="stage_tab_brand">品牌主视觉</button>
+              <button type="button" class="stage-tab" data-stage="app" role="tab" aria-selected="false" data-i18n="stage_tab_app">产品工作台实景</button>
+            </div>
+          </div>
+          <div class="stage-frame">
+            <img id="hero-img-brand" src="assets/hero-ceramic-sky.png" alt="Polaris Ceramic-Sky Hardware Connection Visual" />
+            <img id="hero-img-app" class="hidden" src="assets/polaris-hero-preview.png" alt="Polaris Remote Workstation Console UI" />
+          </div>
+        </div>
+
+        <div class="metrics-grid">
+          <div class="metric-card">
+            <div class="metric-val">4K · 60fps</div>
+            <div class="metric-label" data-i18n="m1_label">VideoToolbox HEVC 硬件管线</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-val online">&lt; 10 ms</div>
+            <div class="metric-label" data-i18n="m2_label">局域网 / IPv6 P2P 直连延迟</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-val">0</div>
+            <div class="metric-label" data-i18n="m3_label">必需购买的中心中继服务器</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-val">Ed25519</div>
+            <div class="metric-label" data-i18n="m4_label">本地根证书互信与签名更新</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Bento Capabilities -->
+    <section id="capabilities" class="band">
+      <div class="container">
+        <div class="section-head">
+          <span class="kicker">CAPABILITIES</span>
+          <h2 data-i18n="cap_title">不止于远控桌面，而是完整的远程开发工作台</h2>
+          <p data-i18n="cap_sub">把商业级音视频传输、持久化终端、端口隧道与无线副屏，全部收敛进同一个可自由修改的开源桌面应用。</p>
+        </div>
+
+        <div class="bento-grid">
+          <article class="bento-card bento-large">
+            <div class="bento-media">
+              <img src="assets/scene-4k-pipeline.png" alt="4K60 VideoToolbox HEVC and WebGL2 CAS pipeline" loading="lazy" />
+            </div>
+            <div class="bento-body">
+              <div class="tag-row">
+                <span class="chip">VideoToolbox HEVC</span>
+                <span class="chip">WebGL2 CAS</span>
+                <span class="chip">AIMD BWE + FEC</span>
+              </div>
+              <h3 data-i18n="c1_title">真 4K60 硬件串流与文字锐化管线</h3>
+              <p data-i18n="c1_desc">Retina 4K 原始采集搭配 macOS VideoToolbox 硬编码与 WebGL2 CAS 边缘对比度自适应锐化，代码小字不发虚；结合 Soft-BWE 拥塞控制与条带前向纠错（FEC），弱网下依然稳定跟手。</p>
+            </div>
+          </article>
+
+          <article class="bento-card bento-large">
+            <div class="bento-media">
+              <img src="assets/scene-dev-cockpit.png" alt="Rust PTY persistent terminal and binary TCP port forwarding" loading="lazy" />
+            </div>
+            <div class="bento-body">
+              <div class="tag-row">
+                <span class="chip">Rust PTY Daemon</span>
+                <span class="chip">TCP Tunnel</span>
+                <span class="chip">Chrome CDP</span>
+              </div>
+              <h3 data-i18n="c2_title">内置 Rust PTY 终端与二进制端口映射</h3>
+              <p data-i18n="c2_desc">独立 Rust PTY 守护进程支持会话断线保留与一键回放快照；零握手延迟二进制 TCP 隧道直接把远端本地服务（如 localhost:3000 / Postgres）映射回本机，还支持远程 Chrome 调试与断点续传。</p>
+            </div>
+          </article>
+
+          <article class="bento-card bento-small bento-sky">
+            <div class="tag-row">
+              <span class="chip">macOS &amp; Windows</span>
+              <span class="chip">Mobile PWA</span>
+              <span class="chip">Second Screen</span>
+            </div>
+            <h3 data-i18n="c3_title">跨平台互联与无线扩展副屏</h3>
+            <p data-i18n="c3_desc">同一套信令协议覆盖 macOS、Windows 宿主机（DXGI / SendInput）以及手机 / 平板浏览器控制端，一键即可把闲置 iPad 或旧笔记本变成低延迟无线副屏。</p>
+          </article>
+
+          <article class="bento-card bento-small">
+            <div class="tag-row">
+              <span class="chip">Ed25519 Manifest</span>
+              <span class="chip">GitHub Releases</span>
+              <span class="chip">Contract Tests</span>
+            </div>
+            <h3 data-i18n="c4_title">密码学签名交付与全量协议契约测试</h3>
+            <p data-i18n="c4_desc">所有构建产物与更新清单均经 Ed25519 私钥签名并内置防降级保护，直接托管于 GitHub Releases，并由本地契约测试覆盖状态机、二进制帧、终端守护进程与更新校验。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Zero-Server Networking -->
+    <section id="zero-server" class="band">
+      <div class="container">
+        <div class="section-head">
+          <span class="kicker">ZERO-SERVER MESH</span>
+          <h2 data-i18n="z_title">无需购买中心服务器，也能多设备免密组网</h2>
+          <p data-i18n="z_sub">通过本地 Ed25519 Workspace Root CA 与去中心化互信签发，把主控权彻底留给自己的设备。</p>
+        </div>
+
+        <div class="split-grid">
+          <div class="spotlight-media">
+            <img src="assets/scene-zero-server.png" alt="Zero-server Ed25519 peer-to-peer mesh trust topology" loading="lazy" />
+          </div>
+
+          <div class="steps-stack">
+            <div class="step-card">
+              <div class="step-num">01</div>
+              <div>
+                <h3 data-i18n="z1_title">首台设备生成 Workspace Root CA</h3>
+                <p data-i18n="z1_desc">首次启用零服务器工作区时，客户端在本地安全存储中签发专属 Ed25519 根证书，私钥永不上传任何第三方服务器。</p>
+              </div>
+            </div>
+            <div class="step-card">
+              <div class="step-num">02</div>
+              <div>
+                <h3 data-i18n="z2_title">局域网 / 一次性配对码交换证书</h3>
+                <p data-i18n="z2_desc">新设备加入时无需注册账号密码，通过局域网发现、二维码或一次性配对码完成双向公钥质询并同步 CRL 吊销列表。</p>
+              </div>
+            </div>
+            <div class="step-card">
+              <div class="step-num">03</div>
+              <div>
+                <h3 data-i18n="z3_title">直连 P2P 或 1 分钟自建免费边缘信令</h3>
+                <p data-i18n="z3_desc">内网与双栈 IPv6 / Tailscale 下直连建链；跨公网时可用一条命令把信令免费部署到你自己的 Cloudflare Workers 边缘节点。</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Engineering Comparison -->
+    <section id="compare" class="band">
+      <div class="container">
+        <div class="section-head">
+          <span class="kicker">COMPARISON</span>
+          <h2 data-i18n="cmp_title">清晰对比：为什么开发者会换用 Polaris</h2>
+          <p data-i18n="cmp_sub">不堆花哨概念，只看源码控制权、真实画质、开发效率与运行成本。</p>
+        </div>
+
+        <div class="table-card">
+          <table>
+            <thead>
+              <tr>
+                <th data-i18n="th_dim">核心维度</th>
+                <th class="col-polaris">Polaris <span class="polaris-badge" data-i18n="badge_oss">开源</span></th>
+                <th data-i18n="th_comm">传统商业远控（ToDesk / 向日葵）</th>
+                <th>RustDesk</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td data-i18n="r1_dim">源码可控与二次开发</td>
+                <td class="col-polaris ok-tag" data-i18n="r1_p">100% TypeScript / Electron / Rust 开源可改</td>
+                <td class="muted-tag" data-i18n="r1_c">闭源客户端，协议与逻辑不可审计</td>
+                <td class="muted-tag" data-i18n="r1_r">开源可自建，桌面/工具链集成偏基础</td>
+              </tr>
+              <tr>
+                <td data-i18n="r2_dim">零服务器免密组网</td>
+                <td class="col-polaris ok-tag" data-i18n="r2_p">支持本地 Root CA + 点对点互信 + 直连 Mesh</td>
+                <td class="muted-tag" data-i18n="r2_c">强绑定云端账号与官方中心节点</td>
+                <td class="muted-tag" data-i18n="r2_r">依赖 ID/中继服务器或手工直连 IP</td>
+              </tr>
+              <tr>
+                <td data-i18n="r3_dim">4K60 硬编与文字锐化</td>
+                <td class="col-polaris ok-tag" data-i18n="r3_p">VideoToolbox HEVC + WebGL2 CAS + AIMD BWE</td>
+                <td class="muted-tag" data-i18n="r3_c">4K / 高帧率 / 真彩多为会员付费解锁</td>
+                <td class="muted-tag" data-i18n="r3_r">常规 H264/VP9 编码，无 CAS 锐化</td>
+              </tr>
+              <tr>
+                <td data-i18n="r4_dim">开发者工具链内置</td>
+                <td class="col-polaris ok-tag" data-i18n="r4_p">Rust PTY 持久化终端 + TCP 端口隧道 + CDP</td>
+                <td class="muted-tag" data-i18n="r4_c">无原生持久化终端或二进制端口映射</td>
+                <td class="muted-tag" data-i18n="r4_r">基础终端与端口转发</td>
+              </tr>
+              <tr>
+                <td data-i18n="r5_dim">免费额度与带宽限制</td>
+                <td class="col-polaris ok-tag" data-i18n="r5_p">零限速、零时长/画质门槛</td>
+                <td class="muted-tag" data-i18n="r5_c">免费版限流 / 限并发 / 广告弹窗</td>
+                <td class="muted-tag" data-i18n="r5_r">公共服务器带宽受限</td>
+              </tr>
+              <tr>
+                <td data-i18n="r6_dim">边缘信令自建成本</td>
+                <td class="col-polaris ok-tag" data-i18n="r6_p">Cloudflare Workers 免费套餐 1 分钟部署</td>
+                <td class="muted-tag" data-i18n="r6_c">不支持个人免费私有部署</td>
+                <td class="muted-tag" data-i18n="r6_r">需自购 VPS 运行 hbbs / hbbr</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 30s Quickstart -->
+    <section id="quickstart" class="band">
+      <div class="container">
+        <div class="section-head">
+          <span class="kicker">QUICKSTART</span>
+          <h2 data-i18n="q_title">30 秒下载验证、源码启动或部署私有信令</h2>
+          <p data-i18n="q_sub">选择最适合你的接入方式，一键复制命令即可上手。</p>
+        </div>
+
+        <div class="quickstart-shell">
+          <div class="qs-header">
+            <div class="qs-tabs" role="tablist">
+              <button type="button" class="qs-tab active" data-qs="dmg" role="tab" aria-selected="true" data-i18n="qt_1">下载与 SHA-256 校验</button>
+              <button type="button" class="qs-tab" data-qs="src" role="tab" aria-selected="false" data-i18n="qt_2">源码启动与二次开发</button>
+              <button type="button" class="qs-tab" data-qs="cf" role="tab" aria-selected="false" data-i18n="qt_3">免费部署 Cloudflare 信令</button>
+            </div>
+            <button type="button" class="copy-btn" id="qs-copy-btn">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              <span id="qs-copy-label" data-i18n="copy_cmd">复制命令</span>
+            </button>
+          </div>
+
+          <div class="terminal-box">
+            <pre><code id="qs-code"></code></pre>
+          </div>
+          <p class="terminal-note" id="qs-note"></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Closing CTA Banner -->
+    <section class="container">
+      <div class="closing-banner">
+        <h2 data-i18n="close_title">把远程工作流的控制权拿回自己手里</h2>
+        <p data-i18n="close_sub">下载最新 macOS 安装包即刻开用，或 Clone 仓库定制只属于你的远程协议、面板与组网拓扑。</p>
+        <div class="closing-actions">
+          <a href="https://github.com/ehomekevin/polaris-remote/releases/latest/download/Polaris-macOS-arm64.dmg" id="close-dmg-btn" class="btn-primary">
+            <span data-i18n="hero_cta_dl">下载 macOS (.dmg)</span>
+          </a>
+          <a href="https://github.com/ehomekevin/polaris-remote/releases" target="_blank" rel="noopener" class="btn-sky-glass">
+            <span data-i18n="close_releases">浏览全部 Releases</span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div>© 2026 北极星 Polaris · Open-Source Remote Workstation</div>
+      <div class="footer-links">
+        <a href="https://github.com/ehomekevin/polaris-remote" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/ehomekevin/polaris-remote/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/ehomekevin/polaris-remote/issues" target="_blank" rel="noopener">Issues</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      const REPO = 'ehomekevin/polaris-remote'
+      const FALLBACK_SHA = '0755fa4d3b45c4604d3a6a1965a10d5a57fa089ffb520391199c805e43337a3e'
+      let fullSha = FALLBACK_SHA
+      let currentLang = 'zh'
+      let currentQs = 'dmg'
+
+      const I18N = {
+        zh: {
+          nav_cap: '核心能力',
+          nav_zero: '零服务器组网',
+          nav_compare: '架构对比',
+          nav_quick: '快速开始',
+          nav_dl: '下载 macOS',
+          hero_badge: '开源免费 · v1.0.9 · 零服务器 P2P 直连',
+          hero_title: '把 <span class="hero-accent">4K60 硬件串流</span>与开发者工作台<br />装进零服务器开源底座',
+          hero_sub: 'VideoToolbox HEVC 硬编 + WebGL2 CAS 锐化 + Rust PTY 持久化终端 + Ed25519 本地根证书免密组网。源码完全开放，告别限速、广告与强制账号绑定。',
+          hero_cta_dl: '下载 macOS (.dmg)',
+          hero_cta_src: '查看 GitHub 源码',
+          copy_short: '复制',
+          copied_short: '已复制',
+          stage_title: 'Polaris · Ciel Ceramic-Sky 工作台与视觉舞台',
+          stage_tab_brand: '品牌主视觉',
+          stage_tab_app: '产品工作台实景',
+          m1_label: 'VideoToolbox HEVC 硬件管线',
+          m2_label: '局域网 / IPv6 P2P 直连延迟',
+          m3_label: '必需购买的中心中继服务器',
+          m4_label: '本地根证书互信与签名更新',
+          cap_title: '不止于远控桌面，而是完整的远程开发工作台',
+          cap_sub: '把商业级音视频传输、持久化终端、端口隧道与无线副屏，全部收敛进同一个可自由修改的开源桌面应用。',
+          c1_title: '真 4K60 硬件串流与文字锐化管线',
+          c1_desc: 'Retina 4K 原始采集搭配 macOS VideoToolbox 硬编码与 WebGL2 CAS 边缘对比度自适应锐化，代码小字不发虚；结合 Soft-BWE 拥塞控制与条带前向纠错（FEC），弱网下依然稳定跟手。',
+          c2_title: '内置 Rust PTY 终端与二进制端口映射',
+          c2_desc: '独立 Rust PTY 守护进程支持会话断线保留与一键回放快照；零握手延迟二进制 TCP 隧道直接把远端本地服务（如 localhost:3000 / Postgres）映射回本机，还支持远程 Chrome 调试与断点续传。',
+          c3_title: '跨平台互联与无线扩展副屏',
+          c3_desc: '同一套信令协议覆盖 macOS、Windows 宿主机（DXGI / SendInput）以及手机 / 平板浏览器控制端，一键即可把闲置 iPad 或旧笔记本变成低延迟无线副屏。',
+          c4_title: '密码学签名交付与全量协议契约测试',
+          c4_desc: '所有构建产物与更新清单均经 Ed25519 私钥签名并内置防降级保护，直接托管于 GitHub Releases，并由本地契约测试覆盖状态机、二进制帧、终端守护进程与更新校验。',
+          z_title: '无需购买中心服务器，也能多设备免密组网',
+          z_sub: '通过本地 Ed25519 Workspace Root CA 与去中心化互信签发，把主控权彻底留给自己的设备。',
+          z1_title: '首台设备生成 Workspace Root CA',
+          z1_desc: '首次启用零服务器工作区时，客户端在本地安全存储中签发专属 Ed25519 根证书，私钥永不上传任何第三方服务器。',
+          z2_title: '局域网 / 一次性配对码交换证书',
+          z2_desc: '新设备加入时无需注册账号密码，通过局域网发现、二维码或一次性配对码完成双向公钥质询并同步 CRL 吊销列表。',
+          z3_title: '直连 P2P 或 1 分钟自建免费边缘信令',
+          z3_desc: '内网与双栈 IPv6 / Tailscale 下直连建链；跨公网时可用一条命令把信令免费部署到你自己的 Cloudflare Workers 边缘节点。',
+          cmp_title: '清晰对比：为什么开发者会换用 Polaris',
+          cmp_sub: '不堆花哨概念，只看源码控制权、真实画质、开发效率与运行成本。',
+          th_dim: '核心维度',
+          badge_oss: '开源',
+          th_comm: '传统商业远控（ToDesk / 向日葵）',
+          r1_dim: '源码可控与二次开发',
+          r1_p: '100% TypeScript / Electron / Rust 开源可改',
+          r1_c: '闭源客户端，协议与逻辑不可审计',
+          r1_r: '开源可自建，桌面/工具链集成偏基础',
+          r2_dim: '零服务器免密组网',
+          r2_p: '支持本地 Root CA + 点对点互信 + 直连 Mesh',
+          r2_c: '强绑定云端账号与官方中心节点',
+          r2_r: '依赖 ID/中继服务器或手工直连 IP',
+          r3_dim: '4K60 硬编与文字锐化',
+          r3_p: 'VideoToolbox HEVC + WebGL2 CAS + AIMD BWE',
+          r3_c: '4K / 高帧率 / 真彩多为会员付费解锁',
+          r3_r: '常规 H264/VP9 编码，无 CAS 锐化',
+          r4_dim: '开发者工具链内置',
+          r4_p: 'Rust PTY 持久化终端 + TCP 端口隧道 + CDP',
+          r4_c: '无原生持久化终端或二进制端口映射',
+          r4_r: '基础终端与端口转发',
+          r5_dim: '免费额度与带宽限制',
+          r5_p: '零限速、零时长/画质门槛',
+          r5_c: '免费版限流 / 限并发 / 广告弹窗',
+          r5_r: '公共服务器带宽受限',
+          r6_dim: '边缘信令自建成本',
+          r6_p: 'Cloudflare Workers 免费套餐 1 分钟部署',
+          r6_c: '不支持个人免费私有部署',
+          r6_r: '需自购 VPS 运行 hbbs / hbbr',
+          q_title: '30 秒下载验证、源码启动或部署私有信令',
+          q_sub: '选择最适合你的接入方式，一键复制命令即可上手。',
+          qt_1: '下载与 SHA-256 校验',
+          qt_2: '源码启动与二次开发',
+          qt_3: '免费部署 Cloudflare 信令',
+          copy_cmd: '复制命令',
+          copied_cmd: '已复制',
+          close_title: '把远程工作流的控制权拿回自己手里',
+          close_sub: '下载最新 macOS 安装包即刻开用，或 Clone 仓库定制只属于你的远程协议、面板与组网拓扑。',
+          close_releases: '浏览全部 Releases',
+        },
+        en: {
+          nav_cap: 'Capabilities',
+          nav_zero: 'Zero-Server Mesh',
+          nav_compare: 'Compare',
+          nav_quick: 'Quickstart',
+          nav_dl: 'Download macOS',
+          hero_badge: 'Open Source · v1.0.9 · Zero-Server P2P Mesh',
+          hero_title: '<span class="hero-accent">4K60 Hardware Streaming</span> &amp; Dev Cockpit<br />in an Open-Source Zero-Server Stack',
+          hero_sub: 'VideoToolbox HEVC hardware encoding, WebGL2 CAS sharpening, persistent Rust PTY daemon, binary TCP port tunnels, and Ed25519 local Root CA mesh trust — with zero rate limits or mandatory cloud logins.',
+          hero_cta_dl: 'Download macOS (.dmg)',
+          hero_cta_src: 'View Source on GitHub',
+          copy_short: 'Copy',
+          copied_short: 'Copied',
+          stage_title: 'Polaris · Ciel Ceramic-Sky Workstation & Visual Stage',
+          stage_tab_brand: 'Key Visual',
+          stage_tab_app: 'Console Preview',
+          m1_label: 'VideoToolbox HEVC Hardware Pipeline',
+          m2_label: 'LAN / IPv6 Direct P2P Latency',
+          m3_label: 'Required Central Relay Servers',
+          m4_label: 'Local Root CA Trust & Signed Updates',
+          cap_title: 'More than screen sharing — a complete remote dev cockpit',
+          cap_sub: 'Production-grade 4K60 video streaming, persistent terminals, port forwarding, and wireless second-screen consolidated in one hackable open-source codebase.',
+          c1_title: 'True 4K60 Hardware Streaming & Text Sharpening',
+          c1_desc: 'Retina 4K capture paired with macOS VideoToolbox encoding and WebGL2 Contrast Adaptive Sharpening keeps editor fonts razor sharp, while AIMD Soft-BWE and striped FEC maintain smooth control over lossy links.',
+          c2_title: 'Persistent Rust PTY & Binary TCP Port Tunnels',
+          c2_desc: 'A standalone Rust PTY daemon preserves shell sessions with instant scrollback snapshots across reconnects. Zero-welcome binary TCP tunnels forward localhost services (Postgres, dev servers) alongside Chrome CDP debugging.',
+          c3_title: 'Cross-Platform & Wireless Second Screen',
+          c3_desc: 'One unified signaling protocol across macOS hosts, Windows (DXGI / SendInput), and mobile PWA viewers — turn any iPad or spare laptop into a low-latency wireless display.',
+          c4_title: 'Cryptographically Signed Releases & Contract Tests',
+          c4_desc: 'Every release artifact and update manifest is Ed25519-signed with anti-downgrade verification, hosted directly on GitHub Releases and backed by static + runtime protocol contract tests.',
+          z_title: 'Multi-device passwordless mesh without buying servers',
+          z_sub: 'Keep cryptographic authority on your own hardware using a local Ed25519 Workspace Root CA.',
+          z1_title: 'Generate a Local Workspace Root CA',
+          z1_desc: 'Your first device mints an Ed25519 Workspace Root CA inside local encrypted storage. The root private key never leaves your machine.',
+          z2_title: 'Pair Devices via LAN or One-Time Token',
+          z2_desc: 'New devices verify mutual challenges via mDNS discovery, QR code, or a short-lived pairing token and synchronize signed CRL revocation state automatically.',
+          z3_title: 'Direct P2P or 1-Minute Free Cloudflare Edge Signaling',
+          z3_desc: 'Connect directly over LAN, IPv6, or Tailscale. For cross-NAT sessions, deploy your own lightweight Durable Objects signaling hub on Cloudflare Workers free tier.',
+          cmp_title: 'Side-by-side: Why developers switch to Polaris',
+          cmp_sub: 'Focused on code ownership, crisp 4K text clarity, developer tooling, and zero recurring server tax.',
+          th_dim: 'Capability',
+          badge_oss: 'OSS',
+          th_comm: 'Legacy Commercial Tools',
+          r1_dim: 'Full Source Control & Forking',
+          r1_p: '100% Open TypeScript / Electron / Rust',
+          r1_c: 'Closed binaries & opaque telemetry',
+          r1_r: 'Open source; minimal dev-cockpit tooling',
+          r2_dim: 'Zero-Server Passwordless Mesh',
+          r2_p: 'Local Root CA + peer certs + direct mesh',
+          r2_c: 'Cloud account & vendor servers required',
+          r2_r: 'Relies on ID/relay server or manual IP',
+          r3_dim: '4K60 Hardware Codec + Sharpening',
+          r3_p: 'VideoToolbox HEVC + WebGL2 CAS + AIMD BWE',
+          r3_c: '4K / 60fps / 4:4:4 gated behind paid tiers',
+          r3_r: 'Standard H264/VP9 without CAS',
+          r4_dim: 'Built-in Developer Tooling',
+          r4_p: 'Rust PTY Daemon + TCP Tunnels + Chrome CDP',
+          r4_c: 'No persistent PTY or binary port tunnels',
+          r4_r: 'Basic terminal & port forwarding',
+          r5_dim: 'Throttling & Usage Caps',
+          r5_p: 'Unthrottled P2P, no time or bitrate paywalls',
+          r5_c: 'Bitrate caps, ads & session nag screens',
+          r5_r: 'Shared public relay bandwidth limits',
+          r6_dim: 'Edge Signaling Self-Host Cost',
+          r6_p: 'Cloudflare Workers free tier in 1 minute',
+          r6_c: 'No free private deployment',
+          r6_r: 'Requires renting a VPS for hbbs / hbbr',
+          q_title: 'Up and running in 30 seconds',
+          q_sub: 'Verify the signed DMG, hack on the Electron source, or deploy your own free edge signaling.',
+          qt_1: 'Download & Verify SHA-256',
+          qt_2: 'Run & Hack from Source',
+          qt_3: 'Free Cloudflare Edge Signaling',
+          copy_cmd: 'Copy',
+          copied_cmd: 'Copied',
+          close_title: 'Reclaim full control over your remote workflow',
+          close_sub: 'Download the signed macOS build from GitHub Releases or clone the repository to customize every layer.',
+          close_releases: 'Browse All Releases',
+        },
+      }
+
+      function getQuickstartSnippets() {
+        return {
+          dmg: {
+            code: `# Download latest macOS Apple Silicon DMG from GitHub Releases\ncurl -fL -o Polaris-macOS-arm64.dmg \\\n  https://github.com/${REPO}/releases/latest/download/Polaris-macOS-arm64.dmg\n\n# Verify SHA-256 integrity\nshasum -a 256 Polaris-macOS-arm64.dmg\n# Expected: ${fullSha}`,
+            note_zh: '安装包与更新清单由 GitHub Releases 全球 CDN 分发，客户端自动执行 Ed25519 签名与防降级校验。',
+            note_en: 'Delivered directly via GitHub Releases with Ed25519 manifest signature & anti-downgrade verification.',
+          },
+          src: {
+            code: `git clone https://github.com/${REPO}.git polaris-remote\ncd polaris-remote\nnpm install\nnpm run test:contracts\nPOLARIS_EDITION=community npm run dev`,
+            note_zh: '社区开源版默认启用纯本地/P2P 工作流，完整包含 4K60 串流、Rust PTY 守护进程与二进制端口隧道。',
+            note_en: 'Runs in community open-source mode with full 4K60 streaming, Rust PTY daemon, and binary TCP tunneling.',
+          },
+          cf: {
+            code: `cd deploy/cloudflare-edge\nnpm install\nnpx wrangler login\nnpx wrangler deploy`,
+            note_zh: '利用 Cloudflare Workers + Durable Objects 免费套餐即可部署个人专属公网信令，无需租赁 VPS。',
+            note_en: 'Deploy your personal Durable Objects signaling hub on Cloudflare Workers free tier with zero VPS cost.',
+          },
+        }
+      }
+
+      function renderQuickstart() {
+        const snippets = getQuickstartSnippets()
+        const item = snippets[currentQs] || snippets.dmg
+        document.getElementById('qs-code').textContent = item.code
+        document.getElementById('qs-note').textContent = currentLang === 'zh' ? item.note_zh : item.note_en
+      }
+
+      function applyLanguage(lang) {
+        currentLang = lang === 'en' ? 'en' : 'zh'
+        document.documentElement.setAttribute('data-lang', currentLang)
+        document.documentElement.setAttribute('lang', currentLang === 'en' ? 'en' : 'zh-CN')
+        const dict = I18N[currentLang]
+        document.querySelectorAll('[data-i18n]').forEach((el) => {
+          const key = el.getAttribute('data-i18n')
+          if (dict[key] !== undefined) el.textContent = dict[key]
+        })
+        document.querySelectorAll('[data-i18n-html]').forEach((el) => {
+          const key = el.getAttribute('data-i18n-html')
+          if (dict[key] !== undefined) el.innerHTML = dict[key]
+        })
+        document.getElementById('lang-toggle').textContent = currentLang === 'zh' ? 'EN' : '中文'
+        renderQuickstart()
+        try { localStorage.setItem('polaris-site-lang', currentLang) } catch (_) {}
+      }
+
+      function applyTheme(theme) {
+        const next = theme === 'dark' ? 'dark' : 'light'
+        document.documentElement.setAttribute('data-theme', next)
+        document.getElementById('theme-icon').textContent = next === 'dark' ? '☀' : '☾'
+        const metaTheme = document.querySelector('meta[name="theme-color"]')
+        if (metaTheme) metaTheme.setAttribute('content', next === 'dark' ? '#0E1420' : '#FAFBFD')
+        try { localStorage.setItem('polaris-site-theme', next) } catch (_) {}
+      }
+
+      // Initialize theme & language (default light + zh)
+      let savedTheme = 'light'
+      let savedLang = 'zh'
+      try {
+        savedTheme = localStorage.getItem('polaris-site-theme') || 'light'
+        savedLang = localStorage.getItem('polaris-site-lang') || 'zh'
+      } catch (_) {}
+      applyTheme(savedTheme)
+      applyLanguage(savedLang)
+
+      document.getElementById('theme-toggle').addEventListener('click', () => {
+        const now = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark'
+        applyTheme(now)
+      })
+
+      document.getElementById('lang-toggle').addEventListener('click', () => {
+        applyLanguage(currentLang === 'zh' ? 'en' : 'zh')
+      })
+
+      // Hero stage tabs
+      document.querySelectorAll('[data-stage]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const target = btn.getAttribute('data-stage')
+          document.querySelectorAll('[data-stage]').forEach((b) => {
+            const active = b === btn
+            b.classList.toggle('active', active)
+            b.setAttribute('aria-selected', String(active))
+          })
+          document.getElementById('hero-img-brand').classList.toggle('hidden', target !== 'brand')
+          document.getElementById('hero-img-app').classList.toggle('hidden', target !== 'app')
+        })
+      })
+
+      // Quickstart tabs
+      document.querySelectorAll('[data-qs]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          currentQs = btn.getAttribute('data-qs') || 'dmg'
+          document.querySelectorAll('[data-qs]').forEach((b) => {
+            const active = b === btn
+            b.classList.toggle('active', active)
+            b.setAttribute('aria-selected', String(active))
+          })
+          renderQuickstart()
+        })
+      })
+
+      // Copy helpers
+      async function copyText(text, labelEl, okText, resetText) {
+        try {
+          await navigator.clipboard.writeText(text)
+          labelEl.textContent = okText
+          setTimeout(() => { labelEl.textContent = resetText }, 1600)
+        } catch (_) {}
+      }
+
+      document.getElementById('copy-sha-btn').addEventListener('click', () => {
+        const label = document.getElementById('copy-sha-label')
+        const dict = I18N[currentLang]
+        copyText(fullSha, label, dict.copied_short, dict.copy_short)
+      })
+
+      document.getElementById('qs-copy-btn').addEventListener('click', () => {
+        const label = document.getElementById('qs-copy-label')
+        const dict = I18N[currentLang]
+        copyText(document.getElementById('qs-code').textContent || '', label, dict.copied_cmd, dict.copy_cmd)
+      })
+
+      // Live GitHub Releases + Repo Star hydration with graceful fallback
+      async function hydrateGitHub() {
+        try {
+          const [repoRes, relRes] = await Promise.all([
+            fetch(`https://api.github.com/repos/${REPO}`, { headers: { Accept: 'application/vnd.github+json' } }),
+            fetch(`https://api.github.com/repos/${REPO}/releases/latest`, { headers: { Accept: 'application/vnd.github+json' } }),
+          ])
+          if (repoRes.ok) {
+            const repoData = await repoRes.json()
+            if (typeof repoData.stargazers_count === 'number') {
+              document.getElementById('gh-stars').textContent = String(repoData.stargazers_count)
+            }
+          }
+          if (relRes.ok) {
+            const rel = await relRes.json()
+            const tag = typeof rel.tag_name === 'string' ? rel.tag_name : 'v1.0.9'
+            document.getElementById('release-ver').textContent = tag
+            const badge = document.getElementById('hero-badge-text')
+            if (currentLang === 'zh') {
+              badge.textContent = `开源免费 · ${tag} · 零服务器 P2P 直连`
+            } else {
+              badge.textContent = `Open Source · ${tag} · Zero-Server P2P Mesh`
+            }
+            const assets = Array.isArray(rel.assets) ? rel.assets : []
+            const dmgAsset =
+              assets.find((a) => a.name === 'Polaris-macOS-arm64.dmg') ||
+              assets.find((a) => typeof a.name === 'string' && a.name.endsWith('.dmg'))
+            if (dmgAsset) {
+              if (dmgAsset.browser_download_url) {
+                ;['nav-download', 'hero-dmg-btn', 'close-dmg-btn'].forEach((id) => {
+                  const el = document.getElementById(id)
+                  if (el) el.setAttribute('href', dmgAsset.browser_download_url)
+                })
+              }
+              if (typeof dmgAsset.size === 'number' && dmgAsset.size > 0) {
+                document.getElementById('release-size').textContent = `${(dmgAsset.size / (1024 * 1024)).toFixed(1)} MB`
+              }
+              if (typeof dmgAsset.digest === 'string' && dmgAsset.digest.startsWith('sha256:')) {
+                fullSha = dmgAsset.digest.slice(7)
+                document.getElementById('release-sha-short').textContent = `${fullSha.slice(0, 8)}…${fullSha.slice(-6)}`
+                renderQuickstart()
+              }
+            }
+          }
+        } catch (_) {}
+      }
+
+      hydrateGitHub()
+    })()
+  </script>
+</body>
+</html>

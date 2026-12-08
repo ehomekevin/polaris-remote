@@ -1,0 +1,36 @@
+{
+  "protocolVersion": 1,
+  "id": "polaris.protocol.vnc",
+  "name": "通用 VNC / RDP 跨平台远控",
+  "version": "1.0.0",
+  "description": "内置纯 Node RFB 3.8 VNC 协议直连驱动（零外部依赖实时抓帧与键鼠回传），并支持配置任意 VNC/RDP 远程目标。",
+  "author": "Polaris Official",
+  "icon": "Monitor",
+  "category": "desktop-protocol",
+  "driverType": "stdio-driver",
+  "runtime": "node",
+  "entry": "driver.mjs",
+  "streamMode": "frames",
+  "permissions": ["network", "screen-capture", "input-control"],
+  "capabilities": {
+    "discover": true,
+    "launch": true,
+    "video": true,
+    "input": true,
+    "remoteRelay": true
+  },
+  "configSchema": [
+    {
+      "key": "hosts",
+      "label": "VNC / RDP 目标主机列表 (JSON)",
+      "type": "json",
+      "default": [],
+      "description": "示例: [{\"id\":\"lab-vnc\",\"name\":\"Ubuntu 实验室 VNC\",\"protocol\":\"vnc\",\"host\":\"192.168.1.50\",\"port\":5900,\"password\":\"\"}]"
+    }
+  ],
+  "quickActions": [
+    { "id": "refresh", "label": "强制全帧刷新", "icon": "RotateCw" },
+    { "id": "ctrl_alt_del", "label": "Ctrl+Alt+Del", "icon": "ShieldAlert", "confirm": true }
+  ],
+  "launchHint": "输入 host:port（如 192.168.1.50:5900）即时直连无客户端 VNC 桌面"
+}

@@ -9,6 +9,8 @@ import {
   KeyRound,
   LogIn,
   Monitor,
+  Radar,
+  RefreshCw,
   Search,
   Terminal as TerminalIcon,
   Trash2,
@@ -16,10 +18,12 @@ import {
 } from 'lucide-react'
 import { useApp } from '../../context/AppContext'
 import { formatAccountDisplay } from '../../../shared/accountIdentity.mjs'
+import { DEFAULT_RELEASE_DOWNLOAD_URL } from '../../../shared/endpoints.mjs'
 import { Device } from '../../types/remote'
 import { EasyRemoteLogo } from '../common/BrandIcons'
 import { DeviceFanDeck } from './DeviceFanDeck'
 import { DeviceDetailPanel } from './DeviceDetailPanel'
+import { AirDropLanRadar } from '../network/AirDropLanRadar'
 
 interface DeviceListViewProps {
   filterCategory: 'all' | 'mine'
@@ -29,12 +33,9 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
   const {
     devices,
     deviceSnapshots,
-    refreshDeviceSnapshot,
     selectedDeviceId,
     setSelectedDeviceId,
-    activeSession,
     startSession,
-    startLocalLoopbackStream,
     openDesktopInNewWindow,
     openFileTransfer,
     openTerminal,
@@ -49,7 +50,16 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
     setActiveTab,
     signalingConnected,
     signalingRttMs,
+    tailscaleStatus,
+    tailscaleLoading,
+    refreshTailscaleStatus,
+    connectSmartPeer,
+    lanPeers,
+    lanScanning,
+    scanLanPeers,
   } = useApp()
+
+  const [radarOpen, setRadarOpen] = useState(false)
 
   const [query, setQuery] = useState('')
   const [searchExpanded, setSearchExpanded] = useState(false)
@@ -79,32 +89,6 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
     () => visibleDevices.filter((d) => d.status === 'online' || d.status === 'controlled').length,
     [visibleDevices]
   )
-
-  const snapshotTargetIdsKey = useMemo(
-    () =>
-      visibleDevices
-        .filter((d) => d.isLocal || (d.isLivePeer && d.status === 'online' && d.isSameAccount))
-        .map((d) => d.id)
-        .join('|'),
-    [visibleDevices]
-  )
-
-  useEffect(() => {
-    if (activeSession) return
-    const ids = snapshotTargetIdsKey ? snapshotTargetIdsKey.split('|') : []
-    if (ids.length === 0) return
-
-    const pullVisibleSnapshots = () => {
-      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
-      ids.forEach((id) => {
-        void refreshDeviceSnapshot(id)
-      })
-    }
-
-    pullVisibleSnapshots()
-    const timer = window.setInterval(pullVisibleSnapshots, 300_000)
-    return () => window.clearInterval(timer)
-  }, [activeSession, refreshDeviceSnapshot, snapshotTargetIdsKey])
 
   useEffect(() => {
     if (!contextMenu) return
@@ -147,19 +131,15 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
       return
     }
     if (dev.status === 'controlled' && dev.controlledByClientId !== clientId) {
-      if (dev.isLivePeer && dev.isSameAccount) {
-        takeoverDevice(dev.id)
-      } else {
-        setTakeoverPromptDevice(dev)
-      }
+      setTakeoverPromptDevice(dev)
       return
     }
     if (dev.status !== 'online') {
       pushToast('warning', '目标设备当前离线')
       return
     }
-    if (dev.isLocal && launchMode === 'desktop') {
-      void startLocalLoopbackStream()
+    if (dev.isLocal) {
+      pushToast('info', '当前为本机设备，不支持远程控制自己')
       return
     }
     if (launchMode === 'window') {
@@ -178,6 +158,9 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
     if (activeDevice.status === 'sleeping') return '点击唤醒'
     if (activeDevice.status === 'controlled' && activeDevice.controlledByClientId !== clientId) {
       return '点击接管会话'
+    }
+    if (activeDevice.isLocal) {
+      return '当前本机（不支持自控）'
     }
     if (launchMode === 'window') return '独立窗口打开'
     if (launchMode === 'view') return '只读观看画面'
@@ -235,7 +218,7 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
           <div className="flex items-center gap-2">
             {visibleDevices.length > 0 && (
               visibleDevices.length >= 4 || searchExpanded || query.length > 0 ? (
-                <div className="er-pop-in er-input-box h-8 w-[240px] px-2.5">
+                <div className="er-pop-in er-input-box h-8 w-[240px] max-w-[55vw] px-2.5">
                   <Search className="h-3.5 w-3.5 shrink-0 text-[var(--er-text-3)]" />
                   <input
                     autoFocus={searchExpanded && query.length === 0}
@@ -300,6 +283,29 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
           </div>
 
           <div className="flex items-center gap-2">
+            {window.easyRemoteNative?.discoverLanSignaling && (
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !radarOpen
+                  setRadarOpen(next)
+                  if (next) void scanLanPeers({ silent: true })
+                }}
+                className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-medium transition ${
+                  radarOpen
+                    ? 'border-[var(--er-accent)] bg-[var(--er-accent-tint)] text-[var(--er-accent)]'
+                    : 'border-[var(--er-border)] bg-[var(--er-surface)] text-[var(--er-text-2)] shadow-[var(--er-btn-shadow)] hover:text-[var(--er-text)]'
+                }`}
+              >
+                <Radar className={`h-3.5 w-3.5 ${lanScanning ? 'animate-spin' : ''}`} />
+                <span>隔空发现雷达</span>
+                {lanPeers.length > 0 && (
+                  <span className="rounded-full bg-[var(--er-online-tint)] px-1.5 text-[10px] font-semibold text-[var(--er-online)]">
+                    {lanPeers.length}
+                  </span>
+                )}
+              </button>
+            )}
             {visibleDevices.length > 1 && (
               <span className="hidden items-center gap-1 text-[11.5px] text-[var(--er-text-3)] sm:inline-flex">
                 <kbd className="er-kbd">←</kbd>
@@ -309,6 +315,50 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
             )}
           </div>
         </div>
+
+        {radarOpen && <AirDropLanRadar onClose={() => setRadarOpen(false)} />}
+
+        {/* Native Tailscale Mesh Quick-Connect Strip */}
+        {tailscaleStatus?.running && tailscaleStatus.peers.some((p) => p.online) && (
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--er-border)] bg-[var(--er-surface)] px-3.5 py-2.5 shadow-[var(--er-card-shadow)]">
+            <div className="flex flex-wrap items-center gap-2 text-[12px]">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--er-text)]">
+                <span className="er-dot online" />
+                Tailscale 异地组网直连
+              </span>
+              {tailscaleStatus.peers
+                .filter((p) => p.online)
+                .slice(0, 4)
+                .map((peer) => (
+                  <button
+                    key={peer.id}
+                    type="button"
+                    onClick={() =>
+                      void connectSmartPeer({
+                        wsUrl: peer.wsUrl,
+                        name: peer.polarisName || peer.hostName,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[var(--er-border)] bg-[var(--er-bg)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--er-text)] hover:border-[var(--er-accent)]/45 hover:bg-[var(--er-hover)]"
+                  >
+                    <span>{peer.polarisName || peer.hostName}</span>
+                    <span className="font-metric text-[10.5px] text-[var(--er-text-3)]">
+                      {peer.polarisReachable ? `${peer.polarisRttMs}ms` : peer.ipv4}
+                    </span>
+                  </button>
+                ))}
+            </div>
+            <button
+              type="button"
+              disabled={tailscaleLoading}
+              onClick={() => void refreshTailscaleStatus({ probePolaris: true })}
+              className="inline-flex items-center gap-1 rounded-full border border-[var(--er-border)] bg-[var(--er-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--er-text-2)] hover:text-[var(--er-text)] disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3 w-3 ${tailscaleLoading ? 'animate-spin' : ''}`} />
+              <span>{tailscaleLoading ? '探测中' : '扫描'}</span>
+            </button>
+          </div>
+        )}
 
         {/* Fanned 3D Perspective Screen-Snapshot Deck OR Real Onboarding Hub */}
         <div className="my-auto flex w-full flex-col py-1 xl:py-2 2xl:py-4">
@@ -370,8 +420,9 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
                     </p>
                   </div>
                   <a
-                    href="/downloads/Polaris-macOS-arm64.dmg"
-                    download="Polaris-macOS-arm64.dmg"
+                    href={DEFAULT_RELEASE_DOWNLOAD_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
                     className="mt-5 inline-flex h-9 items-center justify-center gap-1.5 rounded-xl border border-[var(--er-border-strong)] bg-[var(--er-subtle)] px-4 text-[12.5px] font-semibold text-[var(--er-text)] transition hover:bg-[var(--er-hover)]"
                   >
                     <Download className="h-3.5 w-3.5 text-[var(--er-accent)]" />
@@ -384,17 +435,28 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
                     <div className="mb-3 flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--er-subtle)] text-[var(--er-text)]">
                       <KeyRound className="h-4 w-4" />
                     </div>
-                    <h2 className="text-[14.5px] font-semibold text-[var(--er-text)]">设备码快速协助</h2>
+                    <h2 className="text-[14.5px] font-semibold text-[var(--er-text)]">
+                      {window.easyRemoteNative?.discoverLanSignaling ? '局域网隔空发现 / 设备码' : '设备码快速协助'}
+                    </h2>
                     <p className="mt-1.5 text-[12px] leading-relaxed text-[var(--er-text-2)]">
-                      无需注册同账号，直接输入对方桌面端显示的 9 位设备 ID 与临时验证码即可连接。
+                      {window.easyRemoteNative?.discoverLanSignaling
+                        ? '无需登录账号，直接打开局域网隔空发现雷达扫描同 Wi-Fi 设备，或输入 9 位设备 ID 连接。'
+                        : '无需注册同账号，直接输入对方桌面端显示的 9 位设备 ID 与临时验证码即可连接。'}
                     </p>
                   </div>
                   <button
                     type="button"
-                    onClick={() => setActiveTab('assist')}
+                    onClick={() => {
+                      if (window.easyRemoteNative?.discoverLanSignaling) {
+                        setRadarOpen(true)
+                        void scanLanPeers({ silent: false })
+                      } else {
+                        setActiveTab('assist')
+                      }
+                    }}
                     className="mt-5 inline-flex h-9 items-center justify-center gap-1.5 rounded-xl border border-[var(--er-border-strong)] bg-[var(--er-subtle)] px-4 text-[12.5px] font-semibold text-[var(--er-text)] transition hover:bg-[var(--er-hover)]"
                   >
-                    <span>前往远程协助</span>
+                    <span>{window.easyRemoteNative?.discoverLanSignaling ? '扫描局域网设备' : '前往远程协助'}</span>
                     <ArrowUpRight className="h-3.5 w-3.5" />
                   </button>
                 </div>
@@ -433,8 +495,9 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
                       内置原生 ScreenCaptureKit 硬件串流与 Rust PTY 终端，开机即挂载云端专线。
                     </p>
                     <a
-                      href="/downloads/Polaris-macOS-arm64.dmg"
-                      download="Polaris-macOS-arm64.dmg"
+                      href={DEFAULT_RELEASE_DOWNLOAD_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
                       className="mt-3.5 inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--er-cta-bg)] px-3.5 text-[12px] font-semibold text-[var(--er-cta-text)] transition hover:opacity-90"
                     >
                       <Download className="h-3.5 w-3.5" />
@@ -492,18 +555,28 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
 
       {/* Screen-Click Takeover Confirmation Modal */}
       {takeoverPromptDevice && (
-        <div className="er-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-sm">
-          <div className="er-pop-in w-[380px] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-6 shadow-[var(--er-popover-shadow)]">
+        <div className="er-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-sm">
+          <div className="er-pop-in w-[380px] max-w-[calc(100vw-24px)] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-6 shadow-[var(--er-popover-shadow)]">
             <h3 className="text-[16px] font-semibold text-[var(--er-text)]">接管当前设备</h3>
             <p className="mt-2 text-[13px] leading-relaxed text-[var(--er-text-2)]">
-              当前设备正在被「{takeoverPromptDevice.controlledBy ?? '其他设备'}」控制中，接管设备后将断开对方控制并发起远控。
+              当前设备正在被「{takeoverPromptDevice.controlledBy ?? '其他设备'}」控制中；选择「接管远控」将断开对方控制，或可仅以只读方式观看。
             </p>
-            <div className="mt-5 flex justify-end gap-2.5">
+            <div className="mt-5 flex flex-wrap justify-end gap-2">
               <button
                 onClick={() => setTakeoverPromptDevice(null)}
-                className="rounded-xl border border-[var(--er-border)] bg-[var(--er-subtle)] px-4 py-2 text-[13px] font-medium text-[var(--er-text-2)] hover:text-[var(--er-text)]"
+                className="rounded-xl border border-[var(--er-border)] bg-[var(--er-subtle)] px-3.5 py-2 text-[13px] font-medium text-[var(--er-text-2)] hover:text-[var(--er-text)]"
               >
                 取消
+              </button>
+              <button
+                onClick={() => {
+                  const target = takeoverPromptDevice
+                  setTakeoverPromptDevice(null)
+                  startSession(target, { mode: 'view' })
+                }}
+                className="rounded-xl border border-[var(--er-border)] bg-[var(--er-bg)] px-3.5 py-2 text-[13px] font-medium text-[var(--er-text)] hover:bg-[var(--er-hover)]"
+              >
+                仅观看模式
               </button>
               <button
                 onClick={() => {
@@ -513,7 +586,7 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
                 }}
                 className="rounded-xl bg-[var(--er-cta-bg)] px-4 py-2 text-[13px] font-semibold text-[var(--er-cta-text)] hover:opacity-90"
               >
-                接管远控
+                确认接管控制
               </button>
             </div>
           </div>
@@ -610,8 +683,8 @@ export const DeviceListView: React.FC<DeviceListViewProps> = ({ filterCategory }
 
       {/* Inline Rename Modal */}
       {renameTarget && (
-        <div className="er-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-sm">
-          <div className="er-pop-in w-[340px] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-5 shadow-[var(--er-popover-shadow)]">
+        <div className="er-backdrop-in fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-sm">
+          <div className="er-pop-in w-[340px] max-w-[calc(100vw-24px)] rounded-2xl border border-[var(--er-border-strong)] bg-[var(--er-surface)] p-5 shadow-[var(--er-popover-shadow)]">
             <h3 className="mb-3 text-[14px] font-semibold text-[var(--er-text)]">重命名设备</h3>
             <input
               autoFocus

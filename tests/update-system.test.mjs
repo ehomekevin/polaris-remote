@@ -10,6 +10,7 @@ import {
   PRODUCTION_UPDATE_ED25519_PUBKEY_HEX,
   compareVersions,
   deriveEd25519PublicKeyHex,
+  selectPlatformAsset,
   signUpdateManifest,
   verifyUpdateManifest,
 } from '../shared/updateManifest.mjs'
@@ -230,6 +231,8 @@ async function testServerManifestEndpointsAndClientRangeResume() {
       const regJson = await regRes.json()
       assert.equal(regRes.status, 200)
       userAccountToken = regJson.account.token
+    } else {
+      console.log('[SKIP] Update 2a. Commercial account token registration: account auth is not enabled (authEnabled=false)')
     }
 
     // Initial GET -> 404 no-manifest
@@ -303,8 +306,10 @@ async function testServerManifestEndpointsAndClientRangeResume() {
     const partialSplit = 32768
     fs.writeFileSync(partialDmgPath, dmgData.subarray(0, partialSplit))
 
+    // The DMG path is macOS-only, so pin the platform: the suite also runs on Linux CI, which has no installer channel.
     const updater = createPolarisUpdater({
       currentVersion: '1.0.0',
+      platform: 'darwin',
       publicKeyHex: publicHex,
       paths: {
         baseDir: tmpHome,
@@ -353,3 +358,333 @@ async function testServerManifestEndpointsAndClientRangeResume() {
 
 await testUpdateCryptoAndTamperRejection()
 await testServerManifestEndpointsAndClientRangeResume()
+
+async function testServerlessGithubReleaseAutoUpdate() {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'polaris-gh-update-'))
+  const { privatePem, publicHex } = generateTestKeypair()
+  const dmgData = crypto.randomBytes(32768)
+  const dmgSha256 = crypto.createHash('sha256').update(dmgData).digest('hex')
+  let mode = 'signed'
+
+  const ghServer = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url || '/', 'http://127.0.0.1')
+    const base = `http://127.0.0.1:${ghServer.address().port}`
+    if (reqUrl.pathname === '/repos/ehomekevin/polaris-remote/releases/latest') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      if (mode === 'signed') {
+        res.end(
+          JSON.stringify({
+            tag_name: 'v1.0.7',
+            html_url: 'https://github.com/ehomekevin/polaris-remote/releases/tag/v1.0.7',
+            body: 'Signed release via GitHub asset',
+            published_at: '2026-12-04T12:00:00Z',
+            assets: [
+              { name: 'manifest-1.0.7.json', browser_download_url: `${base}/assets/manifest-1.0.7.json` },
+              { name: 'Polaris-1.0.7.dmg', browser_download_url: `${base}/assets/Polaris-1.0.7.dmg` },
+            ],
+          })
+        )
+      } else {
+        res.end(
+          JSON.stringify({
+            tag_name: 'v1.0.8',
+            html_url: 'https://github.com/ehomekevin/polaris-remote/releases/tag/v1.0.8',
+            body: 'Unsigned community build',
+            published_at: '2026-12-04T13:00:00Z',
+            assets: [{ name: 'Polaris-1.0.8.dmg', browser_download_url: `${base}/assets/Polaris-1.0.8.dmg` }],
+          })
+        )
+      }
+      return
+    }
+    if (reqUrl.pathname === '/assets/manifest-1.0.7.json') {
+      const signed = signUpdateManifest(
+        {
+          purpose: 'update',
+          latestVersion: '1.0.7',
+          minSupportedVersion: '1.0.0',
+          releaseNotes: 'Signed GitHub release',
+          downloadUrl: `${base}/assets/Polaris-1.0.7.dmg`,
+          dmgSha256,
+          publishedAt: 1796400000000,
+        },
+        privatePem,
+        { allowHttpForTests: true }
+      )
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify(signed))
+      return
+    }
+    if (reqUrl.pathname === '/assets/Polaris-1.0.7.dmg') {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(dmgData.length) })
+      res.end(dmgData)
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+
+  await new Promise((resolve) => ghServer.listen(0, '127.0.0.1', resolve))
+  const ghBase = `http://127.0.0.1:${ghServer.address().port}`
+  const updatesDir = path.join(tmpHome, 'updates')
+  fs.mkdirSync(updatesDir, { recursive: true })
+  const makeUpdater = (dirTag, ver = '1.0.0') =>
+    createPolarisUpdater({
+      currentVersion: ver,
+      platform: 'darwin',
+      publicKeyHex: publicHex,
+      paths: {
+        baseDir: path.join(tmpHome, dirTag),
+        updatesDir: path.join(tmpHome, dirTag, 'updates'),
+        configPath: path.join(tmpHome, dirTag, 'config.json'),
+        statePath: path.join(tmpHome, dirTag, 'updates', 'state.json'),
+        progressPath: path.join(tmpHome, dirTag, 'updates', 'progress.json'),
+        lockPath: path.join(tmpHome, dirTag, 'updates', 'lock'),
+        auditPath: path.join(tmpHome, dirTag, 'updates', 'audit.log'),
+      },
+    })
+
+  try {
+    // Priority A: Signed manifest asset attached to GitHub Release -> verified & downloadable
+    mode = 'signed'
+    const upSigned = makeUpdater('signed')
+    const rA = await upSigned.checkForUpdates({
+      source: 'github',
+      githubApiBaseUrl: ghBase,
+      trigger: 'manual',
+      allowHttpForTests: true,
+    })
+    assert.equal(rA.ok, true)
+    assert.equal(rA.update.status, 'available')
+    assert.equal(rA.update.source, 'github-signed')
+    assert.equal(rA.update.verifiedSignature, true)
+    assert.equal(rA.update.latestVersion, '1.0.7')
+    const dlA = await upSigned.downloadUpdate({ allowHttpForTests: true, skipCodesignForTests: true })
+    assert.equal(dlA.ok, true)
+
+    // Priority B: Unsigned GitHub Release -> releaseUrl shown, in-app unsigned download blocked
+    mode = 'unsigned'
+    const upUnsigned = makeUpdater('unsigned')
+    const rB = await upUnsigned.checkForUpdates({
+      source: 'github',
+      githubApiBaseUrl: ghBase,
+      trigger: 'manual',
+      allowHttpForTests: true,
+    })
+    assert.equal(rB.ok, true)
+    assert.equal(rB.update.status, 'available')
+    assert.equal(rB.update.source, 'github-release')
+    assert.equal(rB.update.verifiedSignature, false)
+    assert.equal(rB.update.latestVersion, '1.0.8')
+    assert.equal(rB.update.releaseUrl, 'https://github.com/ehomekevin/polaris-remote/releases/tag/v1.0.8')
+    const dlB = await upUnsigned.downloadUpdate({ allowHttpForTests: true, skipCodesignForTests: true })
+    assert.equal(dlB.ok, false)
+
+    console.log('[PASS] Update 3. Serverless GitHub Releases auto-update (signed asset vs unsigned Release link guard)')
+  } finally {
+    ghServer.close()
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+}
+
+await testServerlessGithubReleaseAutoUpdate()
+
+// Windows installs the signed manifest's NSIS installer for its architecture and never fetches the macOS DMG.
+async function testWindowsInstallsNsisFromManifest() {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'polaris-update-win-'))
+  const { privatePem, publicHex } = generateTestKeypair()
+  const setupBytes = crypto.randomBytes(96 * 1024)
+  const setupSha = crypto.createHash('sha256').update(setupBytes).digest('hex')
+  const fetched = []
+  let served = null
+  const server = http.createServer((req, res) => {
+    fetched.push(req.url)
+    if (req.url === API_PATHS.UPDATE_MANIFEST) {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      return res.end(JSON.stringify({ ok: true, manifest: served }))
+    }
+    if (req.url === '/downloads/Polaris-1.1.0-Setup.exe') {
+      res.writeHead(200, { 'Content-Length': String(setupBytes.length) })
+      return res.end(setupBytes)
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  const payload = {
+    purpose: 'update',
+    latestVersion: '1.1.0',
+    minSupportedVersion: '1.0.0',
+    releaseNotes: 'Windows in-app update',
+    downloadUrl: `${base}/downloads/Polaris-1.1.0.dmg`,
+    dmgSha256: crypto.createHash('sha256').update('dmg').digest('hex'),
+    publishedAt: 1796700000000,
+  }
+  const sign = (platforms) => signUpdateManifest(payload, privatePem, { allowHttpForTests: true, platforms })
+  const opts = { endpoint: base, allowHttpForTests: true, publicKeyHex: publicHex, trigger: 'manual' }
+  const appDir = path.join(tmpHome, 'Polaris')
+  fs.mkdirSync(appDir)
+  const spawned = []
+  const shown = []
+  let beforeQuit = 0
+  const makeUpdater = () =>
+    createPolarisUpdater({
+      currentVersion: '1.0.0',
+      platform: 'win32',
+      arch: 'x64',
+      execPath: path.join(appDir, 'Polaris.exe'),
+      shell: { showItemInFolder: (p) => shown.push(p) },
+      spawnDetached: (file, args) => spawned.push([file, args]),
+      onBeforeQuit: () => (beforeQuit += 1),
+      publicKeyHex: publicHex,
+      paths: {
+        baseDir: tmpHome,
+        updatesDir: tmpHome,
+        configPath: path.join(tmpHome, 'config.json'),
+        statePath: path.join(tmpHome, 'update-state.json'),
+        progressPath: path.join(tmpHome, 'update-progress.json'),
+        lockPath: path.join(tmpHome, 'update-download.lock'),
+        auditPath: path.join(tmpHome, 'update-audit.log'),
+      },
+    })
+  try {
+    // A release that ships only the DMG offers Windows nothing to install.
+    served = sign(undefined)
+    let updater = makeUpdater()
+    assert.equal((await updater.checkForUpdates(opts)).result, 'ok')
+    let dl = await updater.downloadUpdate(opts)
+    assert.equal(dl.ok, false)
+    assert.equal(dl.noPlatformInstaller, true)
+
+    served = sign({ 'win32-x64': { kind: 'nsis', downloadUrl: `${base}/downloads/Polaris-1.1.0-Setup.exe`, sha256: setupSha } })
+    updater = makeUpdater()
+    assert.equal((await updater.checkForUpdates(opts)).result, 'ok')
+    dl = await updater.downloadUpdate(opts)
+    assert.equal(dl.ok, true, dl.error)
+    assert.equal(path.basename(dl.dmgPath), 'Polaris-1.1.0-Setup.exe')
+    assert.deepEqual(fs.readFileSync(dl.dmgPath), setupBytes)
+    assert.equal(fetched.some((u) => u.endsWith('.dmg')), false, 'Windows must never fetch the macOS DMG')
+    assert.equal(updater.getState().download.phase, 'ready')
+
+    // Portable copy: no uninstaller beside the exe, so the installer is shown, not run.
+    let inst = await updater.installDownloadedUpdate(opts)
+    assert.equal(inst.mode, 'finder')
+    assert.deepEqual(shown, [dl.dmgPath])
+    assert.equal(spawned.length, 0)
+
+    // Installed copy: hand over to the installer silently; the app does not quit by itself.
+    fs.writeFileSync(path.join(appDir, 'Uninstall Polaris.exe'), '')
+    inst = await updater.installDownloadedUpdate(opts)
+    assert.equal(inst.ok, true)
+    assert.equal(inst.mode, 'installer')
+    assert.deepEqual(spawned, [[dl.dmgPath, ['/S', '--force-run']]])
+    assert.equal(beforeQuit, 1)
+
+    // An installer altered on disk after download is refused and discarded.
+    fs.writeFileSync(dl.dmgPath, Buffer.concat([setupBytes, Buffer.from('x')]))
+    inst = await updater.installDownloadedUpdate(opts)
+    assert.equal(inst.ok, false)
+    assert.equal(fs.existsSync(dl.dmgPath), false)
+    assert.equal(spawned.length, 1)
+
+    // Linux has no installer channel yet.
+    const linux = createPolarisUpdater({ currentVersion: '1.0.0', platform: 'linux', paths: makeUpdater().paths })
+    assert.equal((await linux.downloadUpdate(opts)).unsupportedPlatform, true)
+    console.log('[PASS] Update 4. Windows downloads its signed NSIS installer, never the DMG, and hands over only when installed')
+  } finally {
+    server.close()
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+}
+
+await testWindowsInstallsNsisFromManifest()
+
+// Windows installers ride in the same manifest as the macOS DMG, under a second signature, so clients that only
+// know the v1 payload keep verifying and updating exactly as before.
+async function testPerPlatformInstallerEntries() {
+  const { privatePem, publicHex } = generateTestKeypair()
+  const sha = (s) => crypto.createHash('sha256').update(s).digest('hex')
+  const payload = {
+    purpose: 'update',
+    latestVersion: '1.1.0',
+    minSupportedVersion: '1.0.0',
+    releaseNotes: 'Windows installer joins the manifest',
+    downloadUrl: 'https://remote.example.com/downloads/Polaris-1.1.0.dmg',
+    dmgSha256: sha('dmg'),
+    publishedAt: 1796600000000,
+  }
+  const winEntry = {
+    kind: 'nsis',
+    downloadUrl: 'https://remote.example.com/downloads/Polaris-1.1.0-Setup.exe',
+    sha256: sha('setup'),
+  }
+  const v1Only = signUpdateManifest(payload, privatePem)
+  const manifest = signUpdateManifest(payload, privatePem, { platforms: { 'win32-x64': winEntry } })
+
+  // Old clients read schema/payload/signature only; Ed25519 is deterministic, so that part is byte-identical.
+  assert.equal(manifest.signature, v1Only.signature)
+  assert.deepEqual(manifest.payload, v1Only.payload)
+  const legacyView = { schema: manifest.schema, payload: manifest.payload, signature: manifest.signature }
+  assert.equal(verifyUpdateManifest(legacyView, { publicKeyHex: publicHex }).ok, true)
+
+  const ver = verifyUpdateManifest(manifest, { publicKeyHex: publicHex })
+  assert.equal(ver.ok, true)
+  assert.deepEqual(selectPlatformAsset(ver, 'win32-x64'), winEntry)
+  assert.deepEqual(selectPlatformAsset(ver, 'darwin-arm64'), {
+    kind: 'dmg',
+    downloadUrl: payload.downloadUrl,
+    sha256: payload.dmgSha256,
+  })
+  assert.equal(selectPlatformAsset(ver, 'win32-arm64'), null, 'a release without that installer offers none')
+  assert.equal(selectPlatformAsset(verifyUpdateManifest(v1Only, { publicKeyHex: publicHex }), 'win32-x64'), null)
+
+  const reject = (m) => verifyUpdateManifest(m, { publicKeyHex: publicHex }).reason
+  const clone = () => JSON.parse(JSON.stringify(manifest))
+  let m = clone()
+  m.platforms['win32-x64'].downloadUrl = 'https://evil.example.com/Polaris-Setup.exe'
+  assert.equal(reject(m), 'bad-platforms-signature', 'a swapped installer URL rejects the whole manifest')
+  m = clone()
+  m.platforms['win32-x64'].sha256 = sha('other')
+  assert.equal(reject(m), 'bad-platforms-signature')
+  m = clone()
+  delete m.platformsSignature
+  assert.equal(reject(m), 'invalid-platforms-signature-format', 'an unsigned platforms map is not ignored')
+  m = clone()
+  m.platforms['win32-x64'].kind = 'exe'
+  assert.equal(reject(m), 'invalid-platform-kind')
+  m = clone()
+  m.platforms['darwin-arm64'] = winEntry
+  assert.equal(reject(m), 'invalid-platform-entry', 'macOS stays in the v1 payload')
+  // The platforms signature binds the release: last version's Windows entry cannot ride a newer payload.
+  const newer = signUpdateManifest({ ...payload, latestVersion: '1.2.0', publishedAt: payload.publishedAt + 1 }, privatePem)
+  assert.equal(
+    reject({ ...newer, platforms: manifest.platforms, platformsSignature: manifest.platformsSignature }),
+    'bad-platforms-signature'
+  )
+  assert.throws(
+    () => signUpdateManifest(payload, privatePem, { platforms: { 'win32-x64': { ...winEntry, downloadUrl: 'http://x.example.com/a.exe' } } }),
+    /unsafe-platform-url/
+  )
+
+  // The update server keeps the entries it verified, and drops anything else at the top level.
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'polaris-update-plat-'))
+  const prevHome = process.env.EASYREMOTE_HOME
+  process.env.EASYREMOTE_HOME = tmpHome
+  const svc = createUpdateService({ readBodyJson: async () => ({}), sendHttpJson: () => {} })
+  try {
+    const pub = svc.publishManifest({ ...manifest, extra: 'dropped' }, { publicKeyHex: publicHex })
+    assert.equal(pub.ok, true)
+    const served = svc.getLatestManifest()
+    assert.deepEqual(served, manifest)
+    assert.equal(verifyUpdateManifest(served, { publicKeyHex: publicHex }).ok, true)
+  } finally {
+    svc.close()
+    if (prevHome === undefined) delete process.env.EASYREMOTE_HOME
+    else process.env.EASYREMOTE_HOME = prevHome
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+  console.log('[PASS] Update 5. Per-platform installers ride a second signature; v1-only clients are unaffected')
+}
+
+await testPerPlatformInstallerEntries()

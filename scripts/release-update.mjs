@@ -152,9 +152,19 @@ async function cmdSign(flags) {
   )
   const outPath = flags.out ? path.resolve(expandHome(String(flags.out))) : ''
   const publishedAt = flags['published-at'] ? Number(flags['published-at']) : Date.now()
+  // Optional Windows NSIS installer, signed into the manifest's platforms map (second signature).
+  const winInstaller = flags['win-installer'] ? path.resolve(expandHome(String(flags['win-installer']))) : ''
+  const winDownloadUrl = String(flags['win-download-url'] || '').trim()
 
   if (!version || !dmgPath || !downloadUrl) {
-    throw new Error('Usage: release-update.mjs sign --version <X.Y.Z> --dmg <path> --download-url <https://...> [--notes "..."] [--min-supported <X.Y.Z>] [--key <pem>] [--out <manifest.json>]')
+    throw new Error('Usage: release-update.mjs sign --version <X.Y.Z> --dmg <path> --download-url <https://...> [--win-installer <Setup.exe> --win-download-url <https://...>] [--notes "..."] [--min-supported <X.Y.Z>] [--key <pem>] [--out <manifest.json>]')
+  }
+  if (Boolean(winInstaller) !== Boolean(winDownloadUrl)) {
+    throw new Error('--win-installer and --win-download-url go together')
+  }
+  if (winInstaller && !fs.existsSync(winInstaller)) throw new Error(`Windows installer not found: ${winInstaller}`)
+  if (winInstaller && !path.basename(winInstaller).includes(`-${version}-`)) {
+    throw new Error(`Windows installer ${path.basename(winInstaller)} is not version ${version}`)
   }
   assertOutsideRepo(keyPath)
   if (!fs.existsSync(dmgPath)) throw new Error(`DMG not found: ${dmgPath}`)
@@ -174,7 +184,10 @@ async function cmdSign(flags) {
       dmgSha256,
       publishedAt,
     },
-    privatePem
+    privatePem,
+    winInstaller
+      ? { platforms: { 'win32-x64': { kind: 'nsis', downloadUrl: winDownloadUrl, sha256: sha256FileSync(winInstaller) } } }
+      : {}
   )
 
   const expectedPub = getEffectivePubkeyHex()

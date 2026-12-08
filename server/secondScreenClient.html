@@ -244,6 +244,8 @@
       <div class="dot" style="width:16px;height:16px;"></div>
       <div style="font-size:18px;font-weight:700;">EasyRemote 无线副屏扩展</div>
       <div id="waitMsg">正在连接宿主机虚拟显示器通道...</div>
+      <div id="pairCode" style="display:none;font-size:44px;font-weight:800;letter-spacing:10px;font-variant-numeric:tabular-nums;"></div>
+      <button id="forgetHostBtn" class="sec" style="display:none;margin-top:6px;">忘记这台电脑并重新配对</button>
     </div>
   </div>
 
@@ -280,10 +282,29 @@
     </div>
   </div>
 
+  <script src="/second-screen-soft-crypto.js"></script>
+  <script src="/second-screen-trust.js"></script>
   <script>
     const params = new URLSearchParams(location.search);
-    let token = params.get('token') || '';
-    const authToken = params.get('auth') || '';
+    // P7: a link without ?token= uses the device-key handshake (second-screen-trust.js): the page keeps a P-256 key,
+    // shows a six-digit code on first contact, and after the computer approves it reconnects by itself. A link with
+    // ?token= (cloud hub, or a pre-P7 desktop) keeps the old token path, unencrypted.
+    const TOKEN_STORE_KEY = `er_ss_token:${location.host}`;
+    let secureMode = !params.get('token') && Boolean(window.PolarisReceiverTrust && window.PolarisReceiverTrust.available());
+    let token = params.get('token') || (secureMode ? '' : (() => { try { return localStorage.getItem(TOKEN_STORE_KEY) || ''; } catch { return ''; } })());
+    let tokenRejected = false;
+    let stopReconnect = false;
+    function rememberToken(t) { if (secureMode) return; try { if (t) localStorage.setItem(TOKEN_STORE_KEY, t); else localStorage.removeItem(TOKEN_STORE_KEY); } catch {} }
+    const pairCodeEl = document.getElementById('pairCode');
+    const forgetHostBtn = document.getElementById('forgetHostBtn');
+    function showPairCode(code) {
+      pairCodeEl.textContent = code || '';
+      pairCodeEl.style.display = code ? 'block' : 'none';
+    }
+    forgetHostBtn.addEventListener('click', async () => {
+      try { await window.PolarisReceiverTrust.forgetHost(); } catch {}
+      location.reload();
+    });
     const stage = document.getElementById('stage');
     const mediaWrap = document.getElementById('mediaWrap');
     const canvas = document.getElementById('canvas');
@@ -631,7 +652,7 @@
       showToast('已收起控制条并铺满画面，点角落圆球恢复', 'info', 2200);
     };
     document.getElementById('copyUrlBtn').onclick = async () => {
-      const targetUrl = `${location.origin}/second-screen${authToken ? ('?auth=' + encodeURIComponent(authToken)) : ''}`;
+      const targetUrl = `${location.origin}/second-screen${token ? ('?token=' + encodeURIComponent(token)) : ''}`;
       let copied = false;
       try {
         if (navigator.clipboard?.writeText) {
@@ -1820,7 +1841,7 @@
     function scheduleRejoin() {
       clearTimeout(rejoinTimer);
       rejoinTimer = setTimeout(() => {
-        if (ws && ws.readyState === WebSocket.OPEN && !hasReceivedFrame) {
+        if (!secureMode && ws && ws.readyState === WebSocket.OPEN && !hasReceivedFrame && !tokenRejected) {
           const screenInfo = collectScreenInfo();
           lastSentScreen = screenInfo;
           ws.send(JSON.stringify({ type: 'second_screen:join', token, screen: screenInfo }));
@@ -1828,19 +1849,34 @@
       }, 2500);
     }
 
-    function connect() {
-      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    function receiverSocketUrl(location, sessionToken) {
       const q = new URLSearchParams();
-      if (token) q.set('ssToken', token);
-      if (authToken) q.set('token', authToken);
-      ws = new WebSocket(`${proto}//${location.host}/second-screen-ws?${q.toString()}`);
-      ws.binaryType = 'arraybuffer';
+      if (sessionToken) q.set('ssToken', sessionToken);
+      const room = new URLSearchParams(location.search);
+      for (const key of ['hub', 'workspaceId']) {
+        if (room.has(key)) q.set(key, room.get(key));
+      }
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${proto}//${location.host}/second-screen-ws?${q}`;
+    }
+
+    function connect() {
+      const wsUrl = receiverSocketUrl(location, secureMode ? '' : token);
+      if (secureMode) {
+        const screenInfo = collectScreenInfo();
+        lastSentScreen = screenInfo;
+        ws = window.PolarisReceiverTrust.openSecureSocket(wsUrl, { name: screenInfo.deviceLabel || detectDeviceLabel(), screen: screenInfo });
+      } else {
+        ws = new WebSocket(wsUrl);
+        ws.binaryType = 'arraybuffer';
+      }
 
       ws.onopen = () => {
         clearTimeout(rejoinTimer);
         dotEl.style.background = '#0effaf';
         ballDotEl.style.background = '#0effaf';
-        statEl.textContent = '已就绪';
+        statEl.textContent = secureMode ? '已加密' : '未加密';
+        if (secureMode) return; // the hub attaches an authenticated receiver by itself
         const screenInfo = collectScreenInfo();
         lastSentScreen = screenInfo;
         ws.send(JSON.stringify({ type: 'second_screen:join', token, screen: screenInfo }));
@@ -1873,13 +1909,77 @@
 
         let msg;
         try { msg = JSON.parse(ev.data); } catch { return; }
+        if (msg.type === 'second_screen:v2_unavailable') {
+          // An older desktop (or a hub without device keys): fall back to the old pairing, unencrypted.
+          secureMode = false;
+          showPairCode('');
+          waitMsg.textContent = '这台电脑的版本较旧，改用旧版配对（未加密）...';
+          return;
+        }
+        if (msg.type === 'second_screen:trust_error') {
+          stopReconnect = msg.reason === 'host-key-changed';
+          showPairCode('');
+          waiting.style.display = 'flex';
+          waitMsg.classList.add('error');
+          waitMsg.textContent = msg.reason === 'host-key-changed'
+            ? '这台电脑的身份与上次配对时不一致，已拒绝连接。如果确实换了电脑或重装过，请点下方按钮重新配对。'
+            : `安全握手失败（${msg.reason || 'unknown'}），稍后自动重试...`;
+          forgetHostBtn.style.display = msg.reason === 'host-key-changed' ? 'inline-block' : 'none';
+          return;
+        }
+        if (msg.type === 'second_screen:pair_pending') {
+          waitMsg.classList.remove('error');
+          showPairCode(msg.code);
+          waitMsg.textContent = '首次连接：请在电脑「无线副屏」页面核对下面这 6 位数字，一致后点击「允许」';
+          return;
+        }
+        if (msg.type === 'second_screen:pair_result') {
+          showPairCode('');
+          if (msg.ok) {
+            waitMsg.classList.remove('error');
+            waitMsg.textContent = `已与「${msg.hostName || '这台电脑'}」配对，之后会自动连接`;
+          } else {
+            stopReconnect = true;
+            waitMsg.classList.add('error');
+            waitMsg.textContent = msg.reason === 'rejected'
+              ? '电脑拒绝了这次配对。如需重试，请刷新本页。'
+              : msg.reason === 'expired' ? '配对已超时，请刷新本页重新发起。' : `配对失败（${msg.reason || 'unknown'}）`;
+          }
+          return;
+        }
         if (msg.type === 'second_screen:joined') {
           waitMsg.classList.remove('error');
           if (msg.ok && msg.session) {
             clearTimeout(rejoinTimer);
+            tokenRejected = false;
             token = msg.session.token;
+            rememberToken(token);
             waitMsg.textContent = `已连接 (${msg.session.width}×${msg.session.height} · ${msg.session.fps}Hz)，正在建立极速直连通道...`;
             startWebRtcUpgrade();
+          } else if (msg.error === 'TOKEN_REQUIRED') {
+            // This hub only admits receivers holding a valid session token: stop retrying and ask for a fresh scan.
+            clearTimeout(rejoinTimer);
+            tokenRejected = true;
+            token = '';
+            rememberToken('');
+            waitMsg.classList.add('error');
+            waitMsg.textContent = '接入凭证缺失或已失效，请在 Mac 上重新扫码连接无线副屏';
+          } else if (msg.error === 'UPGRADE_REQUIRED') {
+            clearTimeout(rejoinTimer);
+            tokenRejected = true;
+            stopReconnect = true;
+            waitMsg.classList.add('error');
+            waitMsg.textContent = '这台电脑已关闭旧版副屏接入，请去掉链接里的 token 重新打开本页，或在电脑上重新扫码';
+          } else if (msg.waiting && msg.approved && secureMode) {
+            showPairCode('');
+            waitMsg.textContent = '已配对，等待电脑开启无线副屏后自动连接...';
+          } else if (msg.pairCode) {
+            token = '';
+            rememberToken('');
+            waitMsg.textContent = msg.approved
+              ? '已获 Mac 批准，等待 Mac 开启无线副屏后自动连接...'
+              : `配对码 ${msg.pairCode}：请在 Mac 的「无线副屏」页面核对并点击「允许」`;
+            scheduleRejoin();
           } else {
             waitMsg.textContent = '等待 Mac 端开启无线副屏，开启后将自动连接...';
             scheduleRejoin();
@@ -1908,6 +2008,13 @@
           teardownWebRtc(false);
           hasReceivedFrame = false;
           waiting.style.display = 'flex';
+          if (msg.reason === 'revoked') {
+            // The computer removed this receiver: do not knock again by itself.
+            stopReconnect = true;
+            waitMsg.classList.add('error');
+            waitMsg.textContent = '这台电脑已撤销本设备的副屏授权。如需再次使用，请刷新本页重新配对。';
+            return;
+          }
           waitMsg.classList.remove('error');
           waitMsg.textContent = '宿主机已断开本次副屏，等待重新开启后自动连接...';
           scheduleRejoin();
@@ -1944,8 +2051,8 @@
         teardownWebRtc(false);
         dotEl.style.background = '#f57c2c';
         ballDotEl.style.background = '#f57c2c';
-        statEl.textContent = '重连中';
-        setTimeout(connect, 2000);
+        statEl.textContent = stopReconnect ? '已断开' : '重连中';
+        if (!stopReconnect) setTimeout(connect, 2000);
       };
     }
 
@@ -1957,6 +2064,13 @@
         // Ignore transient bogus shrinks when soft keyboard opens on mobile
         if (Math.min(cur.cssWidth, cur.cssHeight) < 260) return;
         const prev = lastSentScreen;
+        // The soft keyboard only shrinks the height: never reshape the Mac's display for it (same rule as remote
+        // control). Same width and under 72% of the height, or any same-width change while a text field has focus.
+        if (prev && Math.abs(cur.cssWidth - prev.cssWidth) < 24) {
+          const ae = document.activeElement;
+          const typing = Boolean(ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable));
+          if (typing || cur.cssHeight < prev.cssHeight * 0.72) return;
+        }
         if (
           !prev ||
           Math.abs(cur.cssWidth - prev.cssWidth) >= 24 ||
@@ -2005,7 +2119,7 @@
             });
           } catch {}
         }
-        const prefix = rtcActive ? 'UDP · ' : '';
+        const prefix = (rtcActive ? 'UDP · ' : '') + (secureMode ? '' : '未加密 · ');
         if (fps > 0) {
           statEl.textContent = `${prefix}${fps} FPS`;
         } else if (hasReceivedFrame) {

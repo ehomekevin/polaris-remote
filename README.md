@@ -23,7 +23,7 @@
     <img src="https://img.shields.io/github/actions/workflow/status/ehomekevin/polaris-remote/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=9CC2FF&label=CI&labelColor=13151A" alt="CI Status" />
   </a>
   <a href="https://github.com/ehomekevin/polaris-remote/releases">
-    <img src="https://img.shields.io/badge/release-v1.0.3-5E97FF?style=flat-square&logo=apple&logoColor=F4F5F7&labelColor=13151A" alt="Version v1.0.3" />
+    <img src="https://img.shields.io/badge/release-v1.0.9-5E97FF?style=flat-square&logo=apple&logoColor=F4F5F7&labelColor=13151A" alt="Version v1.0.9" />
   </a>
   <img src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Web-1C1F26?style=flat-square&labelColor=13151A" alt="Platform macOS Web" />
   <a href="./LICENSE">
@@ -35,6 +35,8 @@
 </p>
 
 <p>
+  <a href="https://polaris-remote.pages.dev"><strong>官网与产品介绍</strong></a> &nbsp;·&nbsp;
+  <a href="https://github.com/ehomekevin/polaris-remote/releases/latest/download/Polaris-macOS-arm64.dmg"><strong>下载 macOS 版 (.dmg)</strong></a> &nbsp;·&nbsp;
   <a href="#核心能力">核心能力</a> &nbsp;·&nbsp;
   <a href="#为什么选择-polaris">方案对比</a> &nbsp;·&nbsp;
   <a href="#架构与传输拓扑">架构拓扑</a> &nbsp;·&nbsp;
@@ -59,6 +61,8 @@
 ## 核心能力
 
 **北极星 Polaris**（`Polaris Remote`）将原生 macOS 硬件音视频采集、低延迟浏览器解码、双栈穿透以及开发者工作台收口在一套可完全自托管的开源架构中，零商业锁定。
+
+> **开源社区版说明**：本仓库为 MIT 协议的完整核心引擎，面向自托管与二次开发定制，默认采用设备码、访问 Token 与局域网/双栈直连（不含商业托管账号体系）。
 
 <table>
   <tr>
@@ -91,7 +95,7 @@
     <td width="50%" valign="top">
       <h4>零信任安全与原子更新</h4>
       <ul>
-        <li><strong>本地加密凭据库</strong>：<code>X-Account-Token</code> HMAC 绑定；敏感 Token、解锁密码与 TURN 凭据均以 <code>secrets.enc</code> 密文存储。</li>
+        <li><strong>本地加密凭据库</strong>：设备码 / 服务端鉴权 Token 与本地凭据隔离；敏感 Token、解锁密码与 TURN 凭据均以 <code>secrets.enc</code> 密文存储。</li>
         <li><strong>多维隐私防护</strong>：远端防窥黑屏、断开自动锁屏、OS 级置顶小窗（PiP）与细粒度权限巡检。</li>
         <li><strong>Ed25519 + Apple 公证</strong>：防降级签名清单、HTTP <code>Range</code> 断点续传与 <code>codesign</code> Team ID 强校验原地替换。</li>
       </ul>

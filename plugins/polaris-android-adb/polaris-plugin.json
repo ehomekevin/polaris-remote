@@ -1,0 +1,46 @@
+{
+  "protocolVersion": 1,
+  "id": "polaris.android.adb",
+  "name": "Android 手机 / 平板远控 (ADB)",
+  "version": "1.0.0",
+  "description": "通过 USB 或无线 ADB 实时抓取 Android 屏幕画面并注入触控点击、滑动、文本输入与物理按键。",
+  "author": "Polaris Official",
+  "icon": "Smartphone",
+  "category": "mobile",
+  "driverType": "stdio-driver",
+  "runtime": "node",
+  "entry": "driver.mjs",
+  "streamMode": "frames",
+  "permissions": ["screen-capture", "input-control", "subprocess", "usb-serial", "network"],
+  "capabilities": {
+    "discover": true,
+    "launch": true,
+    "video": true,
+    "input": true,
+    "remoteRelay": true
+  },
+  "configSchema": [
+    {
+      "key": "adbPath",
+      "label": "ADB 可执行文件路径（留空自动查找）",
+      "type": "string",
+      "default": "",
+      "placeholder": "/opt/homebrew/bin/adb"
+    },
+    {
+      "key": "fps",
+      "label": "截图推流目标帧率",
+      "type": "number",
+      "default": 6
+    }
+  ],
+  "quickActions": [
+    { "id": "home", "label": "桌面 Home", "icon": "Home" },
+    { "id": "back", "label": "返回", "icon": "ArrowLeft" },
+    { "id": "recent", "label": "多任务", "icon": "Layers" },
+    { "id": "power", "label": "电源/亮屏", "icon": "Power" },
+    { "id": "vol_up", "label": "音量+", "icon": "Volume2" },
+    { "id": "vol_down", "label": "音量-", "icon": "Volume1" }
+  ],
+  "launchHint": "输入无线调试 IP:端口（如 192.168.1.88:5555）连接 Android 设备"
+}

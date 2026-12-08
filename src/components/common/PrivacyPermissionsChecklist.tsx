@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import { Download, FolderSearch, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { useApp } from '../../context/AppContext'
+import { DEFAULT_RELEASE_DOWNLOAD_URL } from '../../../shared/endpoints.mjs'
 import { PrivacyPermissionStatus, PrivacyPermissionsReport } from '../../types/native'
 
 interface PrivacyPermissionsChecklistProps {
@@ -199,8 +200,9 @@ export const PrivacyPermissionsChecklist: React.FC<PrivacyPermissionsChecklistPr
           </div>
         ) : (
           <a
-            href="/downloads/Polaris-macOS-arm64.dmg"
-            download="Polaris-macOS-arm64.dmg"
+            href={DEFAULT_RELEASE_DOWNLOAD_URL}
+            target="_blank"
+            rel="noopener noreferrer"
             className="flex items-center gap-1.5 rounded-lg bg-[var(--er-cta-bg)] px-3 py-1.5 text-[11px] font-semibold text-[var(--er-cta-text)] transition hover:opacity-90"
           >
             <Download className="h-3.5 w-3.5" />

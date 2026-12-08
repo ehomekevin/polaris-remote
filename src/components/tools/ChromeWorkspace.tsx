@@ -265,7 +265,10 @@ export const ChromeWorkspace: React.FC<ChromeWorkspaceProps> = ({
             }
             if (disposed) return
             const sentAt = Date.now()
-            rpc('chrome:frame_ack', {
+            // RPC_ACTIONS.CHROME_ACK_FRAME, the only name released hosts handle. The reversed
+            // 'chrome:frame_ack' sent before was rejected, so remote screencasts stalled once the
+            // host's ACK window filled.
+            rpc('chrome:ack_frame', {
               targetId: frame.targetId,
               frameSeq: frame.frameSeq,
               ts: frame.ts,
