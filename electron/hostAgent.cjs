@@ -2436,6 +2436,7 @@ class HostAgent {
     const [lanRes, tsRes, stunRes, sigProbe] = await Promise.all([
       subs.lanDiscovery.discoverLanSignalingServers({ timeoutMs: 1200 }).catch(() => ({ ok: false, servers: [] })),
       subs.tailscaleService.getTailscaleStatus({ polarisPort: 9446, probePolaris: true, timeoutMs: 1200 }).catch(() => ({
+        error: 'Tailscale status failed',
         installed: false,
         running: false,
         peers: [],
@@ -2452,6 +2453,7 @@ class HostAgent {
       })(),
     ])
     const remoteLanPeers = (lanRes?.servers || []).filter((s) => !s.isLocalHost)
+    const tsProbeFailed = Boolean(tsRes?.error)
     const tsOnlinePeers = (tsRes?.peers || []).filter((p) => p.online)
     const stunOk = (stunRes?.servers || []).filter((s) => s.ok)
     const customTurnCount = Array.isArray(customRelays) ? customRelays.filter((r) => r && r.enabled !== false).length : 0
@@ -2470,15 +2472,18 @@ class HostAgent {
               : '同网段暂未发现其它在线 Polaris 设备',
         },
         tailscale: {
+          probeFailed: tsProbeFailed,
           installed: Boolean(tsRes?.installed),
           running: Boolean(tsRes?.running),
           onlinePeers: tsOnlinePeers.length,
           polarisPeers: tsOnlinePeers.filter((p) => p.polarisReachable).length,
-          summary: tsRes?.running
-            ? `Tailnet 已连接（${tsOnlinePeers.length} 台在线 / ${tsOnlinePeers.filter((p) => p.polarisReachable).length} 台 Polaris 可达）`
-            : tsRes?.installed
-              ? 'Tailscale 已安装但未连接'
-              : '未安装 Tailscale（不影响局域网/云端连接）',
+          summary: tsProbeFailed
+            ? 'Tailscale 状态检测失败，请重新诊断'
+            : tsRes?.running
+              ? `Tailnet 已连接（${tsOnlinePeers.length} 台在线 / ${tsOnlinePeers.filter((p) => p.polarisReachable).length} 台 Polaris 可达）`
+              : tsRes?.installed
+                ? 'Tailscale 已安装但未连接'
+                : '未安装 Tailscale（不影响局域网/云端连接）',
         },
         stun: {
           ok: stunOk.length > 0,

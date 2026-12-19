@@ -2400,6 +2400,7 @@ async function testZeroServerFoundation(tempHome) {
   }
 
   // 5. Native Tailscale parser, blind workspace rendezvous URL, and persistent endpoint address book
+  await import('./tailscale-status.test.mjs')
   const tsParsed = parseTailscaleStatusJson(
     {
       BackendState: 'Running',

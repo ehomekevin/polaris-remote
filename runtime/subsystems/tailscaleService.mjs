@@ -78,14 +78,16 @@ export async function getTailscaleStatus({
   probePolaris = false,
   timeoutMs = 2500,
   probeTimeoutMs = 1200,
-} = {}) {
+} = {}, run = execFileAsync) {
   const bin = resolveTailscaleBinary()
   let stdout = ''
   try {
-    const res = await execFileAsync(bin, ['status', '--json'], {
+    const res = await run(bin, ['status', '--json'], {
       timeout: Math.max(500, Number(timeoutMs) || 2500),
       maxBuffer: 4 * 1024 * 1024,
       windowsHide: true,
+      // Finder launches have no terminal. Without this flag the macOS app can open its GUI instead of printing JSON.
+      env: process.platform === 'darwin' ? { ...process.env, TAILSCALE_BE_CLI: '1' } : process.env,
     })
     stdout = String(res.stdout || '')
   } catch (err) {
@@ -121,6 +123,7 @@ export async function getTailscaleStatus({
   let parsed
   try {
     parsed = parseTailscaleStatusJson(stdout, { polarisPort })
+    if (!parsed.ok || parsed.backendState === 'Unknown') throw new Error('Missing Tailscale backend state')
   } catch (err) {
     return {
       ok: true,
