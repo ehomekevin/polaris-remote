@@ -382,6 +382,9 @@ export const NetworkMeshSettings: React.FC<{ onRequestDisableProxy: () => void }
   const activeModeLabel = MODE_OPTIONS.find((m) => m.id === activeMode)?.title || '云端极速托管'
   const lanHop = diagResult?.hops?.lan
   const tsHop = diagResult?.hops?.tailscale
+  const tsProbeFailed = tsHop ? tsHop.probeFailed : Boolean(tailscaleStatus?.error)
+  const tsRunning = Boolean(tsHop?.running ?? tailscaleStatus?.running)
+  const tsInstalled = tsHop?.installed ?? tailscaleStatus?.installed
   const stunHop = diagResult?.hops?.stun
   const sigHop = diagResult?.hops?.signaling
 
@@ -424,17 +427,17 @@ export const NetworkMeshSettings: React.FC<{ onRequestDisableProxy: () => void }
     },
     {
       step: '② Tailscale 专线',
-      ok: tsHop ? Boolean(tsHop.running) : Boolean(tailscaleStatus?.running),
-      warn: tsHop ? Boolean(tsHop.installed && !tsHop.running) : Boolean(tailscaleStatus?.installed && !tailscaleStatus?.running),
-      metric: tsHop
-        ? tsHop.running
-          ? `${tsHop.polarisPeers}/${tsHop.onlinePeers} 可达`
-          : tsHop.installed
+      ok: tsRunning,
+      warn: Boolean(tsProbeFailed || (tsInstalled && !tsRunning)),
+      metric: tsProbeFailed
+        ? '检测失败'
+        : tsInstalled === false
+          ? '未安装'
+          : !tsRunning
             ? '未连接'
-            : '未安装'
-        : tailscaleStatus?.running
-          ? `${tailscaleStatus.peers.filter((p) => p.online).length} 台在线`
-          : '未连接',
+            : tsHop
+              ? `${tsHop.polarisPeers}/${tsHop.onlinePeers} 可达`
+              : `${tailscaleStatus?.peers.filter((p) => p.online).length ?? 0} 台在线`,
       sub: '100.x WireGuard 直连',
     },
     {
@@ -636,9 +639,11 @@ export const NetworkMeshSettings: React.FC<{ onRequestDisableProxy: () => void }
                   <div className="mt-0.5 text-[10.5px] text-[var(--er-text-3)]">
                     {tailscaleStatus?.running
                       ? `本机 ${tailscaleStatus.self?.ipv4 || '已连'} · ${tailscaleStatus.peers.filter((p) => p.online).length} 台在线`
-                      : tailscaleStatus?.installed === false
-                        ? '未检测到本机 Tailscale 客户端'
-                        : 'Tailnet 未运行'}
+                      : tailscaleStatus?.error
+                        ? 'Tailscale 状态检测失败，请重新探测'
+                        : tailscaleStatus?.installed === false
+                          ? '未检测到本机 Tailscale 客户端'
+                          : 'Tailnet 未运行'}
                   </div>
                 </div>
                 <Toggle
